@@ -48,6 +48,10 @@ CPU.
   one microframe in 25 when what it gave the driver to hold ahead was less
   than about 5 ms. At 176.4 and 192 kHz that was audible. The driver now
   asks only the lead the controller needs.
+- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still
+  writing.** The USB controller was stopped the moment the reset began, before
+  filesystems such as PFS3 had written their pending data; it now keeps running
+  until they have finished.
 
 ---
 

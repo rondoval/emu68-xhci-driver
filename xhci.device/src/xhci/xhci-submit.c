@@ -656,6 +656,8 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 	xhci_ring_finalize_first_trb(udev, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], FALSE);
 	PERF_ADD(&ctrl->perf, XP_SUBMIT_EMIT, emit_t0);
 
+	if (io->type == UHCD_EPTYPE_BULK)
+		ctrl->bulk_activity++; /* xhci_reset_warn_tick */
 	return XHCI_SUBMIT_OK;
 }
 

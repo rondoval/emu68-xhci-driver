@@ -49,6 +49,12 @@ struct XHCIUnit
 	/* state */
 	struct Task *task;
 	struct xhci_ctrl *xhci_ctrl;
+
+	/* Ctrl-Amiga-Amiga drain (xhci_reset_warn_tick, unit task only) */
+	UBYTE reset_phase;      /* enum xhci_reset_phase */
+	UWORD reset_ticks;      /* unit-task ticks since the warning was seen */
+	UWORD reset_idle_ticks; /* consecutive ticks with no bulk activity */
+	u32 reset_activity;     /* xhci_ctrl->bulk_activity at the previous tick */
 	/* Unit 0's hold on the onboard controller against other drivers for it
 	 * (a PCI controller's is its board's PRM_BoardOwner) */
 	struct hw_claim onboard_claim;
@@ -70,9 +76,22 @@ struct XHCIDevice
 	struct Library *gic400Base;
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
+	volatile UBYTE resetWarned;        /* Ctrl-Amiga-Amiga seen: the unit tasks drain, then halt */
+	volatile UWORD resetPendingUnits;  /* units still to halt; the last one reports done */
 
 	struct MinList units;
 };
+
+/* Ctrl-Amiga-Amiga drain of one unit (XHCIUnit.reset_phase). */
+enum xhci_reset_phase
+{
+	XHCI_RESET_NONE,     /* no warning seen */
+	XHCI_RESET_DRAINING, /* serving the filesystems' last bulk transfers */
+	XHCI_RESET_HALTED,   /* controller halted, done reported */
+};
+
+/* device.c: one unit has halted after the warning; the last one reports done. */
+void xhci_device_reset_unit_done(struct XHCIDevice *base);
 
 void beginIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 LONG abortIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));

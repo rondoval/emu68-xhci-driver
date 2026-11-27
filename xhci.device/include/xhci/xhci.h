@@ -201,6 +201,14 @@ struct xhci_ctrl
 	 * other freely. */
 	struct SignalSemaphore xfer_lock;
 
+	/* Bumped at every bulk TD submitted (xhci_submit_td) and every bulk
+	 * request completed (xhci_xfer_complete), under xfer_lock.  After
+	 * Ctrl-Amiga-Amiga the unit task halts the controller once it stops
+	 * moving: storage is bulk, while HID polling (interrupt) and audio or
+	 * video (isochronous) never go quiet.  A bulk IN left pending for good,
+	 * a network adapter's receive, counts only when it completes. */
+	u32 bulk_activity;
+
 	/* IMAN with IP/IE masked out, captured once at interrupt start: the ISR
 	 * and the rearm write constants instead of read-modify-write over PCIe
 	 * (IMAN's reserved bits are RsvdP; IP is W1C). */
