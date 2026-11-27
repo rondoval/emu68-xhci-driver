@@ -190,6 +190,55 @@ static void xhci_reset_prepare(APTR user)
     }
 }
 
+/*
+ * xhci_reset_defer - reset_guard defer callback: Ctrl-Amiga-Amiga.
+ *
+ * Interrupt context, called from the keyboard reset handler.  A unit whose
+ * task runs keeps its controller going: filesystems on USB drives still have
+ * to write their pending data, from their own tasks, after their own handlers
+ * ran.  Its unit task sees resetWarned on the next tick and halts the
+ * controller once bulk traffic stops (xhci_reset_warn_tick).  A controller
+ * with no task to drain it is halted here, as the inline path would; with no
+ * unit left to wait for, the reset is reported done at once.
+ */
+static void xhci_reset_defer(APTR user)
+{
+    struct XHCIDevice *base = user;
+    UWORD draining = 0;
+
+    for (struct MinNode *node = base->units.mlh_Head; node->mln_Succ != NULL; node = node->mln_Succ)
+    {
+        struct XHCIUnit *unit = (struct XHCIUnit *)node;
+
+        if (!unit->xhci_ctrl)
+            continue;
+        if (unit->task)
+            draining++;
+        else
+            xhci_reset_quiesce(unit->xhci_ctrl);
+    }
+    base->resetPendingUnits = draining;
+    base->resetWarned = 1;
+
+    if (draining == 0)
+        reset_guard_done(&base->resetGuard);
+}
+
+/* One unit has halted its controller after the warning; the last one tells
+ * keyboard.device we are done. */
+void xhci_device_reset_unit_done(struct XHCIDevice *base)
+{
+    struct ExecBase *SysBase = base->sysBase;
+    BOOL last;
+
+    Forbid();
+    last = base->resetPendingUnits > 0 && --base->resetPendingUnits == 0;
+    Permit();
+
+    if (last)
+        reset_guard_done(&base->resetGuard);
+}
+
 APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), struct ExecBase *SysBase asm("a6"))
 {
     base->sysBase = SysBase;
@@ -201,8 +250,12 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     base->gic400Base = NULL;
     base->pcieBase = NULL;
 
-    if (!reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
-                             (CONST_STRPTR)deviceName))
+    base->resetWarned = 0;
+    base->resetPendingUnits = 0;
+    if (reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
+                            (CONST_STRPTR)deviceName))
+        reset_guard_set_defer(&base->resetGuard, xhci_reset_defer);
+    else
         Kprintf("[xhci] %s: reset guard install failed\n", __func__);
 
     return base;

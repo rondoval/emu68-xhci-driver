@@ -17,9 +17,58 @@
 #include <config.h>
 
 #include <devices/hcd_api.h>
+#include <xhci/xhci.h> /* struct xhci_ctrl, xhci_reset_quiesce */
 #include <xhci/xhci-events.h>
 #include <xhci/xhci-commands.h>
 
+
+/*
+ * xhci_reset_warn_tick - drain one controller after Ctrl-Amiga-Amiga.
+ *
+ * Called on every unit-task tick.  Once the keyboard reset handler has set
+ * base->resetWarned (xhci_reset_defer), filesystems on USB drives still flush
+ * through this controller from their own tasks (PFS3 writes its pending data,
+ * CMD_UPDATE, TD_MOTOR, then reports done itself).  The controller keeps
+ * running and is halted once no bulk request has arrived or been replied for
+ * XHCI_RESET_IDLE_MS, or XHCI_RESET_DEADLINE_MS after the warning at the
+ * latest, which leaves the halt inside the keyboard's 10 s.  Everything here
+ * runs on the unit task, the only one that touches the controller.
+ */
+static void xhci_reset_warn_tick(struct XHCIUnit *unit)
+{
+    struct xhci_ctrl *ctrl = unit->xhci_ctrl;
+    const UWORD idle_ticks = XHCI_RESET_IDLE_MS / UNIT_TASK_POLL_DELAY_MS;
+    const UWORD deadline_ticks = XHCI_RESET_DEADLINE_MS / UNIT_TASK_POLL_DELAY_MS;
+
+    if (!unit->device->resetWarned || unit->reset_phase == XHCI_RESET_HALTED)
+        return;
+
+    if (unit->reset_phase == XHCI_RESET_NONE)
+    {
+        unit->reset_phase = XHCI_RESET_DRAINING;
+        unit->reset_ticks = 0;
+        unit->reset_idle_ticks = 0;
+        unit->reset_activity = ctrl->bulk_activity;
+        return;
+    }
+
+    unit->reset_ticks++;
+    if (ctrl->bulk_activity != unit->reset_activity)
+        unit->reset_idle_ticks = 0;
+    else
+        unit->reset_idle_ticks++;
+    unit->reset_activity = ctrl->bulk_activity;
+
+    if (unit->reset_idle_ticks < idle_ticks && unit->reset_ticks < deadline_ticks)
+        return;
+
+    Kprintf("[xhci] %s: %s after %lu ms, halting\n", __func__,
+            unit->reset_idle_ticks >= idle_ticks ? "idle" : "deadline",
+            (ULONG)unit->reset_ticks * UNIT_TASK_POLL_DELAY_MS);
+    xhci_reset_quiesce(ctrl);
+    unit->reset_phase = XHCI_RESET_HALTED;
+    xhci_device_reset_unit_done(unit->device);
+}
 
 static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
 {
@@ -98,6 +147,8 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             // Drain command queue and process it
             while ((io = (struct USBIORequest *)GetMsg(&unit->unit.unit_MsgPort)))
             {
+                if (io->req.io_Command == CMD_REQUEST_BULK)
+                    unit->xhci_ctrl->bulk_activity++; /* xhci_reset_warn_tick */
                 ProcessCommand(io);
             }
         }
@@ -111,6 +162,7 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
 
             xhci_process_command_timeouts(unit->xhci_ctrl);
             xhci_process_event_timeouts(unit->xhci_ctrl);
+            xhci_reset_warn_tick(unit);
 
             /* Re-arm timer */
             packetTimerReq->tr_node.io_Command = TR_ADDREQUEST;
