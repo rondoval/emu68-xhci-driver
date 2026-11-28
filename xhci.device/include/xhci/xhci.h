@@ -116,6 +116,12 @@ struct xhci_scratchpad
 struct xhci_ctrl
 {
 	struct ExecBase *sysBase; /* the unit's, copied at attach */
+	/* Bumped by the unit task at every bulk request it takes in and every one
+	 * it replies.  After Ctrl-Amiga-Amiga it halts the controller once this
+	 * stops moving: storage is bulk, while HID polling (interrupt) and audio
+	 * or video (isochronous) never go quiet; a bulk IN left pending for good,
+	 * a network adapter's receive, counts only when it is replied. */
+	u32 bulk_activity;
 	struct xhci_hccr *hccr; /* R/O registers, not need for volatile */
 	struct xhci_hcor *hcor;
 	struct xhci_doorbell_array *dba;

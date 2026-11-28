@@ -315,6 +315,8 @@ void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, 
     if (io)
     {
         io->req.io_Error = err;
+        if (io->req.io_Command == CMD_REQUEST_BULK)
+            ctrl->bulk_activity++; /* xhci_reset_warn_tick */
 
         /* Internal, reply-less requests (IOF_QUICK + magic tag).  Free the
          * transfer's payload buffer and the request struct, but do NOT resume
@@ -1238,6 +1240,8 @@ void xhci_udev_io_reply_data(struct usb_device *udev, struct USBIORequest *io, s
 
     io->actual_length = actual;
     io->req.io_Error = err;
+    if (io->req.io_Command == CMD_REQUEST_BULK)
+        udev->controller->bulk_activity++; /* xhci_reset_warn_tick */
 
     if (io->req.io_Command == CMD_REQUEST_CONTROL && err == ERR_NO_ERROR && io->endpoint == 0)
         xhci_udev_parse_control_message(udev, io);

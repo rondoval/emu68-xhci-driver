@@ -23,6 +23,21 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci-legacy.device 5.7
+
+Changes since v5.6.
+
+---
+
+## Bug fixes
+
+- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still
+  writing.** The USB controller was stopped the moment the reset began, before
+  filesystems such as PFS3 had written their pending data; it now keeps running
+  until they have finished.
+
+---
+
 # Release notes — xhci-legacy.device 5.6
 
 Changes since v5.5.
