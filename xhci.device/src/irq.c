@@ -55,7 +55,7 @@ static inline void xhci_irq_enable_runtime(struct xhci_ctrl *ctrl)
  */
 static inline void xhci_irq_mask(struct XHCIUnit *unit)
 {
-	if (unit->msi_enabled)
+	if (unit->msi_enabled && unit->xhci_ctrl->pci_dev)
 	{
 		struct Library *pcielibBase = unit->device->pcieBase;
 		MaskIntVector(unit->xhci_ctrl->pci_dev, 0);
@@ -66,7 +66,7 @@ static inline void xhci_irq_mask(struct XHCIUnit *unit)
 
 static inline void xhci_irq_unmask(struct XHCIUnit *unit)
 {
-	if (unit->msi_enabled)
+	if (unit->msi_enabled && unit->xhci_ctrl->pci_dev)
 	{
 		struct Library *pcielibBase = unit->device->pcieBase;
 		UnmaskIntVector(unit->xhci_ctrl->pci_dev, 0);
@@ -86,6 +86,17 @@ static inline void xhci_irq_update_cmd(struct xhci_ctrl *ctrl, BOOL enable)
 	mmio_write32(cmd, &ctrl->hcor->or_usbcmd);
 }
 
+#define RP1_APBS_MSIX_CFG_BASE 0xF2484008UL
+
+static inline void rp1_msix_iack(struct XHCIUnit *unit)
+{
+	if (unit->bcm2712_mode && unit->msi_enabled && unit->irq_line >= 160 && unit->irq_line < 224)
+	{
+		volatile u32 *cfg = (volatile u32 *)(RP1_APBS_MSIX_CFG_BASE + 4UL * (ULONG)(unit->irq_line - 160));
+		mmio_write32(0x0Du, cfg); /* ENABLE | IACK | IACK_EN */
+	}
+}
+
 static EMU68_INTSERVER(xhci_int_isr)
 ULONG xhci_int_isr(struct ExecBase *SysBase asm("a6"), struct XHCIUnit *unit asm("a1"),
                    ULONG vector asm("d0"))
@@ -98,7 +109,13 @@ ULONG xhci_int_isr(struct ExecBase *SysBase asm("a6"), struct XHCIUnit *unit asm
 	/* Nothing flagged, so the xHC is not the one asserting: report
 	 * not-handled (Z set) and let a shared line's chain walk continue. */
 	if (!status)
-		return 0;
+	{
+		rp1_msix_iack(unit);
+		/* Ensure D0=0 is reloaded after MMIO write so Z=1 (not-handled) reaches Exec */
+		ULONG zero;
+		__asm__ volatile("moveq #0,%0" : "=d"(zero) :: "cc");
+		return zero;
+	}
 
 	if (status & STS_FATAL)
 	{
@@ -142,8 +159,11 @@ static inline void xhci_irq_stop(struct xhci_ctrl *ctrl)
 
 void xhci_int_rearm(struct XHCIUnit *unit)
 {
+	if (unit->bcm2712_mode && !unit->msi_enabled)
+		return;
 	/* Events that arrived while the gate was shut raise the interrupt again */
 	xhci_irq_unmask(unit);
+	rp1_msix_iack(unit);
 }
 
 static s32 xhci_pci_int_enable(struct XHCIUnit *unit)
@@ -180,8 +200,31 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 
 	s32 result = 0;
 	unit->msi_enabled = FALSE;
+	if (unit->bcm2712_mode)
+	{
+		if (unit->device->gic400Base && unit->irq_line > 0)
+		{
+			result = AddIntServerEx((ULONG)unit->irq_line, 0x40, TRUE, &unit->irq_isr);
+			if (result == 0)
+			{
+				unit->msi_enabled = TRUE;
+				Kprintf("[xhci] %s: Pi 5 RP1 MIP0 MSI-X -> GIC IRQ %ld (unit %ld)\n",
+						__func__, (LONG)unit->irq_line, unit->unitNumber);
+				xhci_irq_start(unit->xhci_ctrl);
+				rp1_msix_iack(unit);
+				return 0;
+			}
+		}
+		Kprintf("[xhci] %s: Pi 5 RP1 polled event mode (unit %ld)\n", __func__, unit->unitNumber);
+		xhci_irq_start(unit->xhci_ctrl);
+		return 0;
+	}
 	if (!unit->xhci_ctrl->pci_dev)
+	{
+		if (!unit->device->gic400Base)
+			return -1;
 		result = AddIntServerEx((ULONG)unit->irq_line, 0, FALSE, &unit->irq_isr);
+	}
 	else
 		result = xhci_pci_int_enable(unit);
 
@@ -199,8 +242,18 @@ void xhci_int_shutdown(struct XHCIUnit *unit)
 
 	xhci_irq_stop(unit->xhci_ctrl);
 
+	if (unit->bcm2712_mode)
+	{
+		if (unit->msi_enabled && unit->device->gic400Base && unit->irq_line > 0)
+			RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
+		return;
+	}
+
 	if (!unit->xhci_ctrl->pci_dev)
-		RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
+	{
+		if (unit->device->gic400Base)
+			RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
+	}
 	else
 		pci_irq_detach(pcielibBase, unit->xhci_ctrl->pci_dev, &unit->irq_isr);
 }

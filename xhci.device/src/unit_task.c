@@ -101,7 +101,9 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
         Kprintf("[xhci] %s: Failed to open timer device\n", __func__);
         goto free_signals;
     }
-    drv_timer_arm_ms(&tick, UNIT_TASK_POLL_DELAY_MS);
+    const ULONG poll_ms = unit->bcm2712_mode ? 2UL : UNIT_TASK_POLL_DELAY_MS;
+    ULONG timeout_div = 0;
+    drv_timer_arm_ms(&tick, poll_ms);
 
     /* The root-hub port waits' sleep timer: task-bound, so opened (and later
      * closed) here.  Failure is non-fatal — the waits degrade to hot polls. */
@@ -159,7 +161,7 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
         }
 
 
-        // Timer expired, time to check timeouts
+        // Timer expired, time to check events and timeouts
         if (sigset & drv_timer_sigmask(&tick))
         {
             drv_timer_consume(&tick);
@@ -167,13 +169,18 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             lock_prof_obtain(&unit->xhci_ctrl->lockProf, &unit->xhci_ctrl->xfer_lock);
             /* Events no interrupt announced: an RT-ISO IN batch cut short by
              * an allocation failure ends on a TD whose completion is logged
-             * silently (BEI).  Collected here, before they can look like
-             * timeouts. */
+             * silently (BEI), or Pi 5 RP1 polled event mode. */
             xhci_process_event_trb(unit->xhci_ctrl);
-            xhci_process_command_timeouts(unit->xhci_ctrl);
-            xhci_process_event_timeouts(unit->xhci_ctrl);
+            if (!(unit->bcm2712_mode && !unit->msi_enabled) || (++timeout_div >= (UNIT_TASK_POLL_DELAY_MS / 2UL)))
+            {
+                timeout_div = 0;
+                xhci_process_command_timeouts(unit->xhci_ctrl);
+                xhci_process_event_timeouts(unit->xhci_ctrl);
+            }
             lock_prof_release(&unit->xhci_ctrl->lockProf, &unit->xhci_ctrl->xfer_lock);
             xhci_reset_warn_tick(unit);
+            if (unit->bcm2712_mode && unit->msi_enabled)
+                xhci_int_rearm(unit);
 
 #ifdef PROFILE
             if (++unit->xhci_ctrl->profTicks >= XHCI_PROF_REPORT_TICKS)
@@ -184,7 +191,7 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             }
 #endif
 
-            drv_timer_arm_ms(&tick, UNIT_TASK_POLL_DELAY_MS);
+            drv_timer_arm_ms(&tick, (unit->bcm2712_mode && !unit->msi_enabled) ? 2UL : UNIT_TASK_POLL_DELAY_MS);
         }
 
         if (sigset & SIGBREAKF_CTRL_C)
