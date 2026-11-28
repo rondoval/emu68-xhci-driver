@@ -173,6 +173,8 @@ void xhci_xfer_complete(struct usb_device *udev, struct xhci_xfer *io, s8 err, u
 
     io->actual = actual;
     io->error = err;
+    if (io->type == UHCD_EPTYPE_BULK && io->ctrl)
+        io->ctrl->bulk_activity++; /* xhci_reset_warn_tick */
 
     /* a request that dies while queued still owns its mapping */
     xhci_dma_span_unmap(io->ctrl, &io->data_span, 0);
