@@ -33,6 +33,53 @@
 #include <xhci/xhci-direct.h>
 #include <config.h>
 
+static s32 unit_init_bcm2712_xhci(struct XHCIUnit *unit, LONG unitNumber,
+							  struct xhci_hccr **hccr,
+							  struct xhci_hcor **hcor)
+{
+	struct ExecBase *SysBase = unit->sysBase;
+	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+	if (DeviceTreeBase == NULL)
+		return -1;
+
+	APTR key = DT_OpenKey((CONST_STRPTR) "/emu68/bcm2712-xhci");
+	if (key == NULL)
+		return -1; /* not a Pi 5 Emu68 build: fall back to Pi 4 paths */
+
+	APTR reg_prop = DT_FindProperty(key, (CONST_STRPTR) "reg");
+	const u32 *reg = DT_GetPropValue(reg_prop);
+	ULONG cells = reg_prop ? (DT_GetPropLen(reg_prop) / sizeof(u32)) : 0;
+	APTR irqs_prop = DT_FindProperty(key, (CONST_STRPTR) "gic-irqs");
+	const u32 *irqs = irqs_prop ? DT_GetPropValue(irqs_prop) : NULL;
+	ULONG irq_cells = irqs_prop ? (DT_GetPropLen(irqs_prop) / sizeof(u32)) : 0;
+	u32 dma_hi = DT_GetPropertyValueULONG(DeviceTreeBase, key, "dma-hi", 0x10UL);
+	DT_CloseKey(key);
+
+	if (reg == NULL || unitNumber < 0 || (ULONG)(unitNumber * 2 + 2) > cells)
+	{
+		Kprintf("[bcm2712-xhci] %s: invalid unit %ld (cells=%lu)\n", __func__, unitNumber, cells);
+		return UHIOERR_BADPARAMS;
+	}
+
+	const char *claim_name = (unitNumber == 0) ? "bcm2712-xhci-0" : "bcm2712-xhci-1";
+	if (!hw_claim_take(SysBase, &unit->onboard_claim, (CONST_STRPTR)claim_name))
+	{
+		Kprintf("[bcm2712-xhci] %s: %s is already in use\n", __func__, claim_name);
+		return UHIOERR_BADPARAMS;
+	}
+
+	u32 base_addr = reg[unitNumber * 2];
+	unit->bcm2712_mode = TRUE;
+	unit->dma_hi = dma_hi;
+	unit->irq_line = (irqs && (ULONG)unitNumber < irq_cells) ? (s32)irqs[unitNumber] : -1;
+	*hccr = (struct xhci_hccr *)(uintptr_t)base_addr;
+	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
+
+	Kprintf("[bcm2712-xhci] %s: unit %ld hccr=0x%08lx hcor=0x%08lx dma_hi=0x%lx irq=%ld\n",
+			__func__, unitNumber, (ULONG)(uintptr_t)*hccr, (ULONG)(uintptr_t)*hcor, (ULONG)dma_hi, (LONG)unit->irq_line);
+	return UHIOERR_NO_ERROR;
+}
+
 static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 								  struct xhci_hccr **hccr,
 								  struct xhci_hcor **hcor)
@@ -249,6 +296,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	xhci_ctrl->sysBase = unit->sysBase;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
+	xhci_ctrl->dma_hi = unit->dma_hi;
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
 
 	s32 result = xhci_register(xhci_ctrl, hccr, hcor);
@@ -310,6 +358,8 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber)
 	KprintfT("[xhci] %s: Opening unit %ld\n", __func__, unitNumber);
 	unit->unit.unit_OpenCnt = 1;
 	unit->unitNumber = unitNumber;
+	unit->bcm2712_mode = FALSE;
+	unit->dma_hi = 0;
 
 	unit->memoryPool = CreatePool(MEMF_FAST | MEMF_PUBLIC, 16384, 8192);
 	if (unit->memoryPool == NULL)
@@ -321,9 +371,13 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber)
 	struct xhci_hccr *hccr;
 	struct xhci_hcor *hcor;
 	struct pci_dev *pci_dev = NULL;
-	s32 result = (unitNumber == 0)
-		? unit_init_onboard_xhci(unit, &hccr, &hcor)
-		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, unit->device);
+	s32 result = unit_init_bcm2712_xhci(unit, unitNumber, &hccr, &hcor);
+	if (result == -1)
+	{
+		result = (unitNumber == 0)
+			? unit_init_onboard_xhci(unit, &hccr, &hcor)
+			: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, unit->device);
+	}
 	if (result != UHIOERR_NO_ERROR)
 		goto err_release;
 
