@@ -311,7 +311,7 @@ static void xhci_wire_ep_ctx(struct usb_device *udev, u8 ep_index, struct ep_con
     epc->ep_info = le32(ep_info);
     epc->ep_info2 = le32(EP_TYPE(ep_type) | MAX_PACKET((u32)max_packet_size) |
                          MAX_BURST(max_burst) | ERROR_COUNT(err_count));
-    epc->deq = le64(xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = le64(xhci_dma_addr64(ctrl, xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx))));
     epc->tx_info = le32(tx_info);
 }
 
@@ -1033,8 +1033,8 @@ void xhci_configure_ep_stream_mode(struct usb_device *udev, u8 ep_index, BOOL en
     if (enable)
         info |= EP_MAXPSTREAMS(xhci_ep_streams_max_pstreams(ep_ctx)) | EP_HAS_LSA;
     epc->ep_info = le32(info);
-    epc->deq = enable ? le64((u64)xhci_ep_streams_array_dma(ep_ctx))
-                      : le64((u64)xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = enable ? le64(xhci_dma_addr64(udev->controller, xhci_ep_streams_array_dma(ep_ctx)))
+                      : le64(xhci_dma_addr64(udev->controller, xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx))));
 
     xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
 }
@@ -1056,7 +1056,7 @@ void xhci_build_ep_toggle_reset_ctx(struct usb_device *udev, u8 ep_index)
     ctrl_ctx->drop_flags = le32(BIT(ep_index + 1));
 
     struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, ep_index));
-    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq = le64((u64)xhci_ring_get_new_dequeue_ptr(ring));
+    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq = le64(xhci_dma_addr64(udev->controller, xhci_ring_get_new_dequeue_ptr(ring)));
 }
 
 /* Apply stack-supplied hub facts (NSCMD_USB_UPDATE_HUB) to the slot context.

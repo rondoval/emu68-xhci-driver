@@ -90,7 +90,7 @@ void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
  * Return: none
  */
 static void xhci_link_segments(struct xhci_segment *prev,
-							   struct xhci_segment *next, BOOL link_trbs)
+							   struct xhci_segment *next, BOOL link_trbs, u32 dma_hi)
 {
 	if (!prev || !next)
 		return;
@@ -98,7 +98,7 @@ static void xhci_link_segments(struct xhci_segment *prev,
 	if (link_trbs)
 	{
 		prev->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-			le64((dma_addr_t)next->trbs);
+			le64(((u64)dma_hi << 32) | (u64)(dma_addr_t)next->trbs);
 
 		/*
 		 * Set the last TRB in the segment to
@@ -220,7 +220,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 		seg->next = NULL;
 		if (prev)
 		{
-			xhci_link_segments(prev, seg, TRUE);
+			xhci_link_segments(prev, seg, TRUE, ring->dma_hi);
 			cache_pre_dma(&prev->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 		}
 		else
@@ -257,7 +257,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	struct xhci_segment *old_next = ring->enq_seg->next;
 
 	/* Step 1 */
-	xhci_link_segments(new_last, old_next, TRUE);
+	xhci_link_segments(new_last, old_next, TRUE, ring->dma_hi);
 	cache_pre_dma(&new_last->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 2 */
@@ -274,7 +274,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 
 	/* Step 3 */
 	ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-		le64((dma_addr_t)new_first->trbs);
+		le64(((u64)ring->dma_hi << 32) | (u64)(dma_addr_t)new_first->trbs);
 	cache_pre_dma(&ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 4 */
@@ -317,6 +317,7 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 	ring->is_event_ring = is_event_ring;
 	ring->ep_index = ep_index;
 	ring->max_packet_size = max_packet_size;
+	ring->dma_hi = ctrl->dma_hi;
 	if (remaining == 0)
 		return ring;
 
@@ -343,12 +344,12 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 			return NULL;
 		}
 
-		xhci_link_segments(prev, next, link_trbs);
+		xhci_link_segments(prev, next, link_trbs, ring->dma_hi);
 
 		prev = next;
 		remaining--;
 	}
-	xhci_link_segments(prev, ring->first_seg, link_trbs);
+	xhci_link_segments(prev, ring->first_seg, link_trbs, ring->dma_hi);
 	if (link_trbs)
 	{
 		/* See section 4.9.2.1 and 6.4.4.1 */
@@ -366,13 +367,14 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 	u32 val;
 	struct xhci_segment *seg;
 	const u32 entry_count = erst->num_entries;
+	const u64 dma_hi64 = (u64)ring->dma_hi << 32;
 
 	for (val = 0, seg = ring->first_seg;
 		 val < entry_count;
 		 val++)
 	{
 		struct xhci_erst_entry *entry = &erst->entries[val];
-		entry->seg_addr = le64((dma_addr_t)seg->trbs);
+		entry->seg_addr = le64(dma_hi64 | (u64)(dma_addr_t)seg->trbs);
 		entry->seg_size = le32(TRBS_PER_SEGMENT);
 		entry->rsvd = 0;
 		seg = seg->next;
@@ -381,7 +383,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 
 	/* Update HC event ring dequeue pointer */
 	xhci_writeq(&ir_set->erst_dequeue,
-				(u64)(uintptr_t)ring->dequeue & (u64)~ERST_PTR_MASK);
+				(dma_hi64 | (u64)(uintptr_t)ring->dequeue) & (u64)~ERST_PTR_MASK);
 
 	/* set ERST count with the number of entries in the segment table */
 	val = mmio_read32(&ir_set->erst_size);
@@ -392,7 +394,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 	/* this is the event ring segment table pointer */
 	u64 val_64 = xhci_readq(&ir_set->erst_base);
 	val_64 &= ERST_PTR_MASK;
-	val_64 |= ((dma_addr_t)erst->entries & ~ERST_PTR_MASK);
+	val_64 |= (dma_hi64 | (u64)((dma_addr_t)erst->entries & ~ERST_PTR_MASK));
 
 	xhci_writeq(&ir_set->erst_base, val_64);
 }
@@ -467,7 +469,7 @@ void xhci_ring_consume_event(struct xhci_ctrl *ctrl)
  * one per event. */
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 {
-	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
+	xhci_intr_ack_events(ctrl->ir_set, xhci_dma_addr64(ctrl, (dma_addr_t)ctrl->event_ring->dequeue));
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the

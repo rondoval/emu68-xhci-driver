@@ -28,6 +28,7 @@ struct xhci_ring
 	u16 stream_id; /* SS bulk stream ring: the stream id this ring serves (doorbell target); 0 = default ring */
 	u32 num_segs;
 	u32 max_packet_size;
+	u32 dma_hi; /* upper 32 bits of 64-bit DMA bus addresses */
 
 	/* This ring's in-flight TDs.  Owned and tracked by the endpoint layer
 	 * (xhci-td.c is the only code that looks inside); transfer rings only,

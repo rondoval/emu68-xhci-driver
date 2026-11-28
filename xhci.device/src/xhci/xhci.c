@@ -103,7 +103,7 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	if (!scratchpad->sp_array)
 		goto fail_sp2;
 
-	ctrl->dcbaa->dev_context_ptrs[0] = le64(scratchpad->sp_array);
+	ctrl->dcbaa->dev_context_ptrs[0] = le64(xhci_dma_addr64(ctrl, (dma_addr_t)scratchpad->sp_array));
 	cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(ctrl->dcbaa->dev_context_ptrs[0]), DMA_ReadFromRAM);
 
 	const u32 page_size = ctrl->page_size;
@@ -117,7 +117,7 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	scratchpad->scratchpad = buf;
 	for (u32 i = 0; i < num_sp; i++)
 	{
-		scratchpad->sp_array[i] = le64(scratchpad->scratchpad + (i * page_size));
+		scratchpad->sp_array[i] = le64(xhci_dma_addr64(ctrl, (dma_addr_t)((uintptr_t)scratchpad->scratchpad + (i * page_size))));
 		buf += page_size;
 	}
 
@@ -179,7 +179,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the pointer in DCBAA register */
-	xhci_writeq(&hcor->or_dcbaap, (dma_addr_t)ctrl->dcbaa);
+	xhci_writeq(&hcor->or_dcbaap, xhci_dma_addr64(ctrl, (dma_addr_t)ctrl->dcbaa));
 
 	/* Command ring control pointer register initialization.  This and the
 	 * allocations below leak nothing on failure: xhci_register's err_pool
@@ -192,10 +192,10 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the address in the Command Ring Control register */
-	u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
+	u64 trb_64 = xhci_dma_addr64(ctrl, xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring));
 	u64 val_64 = xhci_readq(&hcor->or_crcr);
 	val_64 = (val_64 & (u64)(CMD_RING_ADDR_MASK | 1)) |
-			 (trb_64 & (u64) ~(CMD_RING_ADDR_MASK));
+			 (trb_64 & ~((u64)CMD_RING_ADDR_MASK));
 	xhci_writeq(&hcor->or_crcr, val_64);
 
 	/* write the address of db register */

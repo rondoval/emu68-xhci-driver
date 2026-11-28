@@ -1227,7 +1227,7 @@ s8 xhci_ep_streams_build(struct ep_context *ep_ctx, u16 num_streams, u8 max_pstr
 
         /* deq | DCS from the fresh ring, plus the primary-TR context type */
         st->ctx_array[id].stream_ring =
-            le64((u64)xhci_ring_get_new_dequeue_ptr(ring) | SCT_FOR_CTX(SCT_PRI_TR));
+            le64(xhci_dma_addr64(ctrl, xhci_ring_get_new_dequeue_ptr(ring) | SCT_FOR_CTX(SCT_PRI_TR)));
     }
     /* MUST stay clean+invalidate (flags 0): the xHC WRITES stream contexts
      * (it saves TR Dequeue Pointers into this array on stream switches and
