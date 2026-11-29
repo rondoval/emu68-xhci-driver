@@ -76,6 +76,7 @@ struct XHCIDevice
 	struct Library *gic400Base;
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
+	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */
 	volatile UBYTE resetWarned;        /* Ctrl-Amiga-Amiga seen: the unit tasks drain, then halt */
 	volatile UWORD resetPendingUnits;  /* units still to halt; the last one reports done */
 

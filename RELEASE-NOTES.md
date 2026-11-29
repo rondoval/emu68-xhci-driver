@@ -21,37 +21,32 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
-# Release notes — xhci.device 6.5
+# Release notes — xhci.device 6.6
 
 Changes since v6.4.
-
-USB audio plays cleanly at high rates, and isochronous streams cost far less
-CPU.
 
 ---
 
 ## Improvements
 
-- **Isochronous streams interrupt far less.** Playback raised an interrupt
-  for every packet, 8000 a second on a high-speed audio interface, and a
-  fast IN endpoint one a millisecond. Completions now come in batches, every
-  1 to 8 ms as the stream's queue allows, and a stream and its feedback
-  endpoint are served together: 192 kHz playback on a CM4 takes about 8 % of
-  the CPU instead of about 40 %, with some 250 interrupts a second instead
-  of about 7,000.
+- **Isochronous streams interrupt far less.** Completions come in batches every 1 to 8 ms
+  instead of one interrupt per packet: 192 kHz USB audio playback on a CM4 takes about 8 %
+  of the CPU instead of about 40 %.
 
 ---
 
 ## Bug fixes
 
-- **High-rate USB audio played with dropouts.** A playback stream lost about
-  one microframe in 25 when what it gave the driver to hold ahead was less
-  than about 5 ms. At 176.4 and 192 kHz that was audible. The driver now
-  asks only the lead the controller needs.
-- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still
-  writing.** The USB controller was stopped the moment the reset began, before
-  filesystems such as PFS3 had written their pending data; it now keeps running
-  until they have finished.
+- **High-rate USB audio played with dropouts,** audible at 176.4 and 192 kHz.
+- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still writing.**
+  The controller was stopped before PFS3 and the like had written their data.
+- **Taking a USB controller offline could corrupt memory** (`USBAddHardware ... REMOVE`, or
+  Neptune shutting down).
+- **A USB controller on PCIe taken offline could not be added back** until a reboot: the
+  Pi 4's USB 3 ports, or a card in a CM4's slot.
+- **The Pi's own USB-C port could answer up to 0.1 s late.**
+- **Opening and closing the driver at the same moment** could leave a unit answering "unit
+  busy" until a reboot. Rare: only the USB stack opens it.
 
 ---
 
