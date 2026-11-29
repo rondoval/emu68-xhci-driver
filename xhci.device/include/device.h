@@ -63,6 +63,8 @@ struct XHCIUnit
 	u32 irq_line;
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
+	BOOL bcm2712_mode;	  /* Raspberry Pi 5 RP1 xHCI: 64-bit DMA offset + timer-polled events */
+	u32 dma_hi;		  /* Upper 32 bits of 64-bit DMA addresses (0x10 on Pi 5 RP1) */
 	char vendor_str[5];
 	char device_str[5];
 };

@@ -160,7 +160,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
 static s32 xhci_open_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
-    if (base->utilityBase != NULL && base->gic400Base != NULL)
+    if (base->utilityBase != NULL)
         return 0;
 
     xhci_close_libraries(base);
@@ -175,9 +175,7 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     base->gic400Base = OpenLibrary((CONST_STRPTR) "gic400.library", 0);
     if (base->gic400Base == NULL)
     {
-        Kprintf("[xhci] %s: Failed to open gic400.library\n", __func__);
-        xhci_close_libraries(base);
-        return -1;
+        Kprintf("[xhci] %s: gic400.library unavailable (OK on Pi 5 polled RP1 xHCI)\n", __func__);
     }
 
     return 0;

@@ -161,6 +161,7 @@ struct xhci_ctrl
 	u8 u1_host_exit_lat;  /* HCSPARAMS3 bits 7:0: root hub U1->U0 latency (us) */
 	u16 u2_host_exit_lat; /* HCSPARAMS3 bits 31:16: root hub U2->U0 latency (us) */
 	u32 page_size;		  /* PAGESIZE register decoded to bytes; cached at init */
+	u32 dma_hi;			  /* Upper 32 bits of 64-bit DMA bus addresses (0x10 on Pi 5 RP1) */
 
 	struct dma_mem_ctx dma_ctx; /* Emu68 (DMA-reachable) RAM regions; backs dmaPool */
 	struct dma_pool *dmaPool;	/* region-restricted DMA pool (Emu68 RAM) for DMA buffers */
@@ -235,6 +236,13 @@ struct xhci_ctrl
 	u32 profTicks;             /* tick divider for the report cadence */
 	u32 irq_t0;                /* ISR timestamp feeding XP_IRQ_TO_TASK */
 };
+
+/* Translate a 32-bit Emu68 physical/DMA address to a 64-bit controller bus address
+ * (adds ((u64)ctrl->dma_hi << 32) on Pi 5 RP1; identity when dma_hi == 0). */
+static inline u64 xhci_dma_addr64(const struct xhci_ctrl *ctrl, dma_addr_t pa)
+{
+	return pa ? (((u64)ctrl->dma_hi << 32) | (u64)pa) : 0ULL;
+}
 
 /* DMA cache maintenance comes straight from emu68-common's cache_ops.h
  * (cache_pre_dma / cache_post_dma / DMAF_NoSync), included above. */

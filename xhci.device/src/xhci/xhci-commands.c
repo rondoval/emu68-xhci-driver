@@ -205,7 +205,7 @@ static BOOL xhci_queue_command(struct usb_device *udev, trb_type cmd, dma_addr_t
     /* the handler first: a TRB on the ring without one would still run, and
      * its completion would find nobody waiting */
     struct pending_command *pending_cmd = pool_zalloc(ctrl->metaPool, sizeof(struct pending_command));
-    dma_addr_t trb_dma = pending_cmd ? xhci_ring_enqueue_command(ctrl->cmd_ring, cmd, udev->slot_id, addr, ep) : 0;
+    dma_addr_t trb_dma = pending_cmd ? xhci_ring_enqueue_command(ctrl->cmd_ring, cmd, udev->slot_id, xhci_dma_addr64(ctrl, addr), ep) : 0;
     if (trb_dma == 0)
     {
         Kprintf("Failed to queue command %s\n", xhci_command_type_name(cmd));
@@ -376,7 +376,7 @@ static void handle_enable_slot(struct xhci_ctrl *ctrl, struct pending_command *c
     KprintfT("assigned slot_id=%lu\n", (ULONG)slot_id);
 
     /* Point to output device context in dcbaa. */
-    ctrl->dcbaa->dev_context_ptrs[slot_id] = le64((dma_addr_t)udev->out_ctx->bytes);
+    ctrl->dcbaa->dev_context_ptrs[slot_id] = le64(xhci_dma_addr64(ctrl, (dma_addr_t)udev->out_ctx->bytes));
 
     cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[slot_id], sizeof(__le64), DMA_ReadFromRAM);
     KprintfT("DCBAA[%lu]=%lx\n", (ULONG)slot_id, (ULONG)le64(ctrl->dcbaa->dev_context_ptrs[slot_id]));
@@ -618,7 +618,7 @@ void xhci_dispatch_command_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
          * position so restart resumes with queued commands instead of the
          * aborted TRB.
          */
-        u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
+        u64 trb_64 = xhci_dma_addr64(ctrl, xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring));
         xhci_writeq(&ctrl->hcor->or_crcr,
                     trb_64 & (u64)~CMD_RING_ADDR_MASK);
 

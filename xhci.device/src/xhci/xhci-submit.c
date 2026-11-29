@@ -360,7 +360,7 @@ inline static u32 xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring,
 		const u32 remainder = xhci_td_remainder(offset, buf.length, td_len, ep_ring->max_packet_size, more);
 		td_trb_addrs[emitted++] = xhci_ring_enqueue_trb_ns(ep_ring, opts->within_td || more,
 														   buf.addr, /* field 0 (dma_addr_t is 32-bit) */
-														   0,		 /* field 1 */
+														   buf.addr ? ep_ring->dma_hi : 0, /* field 1 */
 														   TRB_LEN(buf.length) | TRB_TD_SIZE(remainder) | TRB_INTR_TARGET(0),
 														   control);
 

@@ -207,7 +207,9 @@ static inline u32 Do_CMD_DEVICE_QUERY(struct IORequest *io)
         switch (tag->ti_Tag)
         {
         case UHA_Manufacturer:
-            if (!unit->xhci_ctrl->pci_dev)
+            if (unit->bcm2712_mode)
+                *out = (ULONG)(APTR) "Raspberry Pi";
+            else if (!unit->xhci_ctrl->pci_dev)
                 *out = (ULONG)(APTR) "Broadcom";
             else if (unit->xhci_ctrl->pci_dev->vendor == 0x1106)
                 *out = (ULONG)(APTR) "VIA Labs";
@@ -220,7 +222,9 @@ static inline u32 Do_CMD_DEVICE_QUERY(struct IORequest *io)
             filled++;
             break;
         case UHA_ProductName:
-            if (!unit->xhci_ctrl->pci_dev)
+            if (unit->bcm2712_mode)
+                *out = (ULONG)(APTR) "RP1 xHCI";
+            else if (!unit->xhci_ctrl->pci_dev)
                 *out = (ULONG)(APTR) "BCM2711 xHCI";
             else if (unit->xhci_ctrl->pci_dev->device == 0x3483)
                 *out = (ULONG)(APTR) "VL805 xHCI";
