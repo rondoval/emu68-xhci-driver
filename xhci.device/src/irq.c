@@ -41,6 +41,15 @@ static inline void xhci_irq_enable_runtime(struct xhci_ctrl *ctrl)
 	mmio_write32(ctrl->iman_base | IMAN_IP | IMAN_IE, &ctrl->ir_set->irq_pending); /* IE=1, clear IP */
 }
 
+/* The gate opened again: IE only.  An interrupt the xHC latched in IP while
+ * the gate was shut stays pending and fires at once; clearing it here would
+ * leave its events to the next ERDP write, the task's tick.  The server
+ * clears IP when it shuts the gate (xhci_irq_disable_runtime()). */
+static inline void xhci_irq_reopen_runtime(struct xhci_ctrl *ctrl)
+{
+	mmio_write32(ctrl->iman_base | IMAN_IE, &ctrl->ir_set->irq_pending); /* IE=1, IP kept */
+}
+
 /*
  * The runtime gate: shut by the interrupt server, opened again by the unit
  * task once it has drained the event ring.
@@ -72,7 +81,7 @@ static inline void xhci_irq_unmask(struct XHCIUnit *unit)
 		UnmaskIntVector(unit->xhci_ctrl->pci_dev, 0);
 	}
 	else
-		xhci_irq_enable_runtime(unit->xhci_ctrl);
+		xhci_irq_reopen_runtime(unit->xhci_ctrl);
 }
 
 static inline void xhci_irq_update_cmd(struct xhci_ctrl *ctrl, BOOL enable)
@@ -114,7 +123,12 @@ ULONG xhci_int_isr(struct ExecBase *SysBase asm("a6"), struct XHCIUnit *unit asm
 	 * so the sample measures the LAST signal-to-pickup gap. */
 	ctrl->irq_t0 = get_time();
 #endif
-	Signal(unit->task, 1UL << unit->irq_signal);
+	/* UnitClose() stops the unit task before it removes this server, and the
+	 * task clears unit->task as it ends: no task, no signal (the gate stays
+	 * shut, so nothing fires again). */
+	struct Task *task = unit->task;
+	if (task)
+		Signal(task, 1UL << unit->irq_signal);
 
 	return 1;
 }
