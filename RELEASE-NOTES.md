@@ -23,7 +23,7 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
-# Release notes — xhci-legacy.device 5.7
+# Release notes — xhci-legacy.device 5.8
 
 Changes since v5.6.
 
@@ -31,10 +31,14 @@ Changes since v5.6.
 
 ## Bug fixes
 
-- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still
-  writing.** The USB controller was stopped the moment the reset began, before
-  filesystems such as PFS3 had written their pending data; it now keeps running
-  until they have finished.
+- **Ctrl-Amiga-Amiga no longer loses what a filesystem on a USB drive was still writing.**
+  The controller was stopped before PFS3 and the like had written their data.
+- **Taking a USB controller offline could corrupt memory.**
+- **A USB controller on PCIe taken offline could not be added back** until a reboot: the
+  Pi 4's USB 3 ports, or a card in a CM4's slot.
+- **The Pi's own USB-C port could answer up to 0.1 s late.**
+- **Opening and closing the driver at the same moment** could leave a unit answering "unit
+  busy" until a reboot. Rare: only the USB stack opens it.
 
 ---
 

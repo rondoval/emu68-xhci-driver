@@ -252,6 +252,7 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
 
     base->resetWarned = 0;
     base->resetPendingUnits = 0;
+    InitSemaphore(&base->openLock);
     if (reset_guard_install(&base->resetGuard, SysBase, xhci_reset_prepare, base,
                             (CONST_STRPTR)deviceName))
         reset_guard_set_defer(&base->resetGuard, xhci_reset_defer);
@@ -261,8 +262,11 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     return base;
 }
 
-void openLib(struct USBIORequest *io asm("a1"), LONG unitNumber asm("d0"),
-             ULONG flags asm("d1"), struct XHCIDevice *base asm("a6"))
+/*
+ * open_device - OpenDevice()'s work, under openLock (openLib()).
+ */
+static void open_device(struct USBIORequest *io, LONG unitNumber, ULONG flags __attribute__((unused)),
+                        struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
     BOOL firstOpen = FALSE;
@@ -360,7 +364,24 @@ void openLib(struct USBIORequest *io asm("a1"), LONG unitNumber asm("d0"),
     return;
 }
 
-ULONG closeLib(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"))
+/*
+ * openLib - OpenDevice().  Exec calls it under Forbid(), which the open's
+ * waits break: openLock keeps a close, or another open, from running in
+ * between, and an expunge out (expungeLib()).
+ */
+void openLib(struct USBIORequest *io asm("a1"), LONG unitNumber asm("d0"),
+             ULONG flags asm("d1"), struct XHCIDevice *base asm("a6"))
+{
+    struct ExecBase *SysBase = base->sysBase;
+    ObtainSemaphore(&base->openLock);
+    open_device(io, unitNumber, flags, base);
+    ReleaseSemaphore(&base->openLock);
+}
+
+/*
+ * close_device - CloseDevice()'s work, under openLock (closeLib()).
+ */
+static void close_device(struct USBIORequest *io, struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
     struct XHCIUnit *unit = (struct XHCIUnit *)io->req.io_Unit;
@@ -377,14 +398,23 @@ ULONG closeLib(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a
     base->device.dd_Library.lib_OpenCnt--;
 
     if (base->device.dd_Library.lib_OpenCnt == 0)
-    {
         xhci_close_libraries(base);
-        if (base->device.dd_Library.lib_Flags & LIBF_DELEXP)
-        {
-            return expungeLib(base);
-        }
-    }
+}
 
+/*
+ * closeLib - CloseDevice(), under openLock like openLib(); an expunge asked
+ * for meanwhile runs once the lock is free again.
+ *
+ * Return: expungeLib()'s segment list when the close expunged, else 0.
+ */
+ULONG closeLib(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"))
+{
+    struct ExecBase *SysBase = base->sysBase;
+    ObtainSemaphore(&base->openLock);
+    close_device(io, base);
+    ReleaseSemaphore(&base->openLock);
+    if (base->device.dd_Library.lib_OpenCnt == 0 && (base->device.dd_Library.lib_Flags & LIBF_DELEXP))
+        return expungeLib(base);
     return 0;
 }
 
@@ -392,7 +422,8 @@ ULONG expungeLib(struct XHCIDevice *base asm("a6"))
 {
     struct ExecBase *SysBase = base->sysBase;
     KprintfT("[xhci] %s: Expunging device\n", __func__);
-    if (base->device.dd_Library.lib_OpenCnt > 0)
+    /* An open or close still under way holds openLock across its waits */
+    if (base->device.dd_Library.lib_OpenCnt > 0 || !AttemptSemaphore(&base->openLock))
     {
         KprintfT("[xhci] %s: Device is still open, cannot expunge\n", __func__);
         base->device.dd_Library.lib_Flags |= LIBF_DELEXP;
@@ -405,10 +436,13 @@ ULONG expungeLib(struct XHCIDevice *base asm("a6"))
         if (!reset_guard_remove(&base->resetGuard))
         {
             KprintfT("[xhci] %s: reset guard not removable, staying resident\n", __func__);
+            ReleaseSemaphore(&base->openLock);
             return 0;
         }
 
         ULONG segList = base->segList;
+        /* Nobody waits for it: no open or close runs, and under Forbid() none starts */
+        ReleaseSemaphore(&base->openLock);
 
         /* Remove yourself from list of devices */
         Forbid();
