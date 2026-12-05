@@ -23,6 +23,21 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci-legacy.device 5.9
+
+Changes since v5.8.
+
+---
+
+## Bug fixes
+
+- **The Pi 4's USB-A ports could stay dead after a start:** no device on them worked. When
+  the event ring segment table (ERST) crossed a 4 KB page boundary, the VL805 could not read
+  it and reported nothing at all. Whether it crossed depended on where the table landed in
+  memory, so it came and went between starts.
+
+---
+
 # Release notes — xhci-legacy.device 5.8
 
 Changes since v5.6.
