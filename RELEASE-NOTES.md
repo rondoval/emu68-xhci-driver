@@ -21,6 +21,23 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci.device 6.7
+
+Changes since v6.6.
+
+---
+
+## Bug fixes
+
+- **The Pi 4's USB-A ports could stay dead after a start:** no device on them worked, and
+  Neptune USB and `USBList` hung. When the event ring segment table (ERST) crossed a 4 KB
+  page boundary, the VL805 could not read it and reported nothing at all. Whether it crossed
+  depended on where the table landed in memory, so it came and went between starts.
+- **A USB controller that stops answering no longer hangs the USB stack:** the driver gives up
+  on a command after 2 seconds.
+
+---
+
 # Release notes — xhci.device 6.6
 
 Changes since v6.4.
