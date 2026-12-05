@@ -523,11 +523,76 @@ static const command_handler command_handlers[] = {
     [TRB_RESET_DEV] = handle_reset_device,    /* Reset Device Command */
 };
 
+/*
+ * xhci_cmd_ring_resume_ptr - where the command ring resumes after it stopped
+ * @ctrl: the controller
+ *
+ * At the next queued command: its TRB has not run (the abort held the
+ * doorbell, or the controller stopped in front of it).  A queued TRB carries
+ * the ring's cycle state at its position, which is the RCS the restart
+ * needs.  With nothing queued, at the software enqueue position.
+ *
+ * Return: the CRCR value, pointer and RCS.
+ */
+static u64 xhci_cmd_ring_resume_ptr(struct xhci_ctrl *ctrl)
+{
+    const struct MinNode *head = ctrl->pending_commands.mlh_Head;
+    if (!head->mln_Succ)
+        return xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
+
+    const struct pending_command *next = (const struct pending_command *)head;
+    const union xhci_trb *trb = (const union xhci_trb *)next->cmd_trb_dma;
+    return (u64)next->cmd_trb_dma | (le32(trb->generic.field[3]) & TRB_CYCLE);
+}
+
+/*
+ * xhci_cmd_ring_stopped - restart the command ring after a timed-out command
+ * @ctrl: the controller
+ *
+ * Runs on the Command Ring Stopped event that ends an abort, when that event
+ * has not come CMD_ABORT_TIMEOUT_MS after the abort, and when a command timed
+ * out on a ring that was not running at all.  The timed-out command is the
+ * head with its deadline cleared, unless the abort's own completion
+ * (COMP_CMD_ABORT) has retired it already; it is failed here.  The doorbell
+ * stays held (cmd_abort_pending) while the failure queues follow-up commands,
+ * a Disable Slot for one, until CRCR points at the next queued command: a
+ * doorbell rung before that would restart the ring wherever it stopped.
+ */
+static void xhci_cmd_ring_stopped(struct xhci_ctrl *ctrl)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    struct MinNode *head = ctrl->pending_commands.mlh_Head;
+
+    ctrl->cmd_abort_pending = TRUE;
+    if (head->mln_Succ && !((struct pending_command *)head)->deadline_active)
+    {
+        struct pending_command *timed_out_cmd = (struct pending_command *)head;
+
+        Kprintf("Failing timed out %s slot=%ld trb_dma=%lx\n",
+                xhci_command_type_name(timed_out_cmd->type),
+                timed_out_cmd->udev ? (LONG)timed_out_cmd->udev->slot_id : -1L,
+                (ULONG)timed_out_cmd->cmd_trb_dma);
+        Remove((struct Node *)timed_out_cmd);
+        xhci_fail_timed_out_command(timed_out_cmd);
+        pool_free(ctrl->metaPool, timed_out_cmd);
+    }
+
+    /* CRCR takes a new pointer only while the ring is stopped */
+    xhci_writeq(&ctrl->hcor->or_crcr, xhci_cmd_ring_resume_ptr(ctrl) & (u64)~CMD_RING_ADDR_MASK);
+    ctrl->cmd_abort_pending = FALSE;
+
+    if (ctrl->pending_commands.mlh_Head->mln_Succ)
+    {
+        xhci_start_head_command_clock(ctrl);
+        xhci_db_ring(ctrl->dba, 0, DB_VALUE_HOST);
+    }
+}
+
 /* Command ring timeout handler
  * Called every UNIT_TASK_POLL_DELAY_MS ticks.
  *
  * Only the HEAD command is ever executing; the rest queue behind it.
- * When the head has been outstanding for CMD_TIMEOUT_TICKS without a
+ * When the head has been outstanding for CMD_TIMEOUT_MS without a
  * hardware completion event, we initiate the xHCI Command Abort sequence
  * per spec §4.6.1.2:
  *   1. Assert CA bit in CRCR.
@@ -535,13 +600,24 @@ static const command_handler command_handlers[] = {
  *   3. HC generates COMP_CMD_STOP.
  *
  * While cmd_abort_pending is TRUE, xhci_queue_command suppresses the
- * doorbell so newly queued TRBs stay queued and are executed when the ring restarts.
+ * doorbell so newly queued TRBs stay queued and are executed when the ring
+ * restarts.  A controller that posts neither event, or one whose ring was
+ * not running at all, has its timed-out command failed all the same
+ * (xhci_cmd_ring_stopped): no command may wait for good, nor the stack's
+ * request behind it.
  */
 void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
 {
-    /* Already waiting for COMP_CMD_ABORT + COMP_CMD_STOP events — do nothing. */
     if (ctrl->cmd_abort_pending)
+    {
+        if (!time_deadline_passed(get_time(), ctrl->cmd_abort_deadline_us))
+            return; /* still waiting for COMP_CMD_ABORT + COMP_CMD_STOP */
+
+        Kprintf("No Command Ring Stopped event %lu ms after the abort (CRCR 0x%lx); taking the ring as stopped\n",
+                (ULONG)CMD_ABORT_TIMEOUT_MS, (ULONG)xhci_readq(&ctrl->hcor->or_crcr));
+        xhci_cmd_ring_stopped(ctrl);
         return;
+    }
 
     /* Only the head command is executing; ignore the rest. */
     struct MinNode *head = ctrl->pending_commands.mlh_Head;
@@ -560,16 +636,18 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
             (ULONG)cmd->cmd_trb_dma,
             cmd->udev ? (LONG)cmd->udev->slot_id : -1L);
 
+    cmd->deadline_active = FALSE;
     u64 crcr = xhci_readq(&ctrl->hcor->or_crcr);
     if (!(crcr & CMD_RING_RUNNING))
     {
-        Kprintf("Command ring already stopped\n");
-        // TODO restart controller?
+        /* Nothing to abort: the controller is not executing the ring */
+        Kprintf("Command ring not running; failing the command\n");
+        xhci_cmd_ring_stopped(ctrl);
         return;
     }
 
     ctrl->cmd_abort_pending = TRUE;
-    cmd->deadline_active = FALSE;
+    ctrl->cmd_abort_deadline_us = get_time() + CMD_ABORT_TIMEOUT_MS * 1000UL;
     /* Ring is running — assert CA and wait for hardware events. */
     xhci_writeq(&ctrl->hcor->or_crcr, CMD_RING_ABORT);
 }
@@ -584,50 +662,18 @@ void xhci_dispatch_command_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
     const dma_addr_t trb_addr = (dma_addr_t)le64(event->event_cmd.cmd_trb);
 
     /* COMP_CMD_STOP means the command ring has stopped after a CA abort.
-     * The aborted command is handled by COMP_CMD_ABORT below; here we only
-     * clear the abort state and restart the ring for queued commands. */
+     * The aborted command is handled by COMP_CMD_ABORT below; here the abort
+     * ends and the ring restarts for the queued commands.  One that comes
+     * after the abort timed out finds the ring restarted already. */
     if (comp == COMP_CMD_STOP)
     {
+        if (!ctrl->cmd_abort_pending)
+        {
+            Kprintf("Command Ring Stopped after the abort timed out; ignored\n");
+            return;
+        }
         Kprintf("Command Ring Stopped; restarting\n");
-
-        struct pending_command *timed_out_cmd = NULL;
-        struct MinNode *head = ctrl->pending_commands.mlh_Head;
-        if (head->mln_Succ)
-        {
-            struct pending_command *head_cmd = (struct pending_command *)head;
-            if (!head_cmd->deadline_active)
-                timed_out_cmd = head_cmd;
-        }
-
-        ctrl->cmd_abort_pending = FALSE;
-
-        if (timed_out_cmd)
-        {
-            Kprintf("Missing Command Abort completion; failing timed out %s slot=%ld trb_dma=%lx on Command Ring Stop\n",
-                    xhci_command_type_name(timed_out_cmd->type),
-                    timed_out_cmd->udev ? (LONG)timed_out_cmd->udev->slot_id : -1L,
-                    (ULONG)timed_out_cmd->cmd_trb_dma);
-            Remove((struct Node *)timed_out_cmd);
-            xhci_fail_timed_out_command(timed_out_cmd);
-            pool_free(ctrl->metaPool, timed_out_cmd);
-        }
-
-        /*
-         * After a Command Abort the HC has stopped on the old command ring
-         * dequeue pointer. Reprogram CRCR to the next software enqueue
-         * position so restart resumes with queued commands instead of the
-         * aborted TRB.
-         */
-        u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
-        xhci_writeq(&ctrl->hcor->or_crcr,
-                    trb_64 & (u64)~CMD_RING_ADDR_MASK);
-
-        /* Restart only if there are still pending commands. */
-        if (ctrl->pending_commands.mlh_Head->mln_Succ)
-        {
-            xhci_start_head_command_clock(ctrl);
-            xhci_db_ring(ctrl->dba, 0, DB_VALUE_HOST);
-        }
+        xhci_cmd_ring_stopped(ctrl);
         return;
     }
 

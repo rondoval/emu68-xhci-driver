@@ -167,7 +167,6 @@ static void xhci_scratchpad_free(struct xhci_ctrl *ctrl)
 static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 						 struct xhci_hcor *hcor)
 {
-	struct ExecBase *SysBase = ctrl->sysBase;
 	uint32_t val;
 
 	/* DCBAA initialization */
@@ -224,14 +223,19 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	ctrl->erst.erst_size = erst_max;
 	ctrl->erst.num_entries = event_ring_segs;
 
+	/* The xHCI spec puts no boundary on the Event Ring Segment Table, but the
+	 * VL805 fetches the whole table with one PCIe read, and PCIe forbids a
+	 * request that crosses a 4 KB boundary: the root port drops it as a
+	 * malformed TLP, the VL805 never learns where its event ring is and posts
+	 * no event at all, not even the first command's completion.  Aligned to
+	 * its own size, the table never crosses a page. */
 	const u32 erst_bytes = sizeof(struct xhci_erst_entry) * event_ring_segs;
-	ctrl->erst.entries = dma_zalloc(ctrl->dmaPool, XHCI_ALIGNMENT, erst_bytes);
+	ctrl->erst.entries = xhci_malloc_page_bounded(ctrl, erst_bytes, XHCI_ALIGNMENT);
 	if (!ctrl->erst.entries)
 	{
 		Kprintf("unable to allocate ERST entries\n");
 		return -ENOMEM;
 	}
-	cache_pre_dma(ctrl->erst.entries, erst_bytes, DMA_ReadFromRAM);
 
 	/* Event ring does not maintain link TRB */
 	ctrl->event_ring = xhci_ring_alloc(ctrl, event_ring_segs, FALSE, TRUE, 0, 0);

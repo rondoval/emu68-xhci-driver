@@ -192,6 +192,7 @@ struct xhci_ctrl
 
 	struct MinList pending_commands; /* list of pending commands */
 	BOOL cmd_abort_pending;			 /* TRUE while CA bit is asserted; doorbell suppressed */
+	u32 cmd_abort_deadline_us;		 /* while cmd_abort_pending: when the ring is taken as stopped */
 
 	/* Transfer-plane lock: the unit task holds it around each of its work
 	 * blocks (event processing, command dispatch, timeout scans) and the

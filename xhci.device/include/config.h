@@ -42,6 +42,10 @@
 #define XHCI_RESET_DEADLINE_MS 7000
 /* Command ring timeout: 5 seconds */
 #define CMD_TIMEOUT_MS 5000
+/* After a Command Abort the xHC reports the ring stopped; a controller that
+ * has not within this long is taken as stopped anyway, so the aborted command
+ * and those queued behind it are not left unanswered (Linux waits 2 s too). */
+#define CMD_ABORT_TIMEOUT_MS 2000
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16
