@@ -23,6 +23,23 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci-legacy.device 5.10
+
+Changes since v5.9.
+
+---
+
+## Bug fixes
+
+- **A device plugged in after a safe eject is now found** on the CM4's USB port and the
+  Pi 4's USB-C port. Ejecting a drive switched the port off in a way this controller does
+  not recover from: nothing plugged in there afterwards was noticed until a reboot.
+- **A suspended USB device can now wake itself** on those ports, a hub plugged into them
+  included: a key press on a suspended keyboard brings it back. Before, it stayed asleep
+  and did not type.
+
+---
+
 # Release notes — xhci-legacy.device 5.9
 
 Changes since v5.8.

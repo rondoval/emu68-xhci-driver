@@ -42,7 +42,8 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
 - **Working devices** — keyboards, mice and other HID, thumb drives and other mass
   storage, and USB audio cards.
 - **Link power management** — USB 3.0 U1/U2, USB 2.0 hardware LPM (L1) and Latency
-  Tolerance Messaging, plus suspend with the correct ring-stop ordering.
+  Tolerance Messaging, plus suspend with the correct ring-stop ordering and resume,
+  including a device that wakes itself (remote wakeup).
 - **ROM-able** — the driver contains no writable data sections.
 
 ## Requirements
