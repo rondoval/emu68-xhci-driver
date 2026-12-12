@@ -183,10 +183,11 @@ static void xhci_endpoint_copy(struct xhci_ctrl *ctrl,
 
 /**
  * Copy output xhci_slot_ctx to the input xhci_slot_ctx.
- * Useful when you want to change one particular aspect of the endpoint
- * and then issue a configure endpoint command.
- * Only the context entries field matters, but
- * we'll copy the whole thing anyway.
+ * Useful when you want to change one particular aspect of the slot
+ * and then issue a Configure Endpoint or Evaluate Context command.
+ * Slot State and USB Device Address are not copied: the xHC alone sets them
+ * (xHCI 4.5.3), and as input both are 0 (4.5.2).  The input context is the
+ * device's own and is reused, by the re-address after a device reset too.
  *
  * @param ctrl	Host controller data structure
  * @param in_ctx contains the inpout context
@@ -202,7 +203,7 @@ static void xhci_slot_copy(struct xhci_ctrl *ctrl, struct xhci_container_ctx *in
     in_slot_ctx->dev_info = out_slot_ctx->dev_info;
     in_slot_ctx->dev_info2 = out_slot_ctx->dev_info2;
     in_slot_ctx->tt_info = out_slot_ctx->tt_info;
-    in_slot_ctx->dev_state = out_slot_ctx->dev_state;
+    in_slot_ctx->dev_state = 0;
 }
 
 static void build_route_string(struct usb_device *udev)
@@ -526,7 +527,7 @@ static void xhci_update_hub_tt(struct usb_device *udev, struct xhci_container_ct
  * the output copy, carry the slot context over, optionally carry one endpoint
  * context (copy_ep >= 0), and re-apply the stack-supplied hub facts.
  * xhci_evaluate_mel deliberately does NOT use this: Evaluate Context must not
- * carry endpoint/hub state and zeroes dev_state itself. */
+ * carry endpoint/hub state. */
 static void xhci_refresh_input_from_output(struct usb_device *udev, struct xhci_container_ctx *in_ctx, s16 copy_ep)
 {
     struct ExecBase *SysBase = udev->sysBase;
@@ -1235,9 +1236,6 @@ void xhci_evaluate_mel(struct usb_device *udev, struct xhci_xfer *req)
     cache_post_dma(udev->out_ctx->bytes, udev->out_ctx->size, 0);
     xhci_slot_copy(ctrl, udev->in_ctx, udev->out_ctx);
     xhci_update_mel_in_input_ctx(udev);
-
-    struct xhci_slot_ctx *slot = xhci_get_slot_ctx(ctrl, udev->in_ctx);
-    slot->dev_state = 0;
 
     KprintfT("Evaluate Context: MEL=%lu us for slot %lu\n",
              (ULONG)udev->lpm.max_exit_latency_us, (ULONG)udev->slot_id);
