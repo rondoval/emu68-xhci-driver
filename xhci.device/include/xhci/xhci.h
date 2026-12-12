@@ -114,11 +114,15 @@ struct xhci_scratchpad
 
 #define CTX_SIZE(_hcc) (HCC_64BYTE_CONTEXT(_hcc) ? 64 : 32)
 
-/* Controller quirks: set once at probe from the PCI identity (the onboard
- * BCM2711 controller needs none), checked as a bitmask.  Only bits with an
- * implementation behind them are defined. */
-#define XHCI_QUIRK_TRB_OVERFETCH BIT(0) /* VL805: HC prefetches past segment end; pad ring segment allocations */
-#define XHCI_QUIRK_SS_BULK_OUT   BIT(1) /* VL805: SS bulk OUT bursts corrupt for mass-storage behind a hub */
+/* Controller quirks: set once at probe from the PCI identity, or for the
+ * onboard BCM2711 controller (no PCI identity), checked as a bitmask.  Only
+ * bits with an implementation behind them are defined. */
+#define XHCI_QUIRK_TRB_OVERFETCH   BIT(0) /* VL805: HC prefetches past segment end; pad ring segment allocations */
+#define XHCI_QUIRK_SS_BULK_OUT     BIT(1) /* VL805: SS bulk OUT bursts corrupt for mass-storage behind a hub */
+/* Onboard BCM2711: a USB2 port disabled through PORTSC.PED no longer detects
+ * attach or detach until its power is cycled, so port disables are ignored
+ * (Linux XHCI_BROKEN_PORT_PED). */
+#define XHCI_QUIRK_BROKEN_PORT_PED BIT(2)
 
 /* Perf slots (emu68-common <perf.h>), reported as [xhci] every ~2 s from the
  * unit-task tick (XHCI_PROF_REPORT_TICKS).  Order must match

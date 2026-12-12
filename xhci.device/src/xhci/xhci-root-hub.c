@@ -1131,11 +1131,16 @@ static void xhci_roothub_handle_port_clear_feature(struct xhci_root_hub *rh, str
 			xhci_roothub_stall(req);
 			return;
 		}
-		else
+		if (rh->udev->controller->quirks & XHCI_QUIRK_BROKEN_PORT_PED)
 		{
-			reg |= PORT_PE;
-			mmio_write32(reg, &port->or_portsc);
+			/* A disabled port here never reports the device leaving or the
+			 * next one arriving: leave it enabled.  Nothing addresses a
+			 * device the stack has freed, and a new one is reset first. */
+			KprintfT("Port %lu: ignoring PORT_PE clear (broken port disable)\n", (ULONG)portNo);
+			break;
 		}
+		reg |= PORT_PE;
+		mmio_write32(reg, &port->or_portsc);
 		break;
 	case USB_PORT_FEAT_SUSPEND:
 		KprintfT("Clear port %lu PORT_SUSPEND\n", (ULONG)portNo);

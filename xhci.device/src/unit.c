@@ -141,12 +141,18 @@ static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *
 #define PCI_DEVICE_ID_VIA_VL805 0x3483
 
 /* Derive controller quirks from the PCI identity (mirrors the VL805 entries in
- * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller,
- * which needs no quirks (Linux only applies system-PM quirks there). */
+ * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller:
+ * Linux applies only system-PM quirks there, but its USB2 port goes deaf to
+ * attach and detach once software disables it (measured on a CM4), so port
+ * disables are ignored. */
 static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ctrl, struct pci_dev *pd)
 {
 	if (!pd)
+	{
+		ctrl->quirks |= XHCI_QUIRK_BROKEN_PORT_PED;
+		Kprintf("[xhci] %s: onboard controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
 		return;
+	}
 
 	if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
 	{
