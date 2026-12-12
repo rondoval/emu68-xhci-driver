@@ -1060,9 +1060,12 @@ void xhci_build_ep_toggle_reset_ctx(struct usb_device *udev, u8 ep_index)
     xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq = le64((u64)xhci_ring_get_new_dequeue_ptr(ring));
 }
 
-/* Apply stack-supplied hub facts (NSCMD_USB_UPDATE_HUB) to the slot context.
- * Hub fields are evaluated by Configure Endpoint (not Evaluate Context) —
- * legal in the Addressed state, where this normally runs. */
+/* Apply hub facts (NSCMD_USB_UPDATE_HUB) that arrive after the slot's first
+ * Configure Endpoint.  xHCI 4.5.2 takes the hub fields only from that first
+ * one, so an xHC that follows it keeps what that command carried; this late
+ * command is for a stack that configures a hub before sending its facts, as
+ * Linux does.  Neptune sends them first, and they ride on the first
+ * Configure Endpoint (xhci_update_hub_tt). */
 void xhci_apply_hub_update(struct usb_device *udev, struct xhci_xfer *req)
 {
     xhci_refresh_input_from_output(udev, udev->in_ctx, -1);

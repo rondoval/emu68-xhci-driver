@@ -251,7 +251,7 @@ struct UhcdEndpointDesc         /* one endpoint of a configure op */
  * A plain SET_CONFIGURATION populates only ceo_Add; a SET_INTERFACE populates
  * both add and drop. AFTER this op succeeds the stack issues the wire
  * SET_CONFIGURATION/SET_INTERFACE as a normal EP0 transfer, so the device
- * enters the new state. */
+ * enters the new state. A hub is the exception: see NSCMD_USB_UPDATE_HUB. */
 struct UhcdConfigureEndpoints   /* NSCMD_USB_CONFIGURE_ENDPOINTS */
 {
     ULONG   ceo_DeviceHandle;
@@ -268,6 +268,16 @@ struct UhcdDeconfigure          /* NSCMD_USB_DECONFIGURE (SET_CONFIGURATION 0) *
     ULONG   dco_DeviceHandle;
 };
 
+/* A hub's facts, from its hub descriptor. xHCI takes a hub's hub fields
+ * only from the slot's first Configure Endpoint (xHCI 4.5.2), and a hub need
+ * answer for its hub descriptor only once it is configured (USB 2.0
+ * 11.24.2.5). So for a hub the stack sends the wire SET_CONFIGURATION and the
+ * multi-TT SET_INTERFACE first, then this op, then the hub's first
+ * NSCMD_USB_CONFIGURE_ENDPOINTS, which carries the facts to the controller.
+ * Before that configure the HCD only keeps them; facts that come after it go
+ * to the controller in a command of their own, which an xHC that follows
+ * 4.5.2 ignores. After NSCMD_USB_RESET_DEVICE the stack sends them again
+ * before it rebuilds the hub's endpoints. */
 struct UhcdUpdateHub            /* NSCMD_USB_UPDATE_HUB */
 {
     ULONG   uho_DeviceHandle;

@@ -323,6 +323,12 @@ static u32 ctx_op_update_hub(struct xhci_ctrl *ctrl, struct xhci_xfer *io)
     udev->hub_hdr_dec_lat = op->uho_HdrDecLat; /* SS hubs: exit-latency math input */
     udev->hub_delay = op->uho_HubDelay;
 
+    /* xHCI 4.5.2: the xHC takes a hub's hub fields from the slot's first
+     * Configure Endpoint only.  Before that one the facts are just kept: the
+     * configure carries them (xhci_update_hub_tt). */
+    if (udev->slot_state != USB_DEV_SLOT_STATE_CONFIGURED)
+        return ctx_reply_error(io, UHIOERR_NO_ERROR);
+
     io->priv_flags |= REQ_CTX_OP;
     xhci_apply_hub_update(udev, io);
     return COMMAND_SCHEDULED;
