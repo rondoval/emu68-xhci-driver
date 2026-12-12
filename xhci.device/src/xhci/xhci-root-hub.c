@@ -750,15 +750,21 @@ static u32 rh_usb2_filter_link_change(struct xhci_root_hub *rh, u8 global, u32 p
  * @portsc: the port's PORTSC, just read
  *
  * A port the stack suspended is back in U0, by a host or a device-initiated
- * resume.  Reported once: the suspend ends with the report, and the hub
- * class's CLEAR_FEATURE(C_PORT_SUSPEND) then clears PLC.
+ * resume - or already in L1 (U2): with hardware LPM on, an idle link goes
+ * back there on its own, and may be there when the hub class reads the
+ * status.  Reported once: the suspend ends with the report, and the hub
+ * class's CLEAR_FEATURE(C_PORT_SUSPEND) then clears PLC.  Missed, the
+ * suspend would outlive the resume, and the next link change - L1 switched
+ * off when the device is freed - would read as a resume on a port with no
+ * device.
  *
  * Return: USB_PORT_STAT_C_SUSPEND or 0.
  */
 static u16 rh_usb2_resume_change(struct xhci_root_hub *rh, u8 global, u32 portsc)
 {
 	portsc = rh_usb2_filter_link_change(rh, global, portsc);
-	if (!(portsc & PORT_PLC) || (portsc & PORT_PLS_MASK) != XDEV_U0)
+	const u32 link_state = portsc & PORT_PLS_MASK;
+	if (!(portsc & PORT_PLC) || (link_state != XDEV_U0 && link_state != XDEV_U2))
 		return 0;
 
 	rh->ports[global - 1].usb2_suspended = FALSE;
