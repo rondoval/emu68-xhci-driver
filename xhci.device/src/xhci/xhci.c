@@ -61,6 +61,16 @@ static const char *const xhci_perf_names[XP_SLOT_COUNT] = {
 	[XP_DMA_SPLIT] = "dma_split",
 	[XP_LINK_CUT] = "link_cut",
 	[XP_LINK_PIECE] = "link_piece",
+	[XP_XFER_EVENT] = "xfer_event",
+	[XP_RT_DONE] = "rt_done",
+	[XP_RT_SCHED] = "rt_sched",
+	[XP_RT_OUT_REQ] = "rt_out_req",
+	[XP_RT_SUBMIT] = "rt_submit",
+};
+
+/* rt_out_req's histogram bounds, µs: the hook alone, then a mix pass in it */
+static const u32 xhci_rt_req_hist_bounds[XHCI_RT_REQ_HIST_BOUNDS] = {
+	1, 2, 3, 5, 8, 12, 20, 40, 80, 160, 320, 640,
 };
 
 static u32 xhci_get_page_size(struct xhci_ctrl *ctrl)
@@ -632,6 +642,9 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	/* ctrl arrives MEMF_CLEAR, so the slot arrays start zeroed. */
 	ctrl->perf = (struct perf){"xhci", xhci_perf_names, ctrl->perfSlots, XP_SLOT_COUNT};
+	ctrl->rtReqHist = (struct perf_hist){"xhci", "rt_out_req_us", xhci_rt_req_hist_bounds,
+										 ctrl->rtReqHistBuckets, XHCI_RT_REQ_HIST_BOUNDS};
+	ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
 	lock_prof_init(&ctrl->lockProf, "xhci");
 
 	s32 ret = xhci_reset(hcor);

@@ -505,9 +505,9 @@ BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
 /* RT ISO submission: the TD owns the mapped span; the endpoint stays in
  * RT_ISO_RUNNING.  Default ring only — RT-ISO endpoints never have streams. */
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              u16 frame, u16 dir, BOOL staging, dma_addr_t *trb_addrs, u32 trb_count)
+                              const struct xhci_rt_td_desc *desc, dma_addr_t *trb_addrs, u32 trb_count)
 {
-    if (!xhci_td_add_rt(ep_default_tds(ep_ctx), span, frame, dir, staging, trb_addrs, trb_count))
+    if (!xhci_td_add_rt(ep_default_tds(ep_ctx), span, desc, trb_addrs, trb_count))
     {
         Kprintf("Failed to add RT TD to active list\n");
         /* an RT TD's count is its cap (xhci_td_add_rt) */
@@ -747,7 +747,7 @@ static void ep_service(struct ep_context *ep_ctx)
 
 /* Halt recovery, once the endpoint is Stopped: the TD the controller stopped
  * in - the failed transfer's - is off the list already, so its ring is
- * re-armed (xhci_td_first_deq).  The rings of other streams keep the dequeue
+ * re-armed (xhci_td_restart_deq).  The rings of other streams keep the dequeue
  * the controller saved. */
 static void ep_rearm_halted(struct ep_context *ep_ctx)
 {
@@ -758,7 +758,7 @@ static void ep_rearm_halted(struct ep_context *ep_ctx)
         return;
     }
 
-    ep_command(ep_ctx, TRB_SET_DEQ, 0, ring, xhci_td_first_deq(xhci_ring_get_td_list(ring)));
+    ep_command(ep_ctx, TRB_SET_DEQ, 0, ring, xhci_td_restart_deq(xhci_ring_get_td_list(ring)));
 }
 
 void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req)
@@ -882,11 +882,11 @@ void xhci_ep_abort_cookie(struct ep_context *ep_ctx, APTR cookie)
      * through the hook API, not aborted here. */
     struct xhci_xfer *req = NULL;
     for (u16 slot = 0; slot < ep_ring_count(ep_ctx) && !req; ++slot)
-        req = xhci_td_find_cookie_request(xhci_ring_get_td_list(ep_ring_by_slot(ep_ctx, slot)), cookie);
+        req = xhci_td_find_by_cookie(xhci_ring_get_td_list(ep_ring_by_slot(ep_ctx, slot)), cookie);
     if (!req || req->type == UHCD_EPTYPE_ISO)
         return;
 
-    IOReqNode *wish = pool_alloc(ep_ctx->udev->controller->metaPool, sizeof(*wish));
+    struct xhci_xfer_node *wish = pool_alloc(ep_ctx->udev->controller->metaPool, sizeof(*wish));
     if (wish)
     {
         wish->req = req;
@@ -1259,7 +1259,7 @@ BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
 
     for (u16 slot = 0; slot < ep_ring_count(ep_ctx); ++slot)
     {
-        TransferDescriptorList *tds = xhci_ring_get_td_list(ep_ring_by_slot(ep_ctx, slot));
+        struct xhci_td_list *tds = xhci_ring_get_td_list(ep_ring_by_slot(ep_ctx, slot));
         if (xhci_td_complete_by_trb(tds, trb_addr, residue, short_packet, out, deferred))
         {
             ep_ctx->soft_retries = 0; /* the next transfer has its own */

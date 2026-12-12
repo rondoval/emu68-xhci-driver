@@ -27,6 +27,11 @@ Changes since v6.7.
 
 ---
 
+## Improvements
+
+- **USB audio playback takes less CPU.** The controller now reports a stream's packets every
+  few milliseconds instead of one by one, and a stream and its feedback interrupt together:
+  playing 44.1 kHz on a USB audio interface, a CM4 spends about 1 % less of its CPU on USB.
 
 ## Bug fixes
 

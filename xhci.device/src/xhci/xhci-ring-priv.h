@@ -32,7 +32,7 @@ struct xhci_ring
 	/* This ring's in-flight TDs.  Owned and tracked by the endpoint layer
 	 * (xhci-td.c is the only code that looks inside); transfer rings only,
 	 * NULL for event/command rings. */
-	struct TransferDescriptorList *td_list;
+	struct xhci_td_list *td_list;
 
 	struct xhci_segment *first_seg;
 	union xhci_trb *enqueue;

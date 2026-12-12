@@ -584,12 +584,12 @@ void xhci_ring_set_stream_id(struct xhci_ring *ring, u16 stream_id)
 	ring->stream_id = stream_id;
 }
 
-void xhci_ring_set_td_list(struct xhci_ring *ring, struct TransferDescriptorList *td_list)
+void xhci_ring_set_td_list(struct xhci_ring *ring, struct xhci_td_list *td_list)
 {
 	ring->td_list = td_list;
 }
 
-struct TransferDescriptorList *xhci_ring_get_td_list(struct xhci_ring *ring)
+struct xhci_td_list *xhci_ring_get_td_list(struct xhci_ring *ring)
 {
 	return ring->td_list;
 }

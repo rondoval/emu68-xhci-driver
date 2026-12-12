@@ -13,68 +13,75 @@
 #include <xhci/xhci-td.h>
 #include <xhci/xhci-xfer.h>
 
-typedef struct MinList IOReqList;
+/* A list entry that refers to a request: an abort asked for it
+ * (ep_context.abort_reqs, xhci_td_retire()). */
+struct xhci_xfer_node
+{
+    struct MinNode node;   /* on the list */
+    struct xhci_xfer *req; /* the request */
+};
 
-typedef struct IOReqNode {
-    struct MinNode node;
-    struct xhci_xfer *req;
-} IOReqNode;
-
-typedef struct TransferDescriptorList TransferDescriptorList;
+struct xhci_td_list; /* the TDs on one transfer ring (xhci-td.c) */
 struct xhci_ring;
 struct ep_context;
 struct xhci_dma_span;
+struct xhci_rt_td_desc;
 
 /* One TD list per transfer ring; creation registers the list on its ring
  * (xhci_ring_set_td_list), destruction clears it. */
-TransferDescriptorList* xhci_td_create_list(struct xhci_ctrl *ctrl, struct ep_context *ep_ctx,
+struct xhci_td_list *xhci_td_create_list(struct xhci_ctrl *ctrl, struct ep_context *ep_ctx,
     struct xhci_ring *ring);
-void xhci_td_destroy_list(TransferDescriptorList *td_list, s8 error_code);
+void xhci_td_destroy_list(struct xhci_td_list *td_list, s8 error);
 
-BOOL xhci_td_is_empty(TransferDescriptorList *td_list);
+BOOL xhci_td_is_empty(struct xhci_td_list *td_list);
 /* is any TD on the list past its NAK deadline at now (get_time())? */
-BOOL xhci_td_any_expired(TransferDescriptorList *td_list, u32 now);
+BOOL xhci_td_any_expired(struct xhci_td_list *td_list, u32 now);
 /* the on-ring direct transfer with this cookie, or NULL */
-struct xhci_xfer *xhci_td_find_cookie_request(TransferDescriptorList *td_list, APTR cookie);
-u32 xhci_td_get_queued_td_count(TransferDescriptorList *td_list);
-BOOL xhci_td_has_request(TransferDescriptorList *td_list, struct xhci_xfer *io_req);
-/* Retire TDs of a stopped ring: the TDs of the abort-listed requests and the
- * expired ones, or - all - every TD.  Returns the dequeue pointer to re-arm
+struct xhci_xfer *xhci_td_find_by_cookie(struct xhci_td_list *td_list, APTR cookie);
+u32 xhci_td_count(struct xhci_td_list *td_list);
+/* Retire TDs of a stopped ring: the TDs of the abort-listed requests
+ * (struct xhci_xfer_node) and the expired ones, or - all - every TD.  Returns the dequeue pointer to re-arm
  * the ring at; 0 = the controller carries on by itself from where it stopped
  * (nothing retired, or it stopped in a TD that stays).  See xhci-td.c. */
-dma_addr_t xhci_td_retire(TransferDescriptorList *td_list, IOReqList *abort_reqs, u32 now_us,
+dma_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
     dma_addr_t stopped_deq, BOOL all);
 
-/* trb_count TRBs at trb_addresses, an array allocated for trb_cap. */
-BOOL xhci_td_add(TransferDescriptorList *td_list,
-    struct xhci_xfer *io_req,
-    dma_addr_t *trb_addresses,
+/* trb_count TRBs at trb_addrs, an array allocated for trb_cap. */
+BOOL xhci_td_add(struct xhci_td_list *td_list,
+    struct xhci_xfer *req,
+    dma_addr_t *trb_addrs,
     u32 trb_count,
     u32 trb_cap);
 
-/* RT ISO TD: the TD itself owns the mapped span; staging marks an IN buffer
- * from the endpoint's staging slab (freed by the completion/teardown paths). */
-BOOL xhci_td_add_rt(TransferDescriptorList *td_list,
+/* RT ISO TD: the TD itself owns the mapped span; an IN one is a buffer of the
+ * endpoint's staging slab (freed by the completion/teardown paths). */
+BOOL xhci_td_add_rt(struct xhci_td_list *td_list,
     const struct xhci_dma_span *span,
-    u16 frame, u16 dir, BOOL staging,
-    dma_addr_t *trb_addresses,
+    const struct xhci_rt_td_desc *desc,
+    dma_addr_t *trb_addrs,
     u32 trb_count);
 
 /* Complete the TD containing trb_addr with an exact transferred length, or -
  * for a short packet on a non-final TRB - record the length and keep the TD
  * until its final-TRB event (*deferred = TRUE, returns FALSE). */
-BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_addr,
+BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
+
+/* The ring ran empty: take its oldest TD if it is a silent one, which the
+ * controller sent without an event (see xhci-td.c).  FALSE: none to take. */
+BOOL xhci_td_take_sent_rt(struct xhci_td_list *td_list, struct xhci_td_completion *out);
 
 /* The dequeue pointer (with its cycle bit) that carries a ring on at the
  * oldest TD still on the list, or at the software enqueue if none is: what a
  * ring is re-armed at when the TD the controller stopped in is gone. */
-dma_addr_t xhci_td_first_deq(TransferDescriptorList *td_list);
+dma_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list);
 
 /* First TRB of the oldest TD on the list (0 if empty): the room check's bound. */
-dma_addr_t xhci_td_oldest_trb(TransferDescriptorList *td_list);
+dma_addr_t xhci_td_oldest_trb(struct xhci_td_list *td_list);
 
-void xhci_td_fail_all(TransferDescriptorList *td_list, s8 io_Error);
+/* End every TD without its event: requests answered with error, RT ISO
+ * buffers released. */
+void xhci_td_fail_all(struct xhci_td_list *td_list, s8 error);
 
 #endif /* __XHCI_TD_PRIV_H */

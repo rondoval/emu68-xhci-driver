@@ -22,6 +22,7 @@
 #include <byteorder.h>
 #include <iomem.h>
 #include <memory.h>
+#include <config.h>
 
 #include <xhci/xhci.h>
 #include <xhci/xhci-commands.h>
@@ -55,6 +56,9 @@ static void ep_handle_default(struct usb_device *udev, struct ep_context *ep_ctx
 static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void ep_handle_rt_iso_stopped(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done, xhci_comp_code comp);
+static BOOL rt_iso_complete(struct ep_context *ep_ctx, const struct xhci_td_completion *done,
+                            xhci_comp_code event_comp);
+static void rt_iso_ring_ran_empty(struct ep_context *ep_ctx, xhci_comp_code event_comp);
 
 /* IDLE, PARKED and FAILED expect no transfer event: the default handler logs
  * one.  RECOVERING does: the "stopped" event of a Stop Endpoint, and the
@@ -153,7 +157,19 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
                 Kprintf("No usb_device for slot %lu\n", (ULONG)slot);
                 break;
             }
+#ifdef PROFILE
+            /* the RT-ISO path runs once per packet: one event in
+             * XHCI_PROF_SAMPLE_STRIDE is timed, with its stages inside */
+            ctrl->prof_sample = --ctrl->prof_countdown == 0;
+            if (ctrl->prof_sample)
+                ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
+#endif
+            PERF_T0_IF(event_t0, ctrl->prof_sample);
             dispatch_ep_event(udev, event);
+            PERF_ADD_IF(&ctrl->perf, XP_XFER_EVENT, event_t0, ctrl->prof_sample);
+#ifdef PROFILE
+            ctrl->prof_sample = FALSE;
+#endif
         }
         break;
 
@@ -364,26 +380,21 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 #endif
 
     /* RT ISO ring status events are controller/schedule feedback, not TD completion. */
+    const BOOL running = xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_RUNNING;
     if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
-        xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_RUNNING)
+        (running || xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_STOPPING))
     {
-        Kprintf("RT ISO ring %s addr=%lu ep=%lu flags=0x%08lx xfer=0x%08lx trb=%08lx%08lx\n",
-                (comp == COMP_UNDERRUN) ? "underrun" : "overrun",
-                (ULONG)udev->slot_id,
-                (ULONG)ep_index,
-                (ULONG)flags,
-                (ULONG)transfer_len,
-                (ULONG)u64_hi32(trb_addr),
-                (ULONG)u64_lo32(trb_addr));
+        if (running)
+            Kprintf("RT ISO ring %s addr=%lu ep=%lu flags=0x%08lx xfer=0x%08lx trb=%08lx%08lx\n",
+                    (comp == COMP_UNDERRUN) ? "underrun" : "overrun",
+                    (ULONG)udev->slot_id,
+                    (ULONG)ep_index,
+                    (ULONG)flags,
+                    (ULONG)transfer_len,
+                    (ULONG)u64_hi32(trb_addr),
+                    (ULONG)u64_lo32(trb_addr));
 
-        xhci_ep_schedule_rt_iso(ep_ctx);
-
-        return;
-    }
-    if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
-        xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_STOPPING)
-    {
-        xhci_ep_rt_iso_ring_empty(ep_ctx);
+        rt_iso_ring_ran_empty(ep_ctx, comp);
         return;
     }
 
@@ -396,11 +407,11 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * length; the controller follows up with the final-TRB event, which
      * completes the TD (and, for control TDs, the status stage).  All other
      * events consume the TD with an exact act_len.
-     * On an iso stream the TDs the controller passed over on the way to the
-     * event's own come out first, as failed intervals, so the class sees the
-     * stream in order. */
+     * On an iso stream the TDs the controller went past on the way to the
+     * event's own come out first, so the class sees the stream in order. */
     struct xhci_td_completion done;
     BOOL deferred;
+    BOOL refill = FALSE;
     do
     {
         if (!xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
@@ -432,23 +443,15 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
         }
 
         if (done.rt)
-        {
-            const xhci_comp_code td_comp = done.missed ? COMP_MISSED_INT : comp;
-            if (td_comp == COMP_MISSED_INT)
-                Kprintf("RT ISO missed-service (%s) addr=%lu ep=%lu frame=%lu len=%lu\n",
-                        done.missed ? "skipped" : "reported",
-                        (ULONG)udev->slot_id,
-                        (ULONG)ep_index,
-                        (ULONG)done.rt_frame,
-                        (ULONG)done.rt_length);
-
-            rt_iso_deliver(ep_ctx, &done, td_comp);
-        }
-    } while (done.missed);
+            refill |= rt_iso_complete(ep_ctx, &done, comp);
+    } while (done.passed);
 
     if (done.rt)
     {
-        if (!recovering)
+        /* A running stream refills from the TDs that interrupt: the event of
+         * any other TD would start a refill of its own.  A stopping one looks
+         * at every completion for its last. */
+        if (!recovering && (refill || xhci_ep_get_state(ep_ctx) != USB_DEV_EP_STATE_RT_ISO_RUNNING))
             xhci_ep_schedule_rt_iso(ep_ctx);
         return;
     }
@@ -502,6 +505,48 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
         xhci_ep_set_idle(ep_ctx);
 }
 
+/*
+ * Hand one RT ISO TD a transfer event retired to the stream's hooks, with
+ * the event's completion code, or - for a TD no event named, which the
+ * controller went past to reach the event's own TD or an empty ring - with
+ * what became of it: a silent TD owed no event and counts as sent, any other
+ * was missed (xhci_td_complete_by_trb()).
+ *
+ * Return: TRUE if the TD was one a running stream refills from.
+ */
+static BOOL rt_iso_complete(struct ep_context *ep_ctx, const struct xhci_td_completion *done,
+                            xhci_comp_code event_comp)
+{
+    xhci_comp_code td_comp = event_comp;
+    if (done->passed)
+        td_comp = (done->rt_desc.signal == XHCI_RT_SILENT) ? COMP_SUCCESS : COMP_MISSED_INT;
+
+    if (td_comp == COMP_MISSED_INT)
+        Kprintf("RT ISO missed-service (%s) ep=%lu frame=%lu len=%lu\n",
+                done->passed ? "skipped" : "reported",
+                (ULONG)xhci_ep_get_ep_index(ep_ctx),
+                (ULONG)done->rt_desc.frame,
+                (ULONG)done->rt_length);
+
+    rt_iso_deliver(ep_ctx, done, td_comp);
+    return done->rt_desc.signal == XHCI_RT_INTERRUPT;
+}
+
+/* An RT ISO stream's ring ran empty (Ring Underrun / Overrun, xHCI
+ * 4.10.3.1): the silent TDs the controller sent before that are delivered,
+ * then a running stream is refilled and a stopping one finishes. */
+static void rt_iso_ring_ran_empty(struct ep_context *ep_ctx, xhci_comp_code event_comp)
+{
+    struct xhci_td_completion sent;
+    while (xhci_ep_rt_iso_take_sent(ep_ctx, &sent))
+        (void)rt_iso_complete(ep_ctx, &sent, event_comp); /* silent: never one to refill from */
+
+    if (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_RUNNING)
+        xhci_ep_schedule_rt_iso(ep_ctx);
+    else
+        xhci_ep_rt_iso_ring_empty(ep_ctx);
+}
+
 /* Hand one retired RT ISO TD to the stream's hooks. */
 static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done, xhci_comp_code comp)
 {
@@ -513,11 +558,11 @@ static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_compl
     /* a missed interval moved nothing, whatever its event's length field says */
     const u32 act_len = (comp == COMP_MISSED_INT) ? 0 : done->act_len;
 
-    if (done->rt_dir == XHCI_DIR_IN)
+    if (done->rt_desc.dir == XHCI_DIR_IN)
     {
-        xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, act_len, done->rt_frame, ubr_flags);
+        xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, act_len, done->rt_desc.frame, ubr_flags);
         xhci_ep_free_rt_iso_buffer(ep_ctx, done->rt_buffer);
     }
     else
-        xhci_ep_rt_iso_out(ep_ctx, done->rt_buffer, done->rt_length, act_len, done->rt_frame, ubr_flags);
+        xhci_ep_rt_iso_out(ep_ctx, done->rt_buffer, done->rt_length, act_len, done->rt_desc.frame, ubr_flags);
 }

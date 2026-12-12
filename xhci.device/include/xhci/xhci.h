@@ -138,8 +138,18 @@ enum XhciProfSlot
 	XP_DMA_SPLIT,   /* an IN mapped as a split (count: the time is the decision's) */
 	XP_LINK_CUT,    /* a TRB before a Link TRB shortened to a packet boundary */
 	XP_LINK_PIECE, /* a TRB before a Link TRB sent through a link slot */
+	/* Sampled (one transfer event in XHCI_PROF_SAMPLE_STRIDE): the RT-ISO
+	 * path, which runs once per packet.  Each one nests in the one above it. */
+	XP_XFER_EVENT,  /* one transfer event's whole handling */
+	XP_RT_DONE,     /* an RT-ISO done hook (OUT), or both IN hooks and the copy between */
+	XP_RT_SCHED,    /* the RT-ISO refill pass after the event */
+	XP_RT_OUT_REQ,  /* the OUT request hook (a class's mix pass may run inside it) */
+	XP_RT_SUBMIT,   /* xhci_submit_rt_td(): map, reserve, emit, track, doorbell */
 	XP_SLOT_COUNT
 };
+
+/* Bounds of the OUT request hook's histogram, in µs */
+#define XHCI_RT_REQ_HIST_BOUNDS 12
 
 struct xhci_ctrl
 {
@@ -239,6 +249,10 @@ struct xhci_ctrl
 	struct lock_prof lockProf; /* xfer_lock wait/hold (outermost only) */
 	u32 profTicks;             /* tick divider for the report cadence */
 	u32 irq_t0;                /* ISR timestamp feeding XP_IRQ_TO_TASK */
+	u32 prof_countdown;        /* transfer events until the next sampled one */
+	BOOL prof_sample;          /* TRUE while a sampled transfer event is handled */
+	u32 rtReqHistBuckets[XHCI_RT_REQ_HIST_BOUNDS + 1];
+	struct perf_hist rtReqHist; /* the sampled OUT request hooks' times */
 };
 
 /* DMA cache maintenance comes straight from emu68-common's cache_ops.h
