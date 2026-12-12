@@ -30,6 +30,7 @@
 #include <libraries/pcitags.h>
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
+#include <xhci/xhci-handoff.h>
 #include <xhci/xhci-direct.h>
 #include <config.h>
 
@@ -169,6 +170,24 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 		Kprintf("[xhci] %s: BAR0 not mapped\n", __func__);
 		return -EIO;
 	}
+	/* PC BIOS may still service this controller in SMM. Obtain ownership
+	 * before bus mastering, reset, DMA setup or controller start. */
+	ULONG size = 0;
+	struct TagItem tags[] = {
+		{ PRM_MemorySize0, (ULONG)&size },
+		{ TAG_DONE, 0 }
+	};
+	/* base_size[] stores the raw BAR mask in the public ABI. Ask the
+	 * library for its decoded extent instead of treating that mask as bytes. */
+	if (GetBoardAttrsA(pd, tags) != 1)
+		return -EINVAL;
+	s32 result = xhci_bios_handoff((volatile u8 *)*hccr, size);
+	if (result)
+	{
+		Kprintf("[xhci] %s: firmware handoff failed: %ld\n", __func__, result);
+		return result;
+	}
+	Kprintf("[xhci] %s: firmware handoff complete\n", __func__);
 	KprintfT("[xhci] %s: init mapped hccr %lx\n", __func__, *hccr);
 
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr +

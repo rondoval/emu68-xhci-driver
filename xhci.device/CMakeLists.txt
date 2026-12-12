@@ -46,6 +46,7 @@ add_executable(xhci.device
     src/irq.c
     src/unit_commands.c
     src/xhci/xhci.c
+    src/xhci/xhci-handoff.c
     src/xhci/xhci-ring.c
     src/xhci/xhci-submit.c
     src/xhci/xhci-dma.c
