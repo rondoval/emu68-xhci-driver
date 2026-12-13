@@ -39,19 +39,44 @@ struct ep_context;
 struct xhci_dma_span;
 struct xhci_ring;
 
+/*
+ * What the completion of an RT ISO TD produces.  The controller writes a
+ * Transfer Event for a TD whose last TRB has IOC (Interrupt On Completion)
+ * set; BEI (Block Event Interrupt) writes the event without raising the
+ * interrupt, so it is read at the next one that is raised.  An isochronous
+ * TD without IOC still gets an event when it fails (xHCI 4.10.2.8) and, as a
+ * rule, when it misses its interval (4.10.3.2); otherwise it counts as sent
+ * once the controller is seen past it: at the event of a later TD, or when it
+ * reports the ring empty.  Zero is the plain TD's IOC.
+ */
+enum xhci_rt_signal
+{
+    XHCI_RT_INTERRUPT, /* IOC: an event and an interrupt; a stream's refills run from these */
+    XHCI_RT_EVENT,     /* IOC and BEI: an event, read at the next interrupt */
+    XHCI_RT_SILENT,    /* no IOC: an event only when it fails or is missed */
+};
+
+/* An RT ISO TD as the engine hands it to the submit path. */
+struct xhci_rt_td_desc
+{
+    u16 frame;                  /* Frame ID, which a CFC controller honours */
+    u16 dir;                    /* XHCI_DIR_IN / XHCI_DIR_OUT */
+    enum xhci_rt_signal signal; /* what its completion produces */
+};
+
 /* Result of completing a TD (the out-param of xhci_ep_complete_by_trb):
  * either a request to reply (rt == FALSE) or the payload of an RT ISO TD (no
  * request object exists for those). */
 struct xhci_td_completion
 {
-    BOOL rt;
-    BOOL missed;              /* rt: passed over by the controller; the event's own TD is still queued */
-    struct xhci_xfer *req; /* !rt */
-    APTR rt_buffer;           /* rt: CPU buffer (staging for IN, class buffer for OUT) */
-    u32 rt_length;            /* rt: submitted length */
-    u16 rt_frame;
-    u16 rt_dir;               /* XHCI_DIR_IN / XHCI_DIR_OUT */
-    u32 act_len;
+    BOOL rt;                        /* an RT ISO TD: the rt_ fields are valid, req is not */
+    BOOL passed;                    /* rt: no event named this TD; the controller went past it
+                                     * (to the event's own TD, still queued, or to an empty ring) */
+    struct xhci_xfer *req;          /* !rt: the request the TD carried */
+    APTR rt_buffer;                 /* rt: CPU buffer (staging for IN, class buffer for OUT) */
+    u32 rt_length;                  /* rt: submitted length */
+    struct xhci_rt_td_desc rt_desc; /* rt: its frame, direction and completion signal */
+    u32 act_len;                    /* bytes transferred */
 };
 
 struct ep_context *xhci_ep_create_context(struct usb_device *udev, u8 ep_index, u32 max_packet_size, u8 max_burst);
@@ -96,7 +121,7 @@ BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
                            struct xhci_xfer *req, dma_addr_t *trb_addrs,
                            u32 trb_count, u32 trb_cap);
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              u16 frame, u16 dir, BOOL staging, dma_addr_t *trb_addrs, u32 trb_count);
+                              const struct xhci_rt_td_desc *desc, dma_addr_t *trb_addrs, u32 trb_count);
 
 /*
  * Recovery.  Whatever takes TDs off a ring that the controller may be working
@@ -193,6 +218,10 @@ void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 a
 void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 act_len, u16 rt_frame, u16 ubr_flags);
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
+/* The stream's ring ran empty (a Ring Underrun / Overrun event): take its
+ * oldest TD if the controller sent it without an event, one a call (see
+ * xhci_td_take_sent_rt()).  FALSE when there is none left to take. */
+BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completion *out);
 /* A ring underrun / overrun event arrived for a stream that is being stopped. */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
 

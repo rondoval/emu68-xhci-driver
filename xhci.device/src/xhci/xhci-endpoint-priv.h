@@ -27,7 +27,7 @@ struct ep_context
                               * context wiring so submits skip the device-context
                               * invalidate+read; 0 = not wired */
 
-    IOReqList pending_reqs; /* list of pending requests */
+    struct MinList pending_reqs; /* struct xhci_xfer: requests waiting to go on a ring */
 
     struct xhci_ring *ring; /* default ring for this endpoint; in-flight TDs
                              * live on each ring's own TD list */
@@ -47,7 +47,7 @@ struct ep_context
 
     /* Wishes: what to take off the rings once they are stopped.  Noted in any
      * state, served by ep_service(). */
-    IOReqList abort_reqs; /* these requests' TDs */
+    struct MinList abort_reqs; /* struct xhci_xfer_node: these requests' TDs */
     BOOL want_timeouts;   /* the TDs past their NAK deadline */
     BOOL want_flush;      /* every TD */
 
@@ -164,14 +164,14 @@ void xhci_ep_destroy_rt_staging_slab(struct ep_context *ep_ctx);
 
 /* The default ring's TD list (RT-ISO and single-ring paths; RT-ISO endpoints
  * never have streams). */
-static inline TransferDescriptorList *ep_default_tds(struct ep_context *ep_ctx)
+static inline struct xhci_td_list *ep_default_tds(struct ep_context *ep_ctx)
 {
     return xhci_ring_get_td_list(ep_ctx->ring);
 }
 
 static inline u32 xhci_ep_get_active_td_count(struct ep_context *ep_ctx)
 {
-    return xhci_td_get_queued_td_count(ep_default_tds(ep_ctx));
+    return xhci_td_count(ep_default_tds(ep_ctx));
 }
 
 #endif /* __XHCI_ENDPOINT_PRIV_H */

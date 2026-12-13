@@ -63,5 +63,9 @@
 
 /* Perf report cadence: unit-task ticks per [xhci] perf_report (~2 s). */
 #define XHCI_PROF_REPORT_TICKS 20
+/* PROFILE tier: one transfer event in this many is timed, with the RT-ISO
+   stages inside it; a prime, so the sample never locks onto a stream's
+   periodic work (a mix pass every 160 packets) */
+#define XHCI_PROF_SAMPLE_STRIDE 31
 
 #endif
