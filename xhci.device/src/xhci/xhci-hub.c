@@ -355,6 +355,31 @@ void xhci_hub_handle_get_descriptor(struct usb_device *udev, struct USBIORequest
     }
 }
 
+/*
+ * xhci_hub_restart_woken_child - restart the rings of a device that woke
+ * itself behind an external hub
+ * @udev:    the hub
+ * @port:    1-based port number on the hub
+ * @wStatus: the port's status as the stack sees it (USB 2.0 form)
+ * @wChange: the port's change bits as the stack sees them (USB 2.0 form)
+ *
+ * A suspend behind an external hub stops the child's endpoint rings first
+ * (xhci_udev_ctrl_hub_suspend()), and the ClearPortFeature(SUSPEND) of a
+ * resume the stack starts restarts them.  A device that wakes itself (remote
+ * wakeup) is resumed by the hub alone, which then reports C_PORT_SUSPEND on a
+ * port that is no longer suspended; the hub class sends nothing more, so the
+ * rings restart here.  Rings already running are left as they are.
+ */
+static void xhci_hub_restart_woken_child(struct usb_device *udev, u8 port, u16 wStatus, u16 wChange)
+{
+    if (!(wChange & USB_PORT_STAT_C_SUSPEND) || (wStatus & USB_PORT_STAT_SUSPEND))
+        return;
+
+    KprintfT("hub addr=%lu port=%lu resumed: restarting the child's rings\n",
+             (ULONG)udev->virtual_address, (ULONG)port);
+    xhci_udev_resume_port(udev, port);
+}
+
 void xhci_hub_handle_get_port_status(struct usb_device *udev, struct USBIORequest *io)
 {
     if (!io->data_buffer || io->actual_length < 4)
@@ -401,6 +426,8 @@ void xhci_hub_handle_get_port_status(struct usb_device *udev, struct USBIOReques
             xhci_udev_disconnect(child, TRUE);
         }
     }
+
+    xhci_hub_restart_woken_child(udev, port, wStatus, wChange);
 
     /* SS hub: use raw (pre-mapping) status to detect attach readiness.
      * USB 3.0 ports transition to enabled automatically after link training,

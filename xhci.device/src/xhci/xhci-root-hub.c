@@ -52,6 +52,13 @@
 #define KprintfT(fmt, ...) PrintPistorm("[xhci_root_hub] %s: " fmt, __func__, ##__VA_ARGS__)
 #endif
 
+/* USB 2.0 7.1.7.7: resume signalling lasts at least TDRSMDN = 20 ms before
+ * the port returns to U0. */
+#define USB2_RESUME_SIGNAL_MS 20U
+/* Time the port gets to reach U0 after it is directed there, before its
+ * status is read again. */
+#define USB2_RESUME_SETTLE_MS 3U
+
 static const struct descriptor
 {
 	struct usb_hub_descriptor hub_30;
@@ -200,6 +207,11 @@ struct xhci_root_hub_port
 	BOOL usb2_hs_only;		  /* High-Speed Only Capability */
 	BOOL usb2_hw_lpm;		  /* Hardware LPM Capability */
 	BOOL usb2_besl_lpm;		  /* BESL LPM Capability */
+
+	/* USB2 port the stack suspended (SET_FEATURE(PORT_SUSPEND)) whose resume
+	 * has not been reported yet: only such a port's link state change is a
+	 * C_PORT_SUSPEND (rh_usb2_filter_link_change()). */
+	BOOL usb2_suspended;
 };
 
 struct xhci_root_hub
@@ -584,6 +596,67 @@ void xhci_roothub_clear_usb2_hw_lpm(struct xhci_root_hub *rh, u32 port)
 	mmio_read32(&pr->or_portpmsc); /* flush */
 }
 
+/*
+ * rh_usb2_filter_link_change - drop a USB2 port's link state change that is
+ * not a resume
+ * @rh:     root hub, a USB 2.0 one (!is_super_speed)
+ * @portNo: 1-based port number
+ * @portsc: the port's PORTSC, just read
+ *
+ * PORTSC.PLC (Port Link State Change) tells a USB 2.0 hub's class that a
+ * suspended port has resumed, and that is all the hub protocol can say with
+ * it (C_PORT_SUSPEND).  The controller raises it on other transitions as
+ * well, among them the link leaving L1 when a device's link power management
+ * is switched off as the device is freed (xhci_roothub_clear_usb2_hw_lpm()):
+ * reported, the hub class would look for a resumed device on a port with
+ * none.  So, PLC counts only on a port the stack suspended; on any other it
+ * is cleared here, unreported.  A disconnect ends the suspend.
+ *
+ * Return: @portsc, without PLC if it was cleared.
+ */
+static u32 rh_usb2_filter_link_change(struct xhci_root_hub *rh, u8 portNo, u32 portsc)
+{
+	struct xhci_root_hub_port *port = &rh->ports[portNo - 1];
+
+	if (!(portsc & PORT_CONNECT))
+		port->usb2_suspended = FALSE;
+	if (!(portsc & PORT_PLC) || port->usb2_suspended)
+		return portsc;
+
+	volatile u32 *portsc_reg = &rh->udev->controller->hcor->portregs[portNo - 1].or_portsc;
+	mmio_write32(xhci_port_state_to_neutral(portsc) | PORT_PLC, portsc_reg);
+	KprintfT("port %lu: link state change while not suspended, cleared\n", (ULONG)portNo);
+	return portsc & ~(u32)PORT_PLC;
+}
+
+/*
+ * rh_usb2_resume_change - a USB 2.0 root hub's C_PORT_SUSPEND for a port
+ * @rh:     root hub, a USB 2.0 one (!is_super_speed)
+ * @portNo: 1-based port number
+ * @portsc: the port's PORTSC, just read
+ *
+ * A port the stack suspended is back in U0, by a host or a device-initiated
+ * resume - or already in L1 (U2): with hardware LPM on, an idle link goes
+ * back there on its own, and may be there when the hub class reads the
+ * status.
+ * Reported once: the suspend ends with the report, and the hub class's
+ * CLEAR_FEATURE(C_PORT_SUSPEND) then clears PLC.  Missed, the suspend would
+ * outlive the resume, and the next link change - L1 switched off when the
+ * device is freed - would read as a resume on a port with no device.
+ *
+ * Return: USB_PORT_STAT_C_SUSPEND or 0.
+ */
+static u16 rh_usb2_resume_change(struct xhci_root_hub *rh, u8 portNo, u32 portsc)
+{
+	portsc = rh_usb2_filter_link_change(rh, portNo, portsc);
+	const u32 link_state = portsc & PORT_PLS_MASK;
+	if (!(portsc & PORT_PLC) || (link_state != XDEV_U0 && link_state != XDEV_U2))
+		return 0;
+
+	rh->ports[portNo - 1].usb2_suspended = FALSE;
+	return USB_PORT_STAT_C_SUSPEND;
+}
+
 s8 xhci_roothub_submit_int_request(struct xhci_root_hub *rh, struct USBIORequest *req)
 {
 	if (rh->int_req)
@@ -622,6 +695,8 @@ void xhci_roothub_complete_int_request(struct xhci_root_hub *rh)
 	for (u8 port = 0; port < num_ports; ++port)
 	{
 		u32 portsc = mmio_read32(&ctrl->hcor->portregs[port].or_portsc);
+		if (!rh->is_super_speed)
+			portsc = rh_usb2_filter_link_change(rh, (u8)(port + 1U), portsc);
 		u32 change_bits = portsc & change_mask;
 		if (!change_bits)
 			continue;
@@ -711,6 +786,36 @@ inline static void xhci_roothub_delay_ms(struct xhci_root_hub *rh, u32 milliseco
 
 	DeleteIORequest((struct IORequest *)timer_req);
 	DeleteMsgPort(timer_port);
+}
+
+/*
+ * rh_usb2_complete_remote_wake - finish a resume a USB2 device started itself
+ * @rh:     root hub, a USB 2.0 one (!is_super_speed)
+ * @portNo: 1-based port number
+ * @portsc: the port's PORTSC, just read
+ *
+ * A suspended USB2 device that wakes itself (remote wakeup) leaves its port in
+ * the Resume link state, and the controller keeps it there until software has
+ * let the resume signalling run for TDRSMDN and directs the port to U0 (xHCI
+ * 4.15.2.2).  That is done here, when the hub class reads the status the wake
+ * changed, so that the status it gets shows a resumed port
+ * (rh_usb2_resume_change()).  The device's endpoint rings, stopped for the
+ * suspend, restart when that status passes the control-reply snoop, as behind
+ * an external hub (xhci_hub_restart_woken_child()).
+ *
+ * Return: @portsc, or the port's PORTSC read again if the resume was finished.
+ */
+static u32 rh_usb2_complete_remote_wake(struct xhci_root_hub *rh, u8 portNo, u32 portsc)
+{
+	if ((portsc & PORT_PLS_MASK) != XDEV_RESUME)
+		return portsc;
+
+	KprintfT("port %lu: completing device-initiated resume (Resume -> U0)\n", (ULONG)portNo);
+	struct xhci_hcor *hcor = rh->udev->controller->hcor;
+	xhci_roothub_delay_ms(rh, USB2_RESUME_SIGNAL_MS);
+	xhci_port_set_link_state(hcor, portNo, XDEV_U0);
+	xhci_roothub_delay_ms(rh, USB2_RESUME_SETTLE_MS);
+	return mmio_read32(&hcor->portregs[portNo - 1].or_portsc);
 }
 
 static void xhci_roothub_handle_device_get_configuration(struct xhci_root_hub *rh, struct USBIORequest *req)
@@ -936,11 +1041,20 @@ static void xhci_roothub_handle_port_clear_feature(struct xhci_root_hub *rh, str
 			xhci_roothub_stall(req);
 			return;
 		}
-		else
+		if (rh->udev->controller->quirks & XHCI_QUIRK_BROKEN_PORT_PED)
 		{
-			reg |= PORT_PE;
-			mmio_write32(reg, &port->or_portsc);
+			/* A disabled port here never reports the device leaving or the
+			 * next one arriving: leave it enabled.  A real disable frees the
+			 * device once the port status shows the port disabled
+			 * (xhci_hub_handle_get_port_status()), so it is freed here
+			 * instead: the stack has given it up, and a new one is reset
+			 * first. */
+			KprintfT("Port %lu: ignoring PORT_PE clear (broken port disable)\n", (ULONG)portNo);
+			xhci_udev_disconnect(xhci_udev_find_child_on_port(rh->udev, portNo), TRUE);
+			break;
 		}
+		reg |= PORT_PE;
+		mmio_write32(reg, &port->or_portsc);
 		break;
 	case USB_PORT_FEAT_SUSPEND:
 		KprintfT("Clear port %lu PORT_SUSPEND\n", (ULONG)portNo);
@@ -1025,7 +1139,9 @@ static void xhci_roothub_handle_port_get_status(struct xhci_root_hub *rh, struct
 	xhci_roothub_debug_port(rh, portNo - 1u);
 #endif
 
-	const u32 reg = mmio_read32(&port->or_portsc);
+	u32 reg = mmio_read32(&port->or_portsc);
+	if (!rh->is_super_speed)
+		reg = rh_usb2_complete_remote_wake(rh, portNo, reg);
 
 	u16 wPortStatus;
 	if (rh->is_super_speed)
@@ -1094,9 +1210,9 @@ static void xhci_roothub_handle_port_get_status(struct xhci_root_hub *rh, struct
 	if (rh->ports[portNo - 1].major_revision < 3 && (reg & PORT_PEC))
 		wPortChange |= USB_PORT_STAT_C_ENABLE;
 
-	// report C_PORT_SUSPEND for USB 2.0 hubs when port is resumed from suspend
-	if (!rh->is_super_speed && (reg & PORT_PLC) && (reg & PORT_PLS_MASK) == XDEV_U0)
-		wPortChange |= USB_PORT_STAT_C_SUSPEND;
+	// report C_PORT_SUSPEND for USB 2.0 hubs when a port the stack suspended resumed
+	if (!rh->is_super_speed)
+		wPortChange |= rh_usb2_resume_change(rh, portNo, reg);
 
 	u8 tmpbuf[4] = {wPortStatus & 0xffU, (wPortStatus >> 8) & 0xffU, wPortChange & 0xffU, (wPortChange >> 8) & 0xffU};
 	KprintfT("USB_REQ_GET_STATUS PORT %lu status=0x%lx\n", (ULONG)portNo, (ULONG)reg);
@@ -1160,6 +1276,9 @@ static void xhci_roothub_handle_port_set_feature(struct xhci_root_hub *rh, struc
 	// Common for USB2 and USB3 ports
 	case USB_PORT_FEAT_RESET:
 	{
+		/* a reset ends any suspend: the device comes back in U0 unasked */
+		rh->ports[portNo - 1].usb2_suspended = FALSE;
+
 		/* Always warm-reset SuperSpeed root ports. A hot reset can leave the
 		 * SuperSpeed link trained-but-dysfunctional (the port reports enabled
 		 * /U0, yet ADDRESS_DEVICE times out), and that bad state is not
@@ -1303,7 +1422,9 @@ static void xhci_roothub_handle_port_set_feature(struct xhci_root_hub *rh, struc
 		 * before the port goes to U3.  With a device present the U3 write is
 		 * deferred to xhci_udev_suspend_finish() (the request completes now;
 		 * port status reflects U3 moments later).  Empty port, or a device
-		 * with nothing to stop: suspend immediately. */
+		 * with nothing to stop: suspend immediately.  Either way its
+		 * return to U0 is the next C_PORT_SUSPEND (rh_usb2_resume_change()). */
+		rh->ports[portNo - 1].usb2_suspended = TRUE;
 		if (xhci_udev_suspend_port(rh->udev, (u8)portNo))
 			break;
 		KprintfT("Putting port %lu link to U3 standby\n", (ULONG)portNo);
