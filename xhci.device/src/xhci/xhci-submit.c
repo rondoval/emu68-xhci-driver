@@ -176,20 +176,24 @@ inline static u32 xhci_td_remainder(u32 transferred,
 	return (total_packet_count - ((transferred + trb_buff_len) / maxp));
 }
 
-/* How xhci_ring_enqueue_data_trbs() shapes a TD's data TRBs.  Callers name
- * only what they need; the rest (0, FALSE, NULL) is the plain case. */
+/* How xhci_ring_enqueue_data_trbs() shapes a TD's data TRBs.  Every caller
+ * names end_bits; of the rest it names only what it needs (0, FALSE, NULL is
+ * the plain case). */
 struct data_trb_opts
 {
 	u32 first_type_bits;		 /* TRB type (+ extras) of the first TRB: NORMAL,
 								  * ISOC | iso bits, or DATA | DIR for a control
 								  * data stage; chained TRBs are NORMAL */
-	u32 isp;					 /* TRB_ISP or 0: on chained TRBs, and inside a
-								  * control TD on the last data TRB too */
-	u32 ioc_bits;				 /* TRB_BEI or 0: goes with the IOC onto the TRB
-								  * that ends a standalone TD */
+	u32 isp;					 /* td_isp(): TRB_ISP on an IN TD, 0 on an OUT
+								  * one; every data TRB but the last gets it */
+	u32 end_bits;				 /* the flags of the last data TRB: TRB_IOC,
+								  * with TRB_BEI for an event that raises no
+								  * interrupt, or 0 for no event (an iso TD then
+								  * gets one only when it fails); isp inside a
+								  * control TD, whose status TRB has the IOC */
 	BOOL within_td;				 /* a control data stage: the setup TRB holds the
-								  * deferred cycle-bit giveback, the status TRB
-								  * the IOC, and more TRBs follow the last one */
+								  * deferred cycle-bit giveback, and more TRBs
+								  * follow the last one */
 	struct xhci_dma_span *align; /* align the TD at Link TRBs; the span is the
 								  * TD's data, and holds any link piece taken
 								  * for it.  NULL: no alignment */
@@ -197,6 +201,33 @@ struct data_trb_opts
 								  * bounce_link pool supplies the link-piece
 								  * slot */
 };
+
+/*
+ * A TD's ISP (Interrupt on Short Packet), whatever its type.  A short packet
+ * on a TRB with neither ISP nor IOC raises no event, and the controller goes
+ * on to the next TD without reaching the TRB that has the IOC (xHCI 4.10.1.1):
+ * the TD would never complete.  Every TRB of an IN TD that a short packet
+ * can end before its last gets ISP, then.  An OUT TD never ends short.
+ */
+static inline u32 td_isp(BOOL is_in)
+{
+	return is_in ? TRB_ISP : 0;
+}
+
+/* The flags of an RT ISO TD's last TRB, for its signal (enum xhci_rt_signal). */
+static inline u32 rt_signal_end_bits(enum xhci_rt_signal signal)
+{
+	switch (signal)
+	{
+	case XHCI_RT_SILENT:
+		return 0;
+	case XHCI_RT_EVENT:
+		return TRB_IOC | TRB_BEI;
+	case XHCI_RT_INTERRUPT:
+	default:
+		return TRB_IOC;
+	}
+}
 
 /* A read position in a TD's DMA extents. */
 struct extent_cursor
@@ -299,8 +330,8 @@ static inline void align_at_link(struct xhci_ring *ep_ring, const struct data_tr
  * The first TRB of a standalone TD gets the inverted cycle bit, handed over
  * once the whole TD is on the ring (xhci_ring_finalize_first_trb()); inside a
  * control TD the setup TRB is that first TRB, so every data TRB gets the
- * ring's cycle state.  The last TRB of a standalone TD raises the completion
- * interrupt; inside a control TD the status TRB does.
+ * ring's cycle state.  The TRBs before the last are chained and get the TD's
+ * ISP; the last gets its end bits.
  *
  * Return: field 3 of the TRB.
  */
@@ -315,11 +346,7 @@ static inline u32 data_trb_control(const struct xhci_ring *ep_ring, const struct
 	else
 		control = opts->first_type_bits | (ep_ring->cycle_state ^ TRB_CYCLE);
 
-	if (more)
-		return control | TRB_CHAIN | opts->isp;
-	if (opts->within_td)
-		return control | opts->isp;
-	return control | TRB_IOC | opts->ioc_bits;
+	return control | (more ? TRB_CHAIN | opts->isp : opts->end_bits);
 }
 
 /**
@@ -384,8 +411,9 @@ inline static u32 xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, stru
 		const BOOL is_in = (io->setup.usd_RequestType & USB_DIR_IN) != 0;
 		const struct data_trb_opts opts = {
 			.first_type_bits = TRB_TYPE(TRB_DATA) | (is_in ? TRB_DIR_IN : 0),
-			.isp = is_in ? TRB_ISP : 0,
-			.within_td = TRUE, /* between the setup and status TRBs */
+			.isp = td_isp(is_in),
+			.end_bits = td_isp(is_in), /* the status TRB has the IOC */
+			.within_td = TRUE,		   /* between the setup and status TRBs */
 		};
 		n += xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, &td_trb_addrs[n], &opts);
 	}
@@ -399,18 +427,21 @@ inline static u32 xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, 
 													 const struct xhci_dma_extent *extents, u32 n_extents,
 													 dma_addr_t *td_trb_addrs, u32 iso_extra_bits)
 {
-	struct data_trb_opts opts = {.first_type_bits = TRB_TYPE(TRB_NORMAL)};
+	struct data_trb_opts opts = {
+		.first_type_bits = TRB_TYPE(TRB_NORMAL),
+		.isp = td_isp(io->direction == XHCI_DIR_IN),
+		.end_bits = TRB_IOC,
+	};
 	if (io->type == UHCD_EPTYPE_ISO)
 	{
 		/* xHCI 4.11.2.3: only the first TRB is ISOC, with the iso bits
-		 * (Frame ID/SIA, TBC, TLBPC); chained TRBs are NORMAL, without ISP.
-		 * Not aligned at Link TRBs. */
+		 * (Frame ID/SIA, TBC, TLBPC); chained TRBs are NORMAL.  Not aligned
+		 * at Link TRBs. */
 		opts.first_type_bits = TRB_TYPE(TRB_ISOC) | iso_extra_bits;
 	}
 	else
 	{
-		/* bulk, interrupt: ISP on an IN, aligned at Link TRBs */
-		opts.isp = (io->direction == XHCI_DIR_IN) ? TRB_ISP : 0;
+		/* bulk, interrupt: aligned at Link TRBs */
 		opts.align = &io->data_span;
 		opts.ctrl = io->ctrl;
 	}
@@ -663,15 +694,15 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 
 /*
  * RT ISO TD submission: no request object - the TD itself owns the mapped
- * span and carries {frame, dir, staging}.  Mirrors the data-stage portion of
+ * span and carries its descriptor.  Mirrors the data-stage portion of
  * xhci_submit_td for a single ISOC TD.  An IN buffer is always one of the
- * endpoint's staging slab; the doorbell is always left to the scheduler's
- * per-run xhci_submit_giveback().
+ * endpoint's staging slab.
  */
 s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
-                     APTR buffer, u32 length, u16 frame, u16 dir, BOOL silent)
+                     APTR buffer, u32 length, const struct xhci_rt_td_desc *desc, BOOL defer_doorbell)
 {
 	struct xhci_ctrl *ctrl = udev->controller;
+	const u16 dir = desc->dir;
 	const BOOL staging_in = (dir == XHCI_DIR_IN);
 
 	struct xhci_ring *ep_ring = xhci_ep_get_ring(ep_ctx);
@@ -710,15 +741,16 @@ s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
 
 	/* CFC controllers pin the TD to its Frame ID; without CFC the hardware
 	 * schedules ASAP (SIA). */
-	const u32 iso_bits = (ctrl->cfc_supported ? TRB_FRAME_ID(frame) : TRB_SIA) |
+	const u32 iso_bits = (ctrl->cfc_supported ? TRB_FRAME_ID(desc->frame) : TRB_SIA) |
 						 iso_burst_bits(udev, ep_ctx, length);
 	const struct data_trb_opts opts = {
 		.first_type_bits = TRB_TYPE(TRB_ISOC) | iso_bits,
-		.ioc_bits = silent ? TRB_BEI : 0, /* a silent TD completes without an interrupt */
+		.isp = td_isp(dir == XHCI_DIR_IN),
+		.end_bits = rt_signal_end_bits(desc->signal),
 	};
 	const u32 emitted = xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, td_trb_addrs, &opts);
 
-	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, frame, dir, staging_in, td_trb_addrs, emitted))
+	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, desc, td_trb_addrs, emitted))
 	{
 		/* the endpoint is FAILED now (set_receiving_rt freed td_trb_addrs);
 		 * the span is still this function's to release */
@@ -726,9 +758,6 @@ s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
 		return UHIOERR_OUTOFMEMORY;
 	}
 
-	/* IN TDs are queued a batch at a time and handed over with one doorbell
-	 * at its end (xhci_submit_giveback()); an OUT TD goes at once, because the
-	 * class's request hook runs between two of them and may run long. */
-	xhci_ring_finalize_first_trb(udev, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], dir == XHCI_DIR_IN);
+	xhci_ring_finalize_first_trb(udev, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], defer_doorbell);
 	return UHIOERR_NO_ERROR;
 }

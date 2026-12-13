@@ -180,6 +180,7 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             {
                 unit->xhci_ctrl->profTicks = 0;
                 perf_report(&unit->xhci_ctrl->perf);
+                perf_hist_report(&unit->xhci_ctrl->rtReqHist);
                 lock_prof_report(&unit->xhci_ctrl->lockProf);
             }
 #endif

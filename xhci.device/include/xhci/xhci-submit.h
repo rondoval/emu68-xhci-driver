@@ -22,6 +22,7 @@ struct xhci_ctrl;
 struct usb_device;
 struct ep_context;
 struct xhci_ring;
+struct xhci_rt_td_desc;
 
 /* xhci_submit_td outcome.  NO_ROOM leaves the io fully intact (its DMA
  * mapping included — the map is idempotent) so the endpoint can park it on
@@ -44,13 +45,13 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 
 /* RT ISO TD: no request object - the TD itself carries the payload.
  * An IN buffer belongs to the endpoint's staging slab (freed on
- * completion/teardown).  A silent TD completes without raising an
- * interrupt (BEI): its event waits on the ring for the next TD that does
- * raise one.  The doorbell is the caller's:
- * xhci_submit_giveback() after a run of TDs.  Rides the endpoint's
- * default ring — RT-ISO endpoints never have streams. */
+ * completion/teardown).  desc->signal says what its completion produces
+ * (enum xhci_rt_signal).  defer_doorbell: the TD is handed over with the
+ * run it opens or joins, by xhci_submit_giveback() at the run's end;
+ * otherwise at once, with a doorbell.  Rides the endpoint's default ring -
+ * RT-ISO endpoints never have streams. */
 s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
-                     APTR buffer, u32 length, u16 frame, u16 dir, BOOL silent);
+                     APTR buffer, u32 length, const struct xhci_rt_td_desc *desc, BOOL defer_doorbell);
 
 /* Can a TD of needed_trbs TRBs go on the endpoint's DEFAULT ring now (room by
  * position, xhci_ring_td_fits())?  RT-ISO backpressure. */

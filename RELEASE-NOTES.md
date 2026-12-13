@@ -21,6 +21,32 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci.device 6.8
+
+Changes since v6.7.
+
+---
+
+## Improvements
+
+- **USB audio playback takes less CPU.** The controller now reports a stream's packets every
+  few milliseconds instead of one by one, and a stream and its feedback interrupt together:
+  playing 44.1 kHz on a USB audio interface, a CM4 spends about 1 % less of its CPU on USB.
+
+## Bug fixes
+
+- **A safely removed USB device no longer leaves the onboard port deaf** (the CM4's USB port,
+  the Pi 4's USB-C port). After Neptune USB's Eject, unplugging the device and plugging it
+  or another one back in went unnoticed until the next restart; the same happened after a
+  device that failed to start. The onboard controller stops watching a port once it is
+  switched off, so the driver now leaves the port on.
+- **A USB drive that Neptune USB resets to recover it now comes back.** Neptune USB resets
+  a drive that has stopped answering. After the reset the drive never answered again, and
+  it stayed unusable until it was unplugged or the Amiga restarted: the driver handed the
+  controller the drive's old USB address along with the request for a new one.
+
+---
+
 # Release notes — xhci.device 6.7
 
 Changes since v6.6.

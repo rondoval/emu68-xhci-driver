@@ -82,9 +82,19 @@ void xhci_ep_set_rt_service(struct ep_context *ep_ctx, u8 interval, u32 max_esit
 #define RT_ISO_UFRAMES_PER_FRAME 8U
 #define RT_ISO_IRQ_FRAMES_MAX 8U        /* the longest completion interrupt period */
 #define RT_ISO_IRQ_SHARE 4U             /* the period: at most a quarter of the pipeline */
+#define RT_ISO_FAR_UFRAMES 64U          /* a refill pass this far ahead needs no clock per TD */
 #define RT_ISO_FRAME_MASK 0x7ffU /* Frame ID modulus: 2048 frames */
 #define RT_ISO_UF_MASK 0x3fffU   /* microframe modulus: 2048 frames * 8 = 16384 */
+#define RT_ISO_UF_HALF 0x2000U   /* half the microframe clock: a distance's sign */
+#define RT_ISO_UF_SPAN 0x4000U   /* the whole microframe clock */
 #define RT_UFRAME_TO_FRAME(uf) (((uf) >> 3) & RT_ISO_FRAME_MASK)
+
+/* to - from on the 14-bit microframe clock, as a signed distance */
+static s32 rt_uf_delta(u32 to, u32 from)
+{
+    const u32 raw = (to - from) & RT_ISO_UF_MASK;
+    return (raw >= RT_ISO_UF_HALF) ? (s32)raw - (s32)RT_ISO_UF_SPAN : (s32)raw;
+}
 
 /* Earliest microframe a TD may be given, @lead past MFINDEX and the IST,
  * rounded UP to the next ESIT boundary. */
@@ -108,10 +118,7 @@ static u16 xhci_rt_iso_min_uf(struct ep_context *ep_ctx, u32 lead)
 static u16 xhci_rt_iso_clamp_frame(struct ep_context *ep_ctx)
 {
     u16 uf = ep_ctx->rt->next_uframe;
-    u16 min_uf = xhci_rt_iso_min_uf(ep_ctx, RT_ISO_RUNNING_LEAD_UFRAMES);
-    /* 14-bit signed delta to handle wraparound. */
-    u16 raw_delta = (u16)(min_uf - uf) & RT_ISO_UF_MASK;
-    s32 delta = (raw_delta >= 0x2000U) ? ((s32)raw_delta - 0x4000) : (s32)raw_delta;
+    const s32 delta = rt_uf_delta(xhci_rt_iso_min_uf(ep_ctx, RT_ISO_RUNNING_LEAD_UFRAMES), uf);
 
     if (delta > 0)
     {
@@ -239,6 +246,8 @@ void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 a
     /* An interval that brought nothing is routine on a fast endpoint and no
      * business of the class - unless it failed and the class asked to hear of
      * those (UHCD_IHF_IN_ERRORS). */
+    struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
+    PERF_T0_IF(done_t0, ctrl->prof_sample);
     if (act_len > 0 || (ubr_flags && (hooks->uih_Flags & UHCD_IHF_IN_ERRORS)))
     {
         /* Pull a destination buffer from the class, copy staged DMA into it, then signal completion. */
@@ -260,6 +269,7 @@ void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 a
             CallHookPkt(hooks->uih_InDoneHook, RT_HOOK_OBJ(hooks), &rt_buffer_req);
         }
     }
+    PERF_ADD_IF(&ctrl->perf, XP_RT_DONE, done_t0, ctrl->prof_sample);
 
     xhci_ep_rt_iso_update_counters(ep_ctx, length);
 }
@@ -277,7 +287,10 @@ void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 
         rt_buffer_req.frame = rt_frame;
         rt_buffer_req.length = act_len;
         rt_buffer_req.flags = ubr_flags; /* done direction carries the wire status */
+        struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
+        PERF_T0_IF(done_t0, ctrl->prof_sample);
         CallHookPkt(hooks->uih_OutDoneHook, RT_HOOK_OBJ(hooks), &rt_buffer_req);
+        PERF_ADD_IF(&ctrl->perf, XP_RT_DONE, done_t0, ctrl->prof_sample);
     }
 
     xhci_ep_rt_iso_update_counters(ep_ctx, length);
@@ -293,27 +306,54 @@ static BOOL rt_ensure_room(struct ep_context *ep_ctx)
            xhci_submit_has_room(ep_ctx, 2);
 }
 
-static u16 rt_pick_frame(struct ep_context *ep_ctx)
+/*
+ * A refill pass far enough ahead of the controller - RT_ISO_FAR_UFRAMES
+ * from MFINDEX + IST to the stream's next microframe - neither looks at the
+ * clock for each TD nor hands each over at once: its TDs follow on from the
+ * last, and go to the controller together, with one doorbell at the pass's
+ * end.  No hook runs that long.  A nearer pass, a stream's first among
+ * them, picks each TD's frame by the clock and (OUT) hands each over at
+ * once, since a class's request hook may mix its next pass and run long.
+ * Without CFC the next microframe only trails the controller (it serves
+ * each TD as soon as it can), so such a pass is never wrongly far.
+ */
+static BOOL rt_pass_is_far(struct ep_context *ep_ctx)
+{
+    const u32 mfindex = mmio_read32(&ep_ctx->udev->controller->run_regs->microframe_index);
+    return rt_uf_delta(ep_ctx->rt->next_uframe, mfindex + ep_ctx->rt->ist) >= (s32)RT_ISO_FAR_UFRAMES;
+}
+
+static u16 rt_pick_frame(struct ep_context *ep_ctx, BOOL far)
 {
     /* CFC controllers pin Frame ID to a slot; without CFC the HW chooses via
      * SIA, but the hooks still see a monotonic frame counter. */
-    return ep_ctx->udev->controller->cfc_supported
+    return (ep_ctx->udev->controller->cfc_supported && !far)
                ? xhci_rt_iso_clamp_frame(ep_ctx)
                : RT_UFRAME_TO_FRAME(ep_ctx->rt->next_uframe);
 }
 
 /*
- * Completion interrupts.  Only some TDs raise one (the others carry BEI): an
- * endpoint served every microframe would otherwise interrupt 8000 times a
- * second.  The period is the largest power of two up to a quarter of the
- * pipeline, so three quarters of it remain while an interrupt waits to be
- * served and the class's hooks run; none below a frame (every TD interrupts
- * then), at most RT_ISO_IRQ_FRAMES_MAX frames.  Periods are aligned to frame
- * numbers: the TD ending a period interrupts on OUT, the TD starting one on
- * IN, whose packet arrives within its interval - so a stream's OUT and its
- * feedback IN interrupt together at the same edge.  A stream's end needs no
- * interrupt of its own: the controller reports the ring empty after the last
- * TD, and that event interrupts.
+ * Completion events and interrupts (enum xhci_rt_signal).  An endpoint served
+ * every microframe would otherwise interrupt 8000 times a second, and run a
+ * refill for each TD.  A stream interrupts once a period: the largest power
+ * of two up to a quarter of the pipeline, so three quarters of it remain
+ * while an interrupt waits to be served and the class's hooks run; none
+ * below a frame (every TD interrupts then), at most RT_ISO_IRQ_FRAMES_MAX
+ * frames.  Periods are aligned to frame numbers, and the TD starting one
+ * interrupts, OUT and IN alike.  A controller serves an endpoint in the same
+ * microframe of each of its intervals (the CM4's in the first of a frame),
+ * so a stream's OUT and its feedback IN interrupt in the same microframe,
+ * one wake-up for both.  The refills run from these interrupts.
+ *
+ * Between them an IN TD raises an event without an interrupt: its data has
+ * to be handed over.  An OUT TD raises none: the controller reports it only
+ * if it fails or misses its interval, and the next event of a later TD tells
+ * it was sent.  The first OUT TD of each refill pass is the exception, with
+ * an event: when the ring runs empty, the silent TDs before the oldest TD
+ * that owes an event are the ones the controller sent
+ * (xhci_td_take_sent_rt()).  A stream's end needs no interrupt of its own:
+ * the controller reports the ring empty after the last TD, and that event
+ * interrupts.
  */
 static u32 rt_irq_period(const struct ep_context *ep_ctx, u32 depth_uframes)
 {
@@ -328,18 +368,28 @@ static u32 rt_irq_period(const struct ep_context *ep_ctx, u32 depth_uframes)
     return period;
 }
 
-static BOOL rt_silent(u32 uframe, u32 period)
+/* Is uframe the edge of an interrupt period?  Without periods every one is. */
+static BOOL rt_period_edge(u32 uframe, u32 period)
 {
-    return period && (uframe & (period - 1U)) != 0;
+    return period == 0 || (uframe & (period - 1U)) == 0;
 }
 
-/* An OUT TD's period comes from the pipeline its prefetch holds at this TD's
- * length. */
-static BOOL rt_out_silent(const struct ep_context *ep_ctx, u32 prefetch_bytes, u32 length)
+/* The signal of the TD at uframe: the TD starting an interrupt period
+ * interrupts; between them one that owes an event (every IN TD, an OUT
+ * pass's first) raises one, and any other none. */
+static enum xhci_rt_signal rt_td_signal(u32 uframe, u32 period, BOOL owes_event)
+{
+    if (rt_period_edge(uframe, period))
+        return XHCI_RT_INTERRUPT;
+    return owes_event ? XHCI_RT_EVENT : XHCI_RT_SILENT;
+}
+
+/* An OUT TD's interrupt period comes from the pipeline its prefetch holds at
+ * this TD's length; an IN stream's is fixed at its start. */
+static u32 rt_out_irq_period(const struct ep_context *ep_ctx, u32 prefetch_bytes, u32 length)
 {
     const u32 depth_tds = prefetch_bytes / (length ? length : 1U);
-    const u32 period = rt_irq_period(ep_ctx, depth_tds * ep_ctx->rt_uframes_per_esit);
-    return rt_silent((u32)ep_ctx->rt->next_uframe + ep_ctx->rt_uframes_per_esit, period);
+    return rt_irq_period(ep_ctx, depth_tds * ep_ctx->rt_uframes_per_esit);
 }
 
 static void rt_advance(struct ep_context *ep_ctx, u32 bytes)
@@ -352,6 +402,8 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
 {
     struct USBIsoHooks *hooks = ep_ctx->rt->hooks;
     u32 prefetch_bytes = hooks->uih_MaxPrefetch ? hooks->uih_MaxPrefetch : 2048;
+    const BOOL far = rt_pass_is_far(ep_ctx);
+    BOOL pass_first = TRUE;
 
     while (ep_ctx->rt->inflight_bytes < prefetch_bytes)
     {
@@ -364,8 +416,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         rt_buffer_req.length = prefetch_bytes;
         rt_buffer_req.data = ep_ctx->rt->last_buffer;
         rt_buffer_req.flags = 0;
-        //TODO replace with timer perhaps, PCIe read is expensive on VL805
-        rt_buffer_req.frame = rt_pick_frame(ep_ctx); /* monotonic frame counter to avoid jumps */
+        rt_buffer_req.frame = rt_pick_frame(ep_ctx, far); /* monotonic frame counter to avoid jumps */
 
         KprintfT("RT ISO OUT sched frame=%lu len=%lu inflight_bytes=%lu inflight_tds=%lu\n",
                  (ULONG)rt_buffer_req.frame,
@@ -373,7 +424,10 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
                  (ULONG)ep_ctx->rt->inflight_bytes,
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
 
+        struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
+        PERF_T0_IF(req_t0, ctrl->prof_sample);
         CallHookPkt(hooks->uih_OutRequestHook, RT_HOOK_OBJ(hooks), &rt_buffer_req);
+        PERF_ADD_HIST_IF(&ctrl->perf, XP_RT_OUT_REQ, req_t0, ctrl->prof_sample, &ctrl->rtReqHist);
 
         if (!rt_buffer_req.data || rt_buffer_req.length == 0)
         {
@@ -392,23 +446,32 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         }
         ep_ctx->rt->last_filled = offset + rt_buffer_req.length;
 
-        /* The hook may have run long (a class mixes its next pass from it): the
-         * frame is picked again, and xhci_submit_rt_td() hands an OUT TD to the
-         * controller at once, so no TD reaches it later than its frame allows. */
-        u16 frame = rt_pick_frame(ep_ctx);
-        u32 length = rt_buffer_req.length;
+        /* The hook may have run long (a class mixes its next pass from it): a
+         * near pass picks the frame again and hands the TD to the controller
+         * at once, so no TD reaches it later than its frame allows.  The pick
+         * comes before the signal: a late one moves next_uframe on. */
+        const u32 length = rt_buffer_req.length;
+        const u16 frame = rt_pick_frame(ep_ctx, far);
+        const struct xhci_rt_td_desc desc = {
+            .frame = frame,
+            .dir = XHCI_DIR_OUT,
+            .signal = rt_td_signal(ep_ctx->rt->next_uframe, rt_out_irq_period(ep_ctx, prefetch_bytes, length),
+                                   pass_first),
+        };
+        PERF_T0_IF(submit_t0, ctrl->prof_sample);
         s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx,
-                                   (APTR)((u8 *)rt_buffer_req.data + offset), length,
-                                   frame, XHCI_DIR_OUT, rt_out_silent(ep_ctx, prefetch_bytes, length));
+                                   (APTR)((u8 *)rt_buffer_req.data + offset), length, &desc, far);
+        PERF_ADD_IF(&ctrl->perf, XP_RT_SUBMIT, submit_t0, ctrl->prof_sample);
         if (ret != UHIOERR_NO_ERROR)
         {
             Kprintf("RT ISO submit failed %ld\n", (LONG)ret);
             break;
         }
 
+        pass_first = FALSE;
         rt_advance(ep_ctx, length);
         KprintfT("RT ISO OUT queued frame=%lu len=%lu inflight_bytes=%lu inflight_tds=%lu\n",
-                 (ULONG)frame,
+                 (ULONG)desc.frame,
                  (ULONG)length,
                  (ULONG)ep_ctx->rt->inflight_bytes,
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
@@ -430,6 +493,7 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
     const u32 inflight = xhci_ep_get_active_td_count(ep_ctx);
     if (inflight + batch > ep_ctx->rt->inflight_tds_target)
         return;
+    const BOOL far = rt_pass_is_far(ep_ctx);
 
     for (u32 remaining = ep_ctx->rt->inflight_tds_target - inflight; remaining; --remaining)
     {
@@ -437,7 +501,13 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
         if (!rt_ensure_room(ep_ctx))
             break;
 
-        u16 frame = rt_pick_frame(ep_ctx);
+        /* the pick comes before the signal: a late one moves next_uframe on */
+        const u16 frame = rt_pick_frame(ep_ctx, far);
+        const struct xhci_rt_td_desc desc = {
+            .frame = frame,
+            .dir = XHCI_DIR_IN,
+            .signal = rt_td_signal(ep_ctx->rt->next_uframe, period, TRUE), /* its data is handed over */
+        };
         /* One TD per service interval, sized for everything the interval can
          * carry: a high-bandwidth or SuperSpeed endpoint sends several
          * packets in it. */
@@ -451,14 +521,16 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
         }
 
         KprintfT("RT ISO IN sched frame=%lu len=%lu inflight_bytes=%lu inflight_tds=%lu\n",
-                 (ULONG)frame,
+                 (ULONG)desc.frame,
                  (ULONG)td_length,
                  (ULONG)ep_ctx->rt->inflight_bytes,
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
 
-        s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx,
-                                   staging, td_length, frame, XHCI_DIR_IN,
-                                   rt_silent(ep_ctx->rt->next_uframe, period));
+        struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
+        PERF_T0_IF(submit_t0, ctrl->prof_sample);
+        /* IN TDs go to the controller together, at the pass's end */
+        s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx, staging, td_length, &desc, TRUE);
+        PERF_ADD_IF(&ctrl->perf, XP_RT_SUBMIT, submit_t0, ctrl->prof_sample);
         if (ret != UHIOERR_NO_ERROR)
         {
             slab_free(&ep_ctx->rt->in_staging_slab, staging);
@@ -468,7 +540,7 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
 
         rt_advance(ep_ctx, td_length);
         KprintfT("RT ISO IN queued frame=%lu len=%lu inflight_bytes=%lu inflight_tds=%lu\n",
-                 (ULONG)frame,
+                 (ULONG)desc.frame,
                  (ULONG)td_length,
                  (ULONG)ep_ctx->rt->inflight_bytes,
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
@@ -493,11 +565,17 @@ static void xhci_ep_notify_rt_iso_stopped(struct ep_context *ep_ctx)
     xhci_xfer_reply(stop_req); /* the STOP_STREAM shadow copies back to its client */
 }
 
-/* The controller reports the ring empty while the stream is being stopped.
- * A stop waits for the TDs in flight to complete - but TDs the controller
- * passed over only leave the list when a later TD's event names them, and
- * after the last one there is no later TD.  Whatever is still tracked now
- * will never complete: drop it, which lets the stop finish. */
+BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completion *out)
+{
+    return xhci_td_take_sent_rt(ep_default_tds(ep_ctx), out);
+}
+
+/* The controller reports the ring empty while the stream is being stopped,
+ * and the silent TDs it sent have been delivered (xhci_ep_rt_iso_take_sent).
+ * A stop waits for the TDs in flight to complete - but a TD the controller
+ * missed without an event only leaves the list when a later TD's event names
+ * it, and after the last one there is no later TD.  Whatever is still
+ * tracked now will never complete: drop it, which lets the stop finish. */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx)
 {
     xhci_td_fail_all(ep_default_tds(ep_ctx), IOERR_ABORTED);
@@ -526,10 +604,13 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
         return;
     }
 
+    struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
+    PERF_T0_IF(sched_t0, ctrl->prof_sample);
     if (ep_ctx->rt->direction == XHCI_DIR_IN)
         xhci_ep_schedule_rt_iso_in(ep_ctx);
     else
         xhci_ep_schedule_rt_iso_out(ep_ctx);
+    PERF_ADD_IF(&ctrl->perf, XP_RT_SCHED, sched_t0, ctrl->prof_sample);
 }
 
 s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
@@ -563,9 +644,8 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
      *
      * Each buffer is aligned to its own size rounded up to a power of two, so
      * none crosses a 64 KB boundary and every IN TD is exactly one TRB (the
-     * payload of one interval never exceeds 48 KB).  That is what makes the
-     * completion's length exact without ISP: a short packet can only end in
-     * the TD's final TRB, whose event residue is the TD's. */
+     * payload of one interval never exceeds 48 KB): it completes with that
+     * TRB's one event, whose residue is the TD's. */
     if (ep_ctx->rt->direction == XHCI_DIR_IN && ep_ctx->rt_esit_payload > 0)
     {
         slab_cache_init(&ep_ctx->rt->in_staging_slab, ep_ctx->sysBase,
