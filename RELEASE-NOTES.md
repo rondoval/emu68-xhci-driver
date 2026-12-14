@@ -35,6 +35,9 @@ Changes since v5.10.
   Amiga was restarted. It happened now and then when the device was pulled while in use: the
   hub's translator for slow devices locked up, and the controller waited for it forever. The
   driver now resets the translator; the other devices may pause for a second or so.
+- **After a device did not answer when it was plugged in, the next attempts could fail too.** When
+  the driver gave up on one command it could lose the one after it, and then waited 5 seconds for
+  that. A controller that does not confirm the giving up no longer blocks USB for good either.
 - **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
   error.** The request that clears a failed transfer out of the hub went out late, and on hubs
   with a single translator it could name the wrong port.

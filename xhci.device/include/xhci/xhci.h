@@ -174,6 +174,7 @@ struct xhci_ctrl
 
 	struct MinList pending_commands; /* list of pending commands */
 	BOOL cmd_abort_pending;			 /* TRUE while CA bit is asserted; doorbell suppressed */
+	u32 cmd_abort_deadline_us;		 /* while cmd_abort_pending: when the ring is taken as stopped */
 };
 
 /* Pre-DMA flush for a buffer.  @flags is passed straight to CachePreDMA: 0 for a

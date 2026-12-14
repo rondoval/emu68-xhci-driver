@@ -23,6 +23,7 @@
 #include <xhci/xhci-lpm.h>
 #include <xhci/xhci-hub.h>
 
+#include <config.h>
 #include <device.h>
 #include <debug.h>
 #include <bits.h>
@@ -627,6 +628,10 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
 
     io->virtual_address = udev->virtual_address;
 
+    u8 tt_port;
+    io->flags = DRIVER_FLAG_TIMEOUT_DEFINED;
+    io->timeout = xhci_tt_hub(udev, &tt_port) ? INTERNAL_REQUEST_TT_TIMEOUT_MS : INTERNAL_REQUEST_TIMEOUT_MS;
+
     struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
     if (!ep_ctx)
     {
@@ -639,7 +644,7 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
         xhci_ep_enqueue(ep_ctx, io);
     else
     {
-        s8 err = xhci_ring_enqueue_td(udev, io, 1000, FALSE);
+        s8 err = xhci_udev_send_ctrl(udev, io);
         if (err != ERR_NO_ERROR)
             xhci_udev_io_reply_failed(ctrl, io, err); /* frees the request */
     }
