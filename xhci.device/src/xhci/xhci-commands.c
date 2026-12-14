@@ -42,6 +42,8 @@ struct pending_command
     trb_type type;            /* command type */
     BOOL deadline_active;
     u32 deadline_us;
+    BOOL tt_reset_tried;      /* see xhci_unblock_command() */
+    u32 tt_reset_us;          /* while !tt_reset_tried: when the translator is reset */
 };
 
 static const command_handler command_handlers[];
@@ -110,8 +112,10 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
         return;
 
     struct pending_command *cmd = (struct pending_command *)head;
-    cmd->deadline_us = get_time() + CMD_TIMEOUT_MS * 1000UL;
+    const u32 now = get_time();
+    cmd->deadline_us = now + CMD_TIMEOUT_MS * 1000UL;
     cmd->deadline_active = TRUE;
+    cmd->tt_reset_us = now + TT_RESET_AFTER_MS * 1000UL;
 }
 
 static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_command *cmd)
@@ -632,6 +636,32 @@ static const command_handler command_handlers[] = {
     [TRB_RESET_DEV] = handle_reset_device,    /* Reset Device Command */
 };
 
+/**
+ * xhci_unblock_command() - Help a command that waits for a locked-up translator.
+ * @cmd: the command the controller is executing
+ * @now: get_time() of this tick
+ *
+ * The controller answers a Stop Endpoint only once the transaction in progress
+ * has ended, and works on no other command meanwhile.  For a low or full speed
+ * device the hub's transaction translator has to end it; one that has locked
+ * up (seen when a keyboard was pulled off its hub in use) never does, and the
+ * command ring stands still for every device on the controller, Command Abort
+ * included.  Resetting the translator ends the transaction, and the command
+ * completes.  A Disable Slot can meet the same: the driver's own
+ * CLEAR_FEATURE(ENDPOINT_HALT) has no timeout, so for a device that is gone it
+ * is still on EP0 when the slot goes.  Once per command: if the reset does not
+ * help, the command times out.
+ */
+static void xhci_unblock_command(struct pending_command *cmd, u32 now)
+{
+    if ((cmd->type != TRB_STOP_RING && cmd->type != TRB_DISABLE_SLOT) ||
+        cmd->tt_reset_tried || !time_deadline_passed(now, cmd->tt_reset_us))
+        return;
+
+    cmd->tt_reset_tried = TRUE;
+    xhci_udev_reset_tt(cmd->udev);
+}
+
 /* Command ring timeout handler
  * Called every UNIT_TASK_POLL_DELAY_MS ticks.
  *
@@ -662,8 +692,11 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
         return; /* abort already fired */
 
     u32 now_us = get_time();
-    if ((int32_t)(now_us - cmd->deadline_us) < 0)
+    if (!time_deadline_passed(now_us, cmd->deadline_us))
+    {
+        xhci_unblock_command(cmd, now_us);
         return; /* not timed out yet */
+    }
 
     Kprintf("Command timeout: type=%s trb_dma=%lx slot=%ld — asserting Command Abort (CA)\n",
             xhci_command_type_name(cmd->type),

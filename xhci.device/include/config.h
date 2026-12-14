@@ -42,6 +42,12 @@
 #define XHCI_RESET_DEADLINE_MS 7000
 /* Command ring timeout: 5 seconds */
 #define CMD_TIMEOUT_MS 5000
+/* A Stop Endpoint or a Disable Slot waits for the transaction in progress.
+ * Behind a hub's transaction translator (TT) that has locked up, that
+ * transaction never ends: when the command has been the executing one for this
+ * long, the translator is reset (xhci_udev_reset_tt).  Either command normally
+ * takes well below 1 ms. */
+#define TT_RESET_AFTER_MS 200
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16

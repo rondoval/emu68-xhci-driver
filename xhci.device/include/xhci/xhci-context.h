@@ -225,6 +225,8 @@ u32 xhci_get_hardware_address(struct usb_device *udev);
 u32 xhci_read_hw_ep_state(struct usb_device *udev, u8 ep_index);
 u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
 
+struct usb_device *xhci_tt_hub(struct usb_device *udev, u8 *tt_port);
+BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub);
 void xhci_setup_addressable_virt_dev(struct usb_device *udev);
 
 /* Walk the device tree to the root-hub port this device hangs off. */

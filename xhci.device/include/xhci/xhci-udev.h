@@ -291,6 +291,7 @@ void xhci_udev_run_pending_set_config(struct usb_device *udev);
 /* Send commands to device */
 void xhci_udev_clear_feature_halt(struct usb_device *udev, u8 ep_index);
 void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type);
+void xhci_udev_reset_tt(struct usb_device *udev);
 
 /* Build and submit a fire-and-forget internal control request on EP0 (shared by
  * the LPM senders in xhci-lpm.c and the halt/TT recovery senders here). */
