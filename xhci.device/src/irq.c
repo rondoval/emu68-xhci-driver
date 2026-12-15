@@ -160,10 +160,39 @@ void xhci_int_rearm(struct XHCIUnit *unit)
 	xhci_irq_unmask(unit);
 }
 
+static BOOL xhci_clear_message_enable(struct Library *pcielibBase, struct pci_dev *pd,
+                                      UBYTE capability, UBYTE flags, UWORD enable)
+{
+	ULONG offset = FindCapability(pd, capability);
+	if (!offset)
+		return TRUE;
+	if (offset > 0xffU - flags - 1)
+		return FALSE;
+
+	UBYTE reg = (UBYTE)(offset + flags);
+	UWORD control = pci_read_config_word(reg, pd);
+	if (control == 0xffff)
+		return FALSE;
+	if (!(control & enable))
+		return TRUE;
+
+	pci_write_config_word(reg, control & ~enable, pd);
+	return !(pci_read_config_word(reg, pd) & enable);
+}
+
 static s32 xhci_pci_int_enable(struct XHCIUnit *unit)
 {
 	struct xhci_ctrl *ctrl = unit->xhci_ctrl;
 	struct Library *pcielibBase = unit->device->pcieBase;
+
+	/* HCRST resets the interrupters but preserves PCI configuration. We own
+	 * this function and the IRQ gate is still closed. Start the new attachment
+	 * with message delivery disabled, including after an Amiga warm reboot. */
+	if (!xhci_clear_message_enable(pcielibBase, ctrl->pci_dev, PCI_CAP_ID_MSI,
+	                               PCI_MSI_FLAGS, PCI_MSI_FLAGS_ENABLE) ||
+	    !xhci_clear_message_enable(pcielibBase, ctrl->pci_dev, PCI_CAP_ID_MSIX,
+	                               PCI_MSIX_FLAGS, PCI_MSIX_FLAGS_ENABLE))
+		return -1;
 
 	ULONG flags = PCI_IRQ_INTX;
 	if (DEVICE_USE_MSI)
@@ -199,7 +228,8 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 	else
 		result = xhci_pci_int_enable(unit);
 
-	xhci_irq_start(unit->xhci_ctrl);
+	if (result >= 0)
+		xhci_irq_start(unit->xhci_ctrl);
 
 	return result;
 }
