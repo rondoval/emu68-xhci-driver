@@ -21,6 +21,23 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci.device 6.9
+
+Changes since v6.8.
+
+---
+
+## Bug fixes
+
+- **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the
+  Amiga was restarted. It happened now and then when the device was pulled while in use: the
+  hub's translator for slow devices locked up, and the controller waited for it forever. The
+  driver now resets the translator; the other devices may pause for a second or so.
+- **After a USB controller has been stuck, the other devices go on sooner.** If it answered
+  after the driver had given up on a command, USB could stand still for another 5 seconds.
+
+---
+
 # Release notes — xhci.device 6.8
 
 Changes since v6.7.

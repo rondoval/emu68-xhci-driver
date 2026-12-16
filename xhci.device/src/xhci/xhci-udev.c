@@ -457,11 +457,23 @@ void xhci_udev_suspend_stop_done(struct usb_device *udev)
         xhci_udev_suspend_finish(udev);
 }
 
+/* The hub whose transaction translator (TT) serves a device, and the port by
+ * which a request to that hub names the translator: the one the device hangs
+ * off, or 1 on a hub that has a single translator for all its ports.  NULL =
+ * there is no translator behind this device. */
+static struct usb_device *udev_tt_request_target(struct usb_device *udev, u8 *tt_port)
+{
+    struct usb_device *hub = xhci_tt_hub(udev, tt_port);
+
+    if (hub && !xhci_hub_multi_tt_enabled(hub))
+        *tt_port = 1;
+    return hub;
+}
+
 /* After a halt, clear what the failed transfer left in the buffer of the hub's
  * transaction translator (xHCI 4.6.8; the request: USB 2.0 11.24.2.3, defined
  * for control and bulk endpoints only).  It goes to the hub that holds the
- * translator, which need not be the device's parent, and names the
- * translator by port - port 1 on a hub that has a single one.
+ * translator, which need not be the device's parent.
  *
  * TRUE = the endpoint hears through xhci_ep_tt_cleared() when the hub is
  * done, or has heard already; FALSE = there is no translator, or nothing went
@@ -472,11 +484,9 @@ BOOL xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, s32 ep_type
         return FALSE;
 
     u8 tt_port;
-    struct usb_device *hub = xhci_tt_hub(udev, &tt_port);
+    struct usb_device *hub = udev_tt_request_target(udev, &tt_port);
     if (!hub)
         return FALSE;
-    if (!xhci_hub_multi_tt_enabled(hub))
-        tt_port = 1;
 
     const u16 epnum = (u16)EP_INDEX_TO_ENDPOINT(ep_index);
     const BOOL out = (ep_index & 0x1) != 0;
@@ -509,6 +519,41 @@ BOOL xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, s32 ep_type
                                           tt_port,
                                           0 /* wLength */,
                                           udev->slot_id, ep_index);
+}
+
+/**
+ * xhci_udev_reset_tt() - Reset the transaction translator a device is behind.
+ * @udev: the low or full speed device
+ *
+ * A translator (TT) carries the low and full speed transactions of the devices
+ * on a high-speed hub.  One that has locked up answers none of them any more,
+ * so the controller never finishes the one it has begun.  The hub itself still
+ * answers at high speed, and RESET_TT (USB 2.0 11.24.2.9) returns the
+ * translator to a known state.  Transactions it held for other devices are
+ * lost; those transfers end in an error and are recovered as after any other.
+ *
+ * Nobody waits for the hub's answer.
+ *
+ * Return: TRUE if the request went out, FALSE if no translator is behind this
+ * device or the request could not be built.
+ */
+BOOL xhci_udev_reset_tt(struct usb_device *udev)
+{
+    u8 tt_port;
+    struct usb_device *hub = udev_tt_request_target(udev, &tt_port);
+    if (!hub)
+        return FALSE;
+
+    Kprintf("RESET_TT to hub slot %lu TT port %lu (dev slot %lu)\n",
+            (ULONG)hub->slot_id, (ULONG)tt_port, (ULONG)udev->slot_id);
+
+    return xhci_udev_send_control_request(hub,
+                                          USB_DIR_OUT | USB_RT_PORT,
+                                          HUB_RESET_TT,
+                                          0 /* wValue */,
+                                          tt_port,
+                                          0 /* wLength */,
+                                          0, 0);
 }
 
 s32 xhci_ep_type_for_index(struct usb_device *udev, u8 ep_index)

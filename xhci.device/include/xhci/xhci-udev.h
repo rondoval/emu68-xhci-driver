@@ -191,6 +191,7 @@ void xhci_xfer_complete(struct usb_device *udev, struct xhci_xfer *io, s8 err, u
 
 /* Send commands to device */
 BOOL xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, s32 ep_type);
+BOOL xhci_udev_reset_tt(struct usb_device *udev);
 
 /* Port suspend (U3) sequencing (struct udev_suspend above) */
 BOOL xhci_udev_suspend_device(struct usb_device *udev, u8 root_port, struct xhci_xfer *deferred_req);
