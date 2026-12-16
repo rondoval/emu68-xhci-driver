@@ -267,7 +267,7 @@ u32 xhci_find_root_port(struct usb_device *udev)
 /* TRUE if hub is a HS multi-TT hub with its multi-TT interface selected:
  * bDeviceProtocol == 2 (capability) and the active altsetting of the hub
  * interface has bInterfaceProtocol == 2. */
-static BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
+BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
 {
     if (!hub->is_hub || hub->speed != USB_SPEED_HIGH || hub->device_protocol != 2)
         return FALSE;
@@ -283,6 +283,32 @@ static BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
             return alt->desc.bInterfaceProtocol == 2;
     }
     return FALSE;
+}
+
+/* The hub whose transaction translator serves a low or full speed device: the
+ * nearest high-speed hub up the tree.  *tt_port is the port of that hub the
+ * device hangs off, directly or through full-speed hubs.  NULL = none (a
+ * device of another speed, or one that sits on a root port or under a
+ * full-speed hub that does; the root hub, emulated, has no slot and no
+ * translator). */
+struct usb_device *xhci_tt_hub(struct usb_device *udev, u8 *tt_port)
+{
+    if (udev->speed != USB_SPEED_LOW && udev->speed != USB_SPEED_FULL)
+        return NULL;
+
+    u8 port = udev->parent_port;
+
+    for (struct usb_device *hub = udev->parent; hub; hub = hub->parent)
+    {
+        if (hub->is_hub && hub->slot_id != 0 && hub->speed >= USB_SPEED_HIGH)
+        {
+            *tt_port = port;
+            return hub;
+        }
+        port = hub->parent_port;
+    }
+
+    return NULL;
 }
 
 /**
@@ -350,34 +376,27 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     u32 tt_info = 0;
     if (udev->speed == USB_SPEED_LOW || udev->speed == USB_SPEED_FULL)
     {
-        struct usb_device *tt_hub = udev->parent;
-        u8 parent_port = udev->parent_port;
+        u8 tt_port;
+        struct usb_device *tt_hub = xhci_tt_hub(udev, &tt_port);
 
-        while (tt_hub)
+        if (tt_hub)
         {
-            if (tt_hub->is_hub && tt_hub->speed >= USB_SPEED_HIGH)
+            tt_info = TT_SLOT(tt_hub->slot_id) | TT_PORT(tt_port);
+
+            /* xHCI 6.2.2: a LS/FS device behind a multi-TT hub mirrors
+             * the hub's enabled MTT mode.  Safe at address time: the hub
+             * class selects the TT mode before powering ports. */
+            if (xhci_hub_multi_tt_enabled(tt_hub))
             {
-                tt_info = TT_SLOT(tt_hub->slot_id) | TT_PORT(parent_port);
-
-                /* xHCI 6.2.2: a LS/FS device behind a multi-TT hub mirrors
-                 * the hub's enabled MTT mode.  Safe at address time: the hub
-                 * class selects the TT mode before powering ports. */
-                if (xhci_hub_multi_tt_enabled(tt_hub))
-                {
-                    dev_info |= DEV_MTT;
-                    slot_ctx->dev_info = le32(dev_info);
-                }
-
-                KprintfT("xhci_setup_addressable_virt_dev: tt_slot=%lu tt_port=%lu tt_info=%08lx mtt=%ld\n",
-                         (ULONG)tt_hub->slot_id, (ULONG)parent_port, (ULONG)tt_info,
-                         (LONG)((dev_info & DEV_MTT) != 0));
-                break;
+                dev_info |= DEV_MTT;
+                slot_ctx->dev_info = le32(dev_info);
             }
-            parent_port = tt_hub->parent_port;
-            tt_hub = tt_hub->parent;
-        }
 
-        if (!tt_hub)
+            KprintfT("xhci_setup_addressable_virt_dev: tt_slot=%lu tt_port=%lu tt_info=%08lx mtt=%ld\n",
+                     (ULONG)tt_hub->slot_id, (ULONG)tt_port, (ULONG)tt_info,
+                     (LONG)((dev_info & DEV_MTT) != 0));
+        }
+        else
             Kprintf("Low or full speed device addr %lu not behind a high-speed hub???\n", (ULONG)udev->virtual_address);
     }
 

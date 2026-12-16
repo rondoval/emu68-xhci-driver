@@ -42,6 +42,24 @@
 #define XHCI_RESET_DEADLINE_MS 7000
 /* Command ring timeout: 5 seconds */
 #define CMD_TIMEOUT_MS 5000
+/* Stop Endpoint and Disable Slot wait for the transaction in progress, Address
+ * Device for the SET_ADDRESS it sends.  Behind a hub's transaction translator
+ * (TT) that has locked up, neither ever ends: when the command has been the
+ * executing one for this long, the translator is reset (xhci_udev_reset_tt).
+ * The first two normally take well below 1 ms, and a device has 50 ms for
+ * SET_ADDRESS (USB 2.0 9.2.6.3). */
+#define TT_RESET_AFTER_MS 200
+/* After a Command Abort the xHC reports the ring stopped; a controller that
+ * has not within this long is taken as stopped anyway, so the aborted command
+ * and those queued behind it are not left unanswered (Linux waits 2 s too). */
+#define CMD_ABORT_TIMEOUT_MS 2000
+/* How long a request of the driver's own on EP0 may take. */
+#define INTERNAL_REQUEST_TIMEOUT_MS 1000
+/* The same for a device behind a TT.  That such a request gets no answer is how
+ * a locked-up TT shows, and until the TT is reset every transfer of the other
+ * devices behind it fails: their class drivers give up after some 20 failures
+ * in a row, about 1.2 s.  A device has 50 ms to answer (USB 2.0 9.2.6.4). */
+#define INTERNAL_REQUEST_TT_TIMEOUT_MS 250
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16

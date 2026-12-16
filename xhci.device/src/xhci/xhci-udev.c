@@ -23,6 +23,7 @@
 #include <xhci/xhci-lpm.h>
 #include <xhci/xhci-hub.h>
 
+#include <config.h>
 #include <device.h>
 #include <debug.h>
 #include <bits.h>
@@ -627,6 +628,10 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
 
     io->virtual_address = udev->virtual_address;
 
+    u8 tt_port;
+    io->flags = DRIVER_FLAG_TIMEOUT_DEFINED;
+    io->timeout = xhci_tt_hub(udev, &tt_port) ? INTERNAL_REQUEST_TT_TIMEOUT_MS : INTERNAL_REQUEST_TIMEOUT_MS;
+
     struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
     if (!ep_ctx)
     {
@@ -638,7 +643,11 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
         /* defer sending */
         xhci_ep_enqueue(ep_ctx, io);
     else
-        xhci_ring_enqueue_td(udev, io, 1000, FALSE);
+    {
+        s8 err = xhci_udev_send_ctrl(udev, io);
+        if (err != ERR_NO_ERROR)
+            xhci_udev_io_reply_failed(ctrl, io, err); /* frees the request */
+    }
 }
 
 inline static u8 xhci_ep_index_to_address(u8 ep_index)
@@ -858,17 +867,32 @@ void xhci_udev_clear_feature_halt(struct usb_device *udev, u8 ep_index)
                                    TRUE /* enqueue */);
 }
 
-/* Issue an internal CLEAR_TT_BUFFER to the parent hub for control/bulk endpoints behind a TT. */
+/* The hub whose transaction translator (TT) serves a device, and the port by
+ * which a request to that hub names the translator: the one the device hangs
+ * off, or 1 on a hub that has a single translator for all its ports.  NULL =
+ * there is no translator behind this device. */
+static struct usb_device *udev_tt_request_target(struct usb_device *udev, u8 *tt_port)
+{
+    struct usb_device *hub = udev ? xhci_tt_hub(udev, tt_port) : NULL;
+
+    if (hub && !xhci_hub_multi_tt_enabled(hub))
+        *tt_port = 1;
+    return hub;
+}
+
+/* Issue an internal CLEAR_TT_BUFFER (USB 2.0 11.24.2.3) to the hub that holds
+ * the translator, for control/bulk endpoints behind a TT.  It goes out at once:
+ * the hub's own EP0 is idle as a rule, and nothing else would start it. */
 void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type)
 {
-    if (!udev || !udev->parent)
-        return;
-
     /* Only applies to control or bulk endpoints behind a TT. */
     if (ep_type != USB_ENDPOINT_XFER_CONTROL && ep_type != USB_ENDPOINT_XFER_BULK)
         return;
 
-    struct usb_device *hub = udev->parent;
+    u8 tt_port;
+    struct usb_device *hub = udev_tt_request_target(udev, &tt_port);
+    if (!hub)
+        return;
 
     u16 epnum = (u16)EP_INDEX_TO_ENDPOINT(ep_index);
     BOOL out = (ep_index & 0x1) != 0;
@@ -884,9 +908,9 @@ void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type
                                    USB_DIR_OUT | USB_RT_PORT,
                                    HUB_CLEAR_TT_BUFFER,
                                    devinfo,
-                                   (u16)udev->parent_port,
+                                   tt_port,
                                    0 /* wLength */,
-                                   TRUE /* enqueue */);
+                                   FALSE /* enqueue */);
 
     /* Control endpoints require clearing both directions. */
     if (ep_type == USB_ENDPOINT_XFER_CONTROL)
@@ -895,9 +919,42 @@ void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type
                                        USB_DIR_OUT | USB_RT_PORT,
                                        HUB_CLEAR_TT_BUFFER,
                                        devinfo ^ (1 << 15), /* toggle direction bit */
-                                       (u16)udev->parent_port,
+                                       tt_port,
                                        0 /* wLength */,
-                                       TRUE /* enqueue */);
+                                       FALSE /* enqueue */);
+}
+
+/**
+ * xhci_udev_reset_tt() - Reset the transaction translator a device is behind.
+ * @udev: the low or full speed device; nothing is sent for any other
+ *
+ * A translator (TT) carries the low and full speed transactions of the devices
+ * on a high-speed hub.  One that has locked up answers none of them any more,
+ * so the controller never finishes the one it has begun.  The hub itself still
+ * answers at high speed, and RESET_TT (USB 2.0 11.24.2.9) returns the
+ * translator to a known state.  Transactions it held for other devices are
+ * lost; those transfers end in an error and are recovered as after any other.
+ *
+ * Nobody waits for the hub's answer.
+ */
+void xhci_udev_reset_tt(struct usb_device *udev)
+{
+    u8 tt_port;
+    struct usb_device *hub = udev_tt_request_target(udev, &tt_port);
+    if (!hub)
+        return;
+
+    Kprintf("RESET_TT to hub addr %lu TT port %lu (dev slot %lu)\n",
+            (ULONG)hub->virtual_address, (ULONG)tt_port, (ULONG)udev->slot_id);
+
+    xhci_udev_send_control_request(hub,
+                                   0, /* ep_index 0 */
+                                   USB_DIR_OUT | USB_RT_PORT,
+                                   HUB_RESET_TT,
+                                   0 /* wValue */,
+                                   tt_port,
+                                   0 /* wLength */,
+                                   FALSE /* enqueue */);
 }
 
 /*
