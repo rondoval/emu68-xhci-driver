@@ -1177,12 +1177,15 @@ inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring,
 						io->req.io_Command == CMD_REQUEST_ISOCHRONOUS;
 
 	/* xHCI 4.11.2.3: only the first TRB in an ISO TD carries the ISOC type and
-	 * iso-specific bits (Frame ID/SIA, TBC, TLBPC). Chain TRBs are NORMAL,
-	 * without ISP. */
+	 * iso-specific bits (Frame ID/SIA, TBC, TLBPC); chain TRBs are NORMAL.
+	 * Every TRB of an IN TD but the last has ISP, iso or not: a short packet
+	 * on a TRB with neither ISP nor IOC raises no event, and the controller
+	 * goes on to the next TD (xHCI 6.4.1.3, 4.10.1.1.2), so the TD would
+	 * never complete. */
 	xhci_ring_enqueue_data_trbs(ep_ring, addr, io->data_buffer_length,
 								num_trbs, trb_buff_len, td_trb_addrs,
 								is_iso ? (TRB_TYPE(TRB_ISOC) | iso_extra_bits) : TRB_TYPE(TRB_NORMAL),
-								(io->direction == DIRECTION_IN && !is_iso) ? TRB_ISP : 0,
+								(io->direction == DIRECTION_IN) ? TRB_ISP : 0,
 								FALSE);
 }
 
@@ -1462,8 +1465,11 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 	 * schedules ASAP (SIA). */
 	u32 iso_bits = (ctrl->cfc_supported ? TRB_FRAME_ID(frame) : TRB_SIA) |
 				   iso_burst_bits(udev, ep_ctx, length);
+	/* An IN staging buffer that crosses a 64 KB boundary makes a TD of two
+	 * TRBs: ISP on the first, as on every IN TD (enqueue_non_control_trbs). */
 	xhci_ring_enqueue_data_trbs(ep_ring, addr, length, num_trbs, trb_buff_len, td_trb_addrs,
-								TRB_TYPE(TRB_ISOC) | iso_bits, 0, FALSE);
+								TRB_TYPE(TRB_ISOC) | iso_bits,
+								(dir == DIRECTION_IN) ? TRB_ISP : 0, FALSE);
 
 	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, frame, dir, staging_in, td_trb_addrs, num_trbs))
 		return ERR_ALLOC_ERROR;
