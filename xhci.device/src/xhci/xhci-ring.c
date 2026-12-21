@@ -58,6 +58,9 @@ struct xhci_ring
 	struct xhci_segment *enq_seg;
 	union xhci_trb *dequeue;
 	struct xhci_segment *deq_seg;
+	/* Event ring only: the ERST entry of deq_seg, ERDP's DESI field.  The
+	 * segments are the ERST's entries, in order. */
+	u8 deq_erst_index;
 	/*
 	 * Write the cycle state into the TRB cycle field to give ownership of
 	 * the TRB to the host controller (if we are the producer), or to check
@@ -160,6 +163,7 @@ static void xhci_initialize_ring_info(struct xhci_ring *ring)
 	ring->enq_seg = ring->first_seg;
 	ring->dequeue = ring->enqueue;
 	ring->deq_seg = ring->first_seg;
+	ring->deq_erst_index = 0;
 
 	/*
 	 * The ring is initialized to 0. The producer must write 1 to the
@@ -559,6 +563,11 @@ inline static void inc_deq(struct xhci_ring *ring)
 				last_trb_on_last_seg(ring, ring->deq_seg, ring->dequeue))
 			{
 				ring->cycle_state = (ring->cycle_state ? 0 : 1);
+				ring->deq_erst_index = 0;
+			}
+			else if (ring->is_event_ring)
+			{
+				ring->deq_erst_index++;
 			}
 			ring->deq_seg = ring->deq_seg->next;
 			ring->dequeue = ring->deq_seg->trbs;
@@ -671,11 +680,17 @@ void xhci_ring_acknowledge_event(struct xhci_ctrl *ctrl)
  * xhci_ring_ack_events() - Tell the controller how far the event ring is read.
  * @ctrl: host controller.
  *
- * Writes ERDP, which clears Event Handler Busy.
+ * Writes ERDP, which clears Event Handler Busy.  Its DESI field names the
+ * ERST entry the dequeue pointer is in, as software must write it: a
+ * controller may leave out its check for a full event ring while it posts
+ * into another segment than that one (xHCI 5.5.2.3.3).
  */
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 {
-	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
+	const struct xhci_ring *ring = ctrl->event_ring;
+
+	xhci_intr_ack_events(ctrl->ir_set,
+						 (dma_addr_t)ring->dequeue | (ring->deq_erst_index & ERST_DESI_MASK));
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the
