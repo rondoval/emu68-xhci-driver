@@ -789,6 +789,31 @@ void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 
     xhci_ep_rt_iso_update_counters(ep_ctx, length);
 }
 
+/**
+ * rt_queue_empty_out() - Send an interval the class had nothing for.
+ * @ep_ctx: the OUT stream's endpoint.
+ * @frame: the interval's frame.
+ *
+ * A request hook that gives no span gives an empty interval: it goes out as
+ * a zero-length packet, as other hosts send it (AROS's pcixhci, denebusb),
+ * so the stream keeps its timing and the done hook hears of the interval.
+ * The pass ends with it: asking again at once would get the same answer.
+ * Its completion asks the class again, as every TD's does: with nothing else
+ * in flight nothing else would, and the stream stayed silent until the next
+ * START.  A class that keeps answering empty costs an interrupt an interval.
+ */
+static void rt_queue_empty_out(struct ep_context *ep_ctx, u16 frame)
+{
+    s8 ret = xhci_ring_enqueue_rt_td(ep_ctx->udev, ep_ctx->ep_index, NULL, 0, frame, DIRECTION_OUT, FALSE,
+                                     TRUE /* RT ISO defers doorbell to per-run giveback */);
+    if (ret != ERR_NO_ERROR)
+    {
+        Kprintf("RT ISO empty TD failed %ld\n", (LONG)ret);
+        return;
+    }
+    ep_ctx->rt->next_uframe = (u16)(((u32)ep_ctx->rt->next_uframe + ep_ctx->rt_uframes_per_esit) & RT_ISO_UF_MASK);
+}
+
 static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
 {
     u32 prefetch_bytes = ep_ctx->rt->hooks->max_output_prefetch;
@@ -827,6 +852,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         if (!rt_buffer_req.data || rt_buffer_req.length == 0)
         {
             KprintfT("RT ISO hook provided no buffer/length\n");
+            rt_queue_empty_out(ep_ctx, frame);
             break;
         }
 
