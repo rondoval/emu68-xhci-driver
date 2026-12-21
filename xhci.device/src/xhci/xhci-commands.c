@@ -174,7 +174,8 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
  * @param ep_index	Endpoint index to encode in the flags field (opt.)
  * @param cmd		Command type to enqueue
  * @param trb_flags	Command-specific flags of the TRB (TRB_BSR), else 0
- * @param req       Optional IOUsbHWReq to continue control transfers after configuring endpoints
+ * @param req       Optional IOUsbHWReq to continue control transfers after configuring endpoints;
+ *                  answered here when the command cannot be queued
  * @param udev      Optional usb_device for slot/endpoint checks
  * Return: none
  */
@@ -182,18 +183,25 @@ static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot
 {
     struct ExecBase *SysBase = ctrl->sysBase;
 
-    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd, trb_flags);
-    if (trb_dma == NULL)
-    {
-        Kprintf("Failed to queue command TRB for cmd %s\n", xhci_command_type_name(cmd));
-        return;
-    }
-
-    /* Add command handler to pending list */
+    /* The pending entry before the TRB: a command on the ring without one
+     * would complete with no handler.  A command that cannot be queued
+     * answers @req, which nothing else would. */
     struct pending_command *pending_cmd = pool_zalloc(ctrl->metaPool, sizeof(struct pending_command));
     if (!pending_cmd)
     {
         Kprintf("Failed to allocate pending command\n");
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_ALLOC_ERROR);
+        return;
+    }
+
+    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd, trb_flags);
+    if (trb_dma == NULL)
+    {
+        Kprintf("Failed to queue command TRB for cmd %s\n", xhci_command_type_name(cmd));
+        pool_free(ctrl->metaPool, pending_cmd);
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_HCI_ERROR);
         return;
     }
 
