@@ -171,6 +171,11 @@ typedef enum
 #define TRB_DATA_OUT 2
 #define TRB_DATA_IN 3
 
+/* Address Device Command TRB: Block Set Address Request - the slot goes to
+ * the Default state and the controller sends no SET_ADDRESS (xHCI 4.6.5,
+ * 6.4.3.4) */
+#define TRB_BSR BIT(9)
+
 /* Isochronous TRB specific fields */
 #define TRB_FRAME_ID(p) (((u32)(p) & 0x7ffU) << 20)
 #define GET_TRB_FRAME_ID(p) ((u16)(((p) >> 20) & 0x7ffU))
@@ -345,7 +350,7 @@ u32 xhci_ring_get_max_packet_size(struct xhci_ring *ring);
 void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size);
 void xhci_ring_patch_trbs_to_noop(struct ExecBase *SysBase, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index);
 
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd);
+dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags);
 void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct xhci_intr_reg *ir_set);
 
 #endif /* __XHCI_RING_H */

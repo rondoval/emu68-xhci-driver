@@ -173,15 +173,16 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
  * @param slot_id	Slot ID to encode in the flags field (opt.)
  * @param ep_index	Endpoint index to encode in the flags field (opt.)
  * @param cmd		Command type to enqueue
+ * @param trb_flags	Command-specific flags of the TRB (TRB_BSR), else 0
  * @param req       Optional IOUsbHWReq to continue control transfers after configuring endpoints
  * @param udev      Optional usb_device for slot/endpoint checks
  * Return: none
  */
-static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot_id, u8 ep_index, trb_type cmd, struct USBIORequest *req, struct usb_device *udev)
+static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags, struct USBIORequest *req, struct usb_device *udev)
 {
     struct ExecBase *SysBase = ctrl->sysBase;
 
-    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd);
+    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd, trb_flags);
     if (trb_dma == NULL)
     {
         Kprintf("Failed to queue command TRB for cmd %s\n", xhci_command_type_name(cmd));
@@ -457,7 +458,11 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
 
     cmd->udev->mel_retry_count = 0;
 
-    cmd->udev->slot_state = USB_DEV_SLOT_STATE_CONFIGURED;
+    /* Configure Endpoint takes the slot to Configured; Evaluate Context leaves
+     * the slot state as it was (xHCI 4.6.7): an EP0 packet size evaluated
+     * while the slot is in the Default state still awaits its SET_ADDRESS. */
+    if (cmd->type == TRB_CONFIG_EP)
+        cmd->udev->slot_state = USB_DEV_SLOT_STATE_CONFIGURED;
 
     /* LPM enable starts from the SET_CONFIGURATION wire completion
      * (xhci_udev_parse_control_message): the device rejects
@@ -533,7 +538,6 @@ static void handle_disable_slot(struct xhci_ctrl *ctrl, struct pending_command *
 
 static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
-    (void)ctrl;
     const u32 status = le32(event->event_cmd.status);
     const xhci_comp_code comp = GET_COMP_CODE(status);
 
@@ -583,10 +587,20 @@ static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command
         return;
     }
 
+    /* With TRB_BSR the slot is now in the Default state, the device still at
+     * address 0; without, it is Addressed (xHCI 4.6.5). */
+    if (xhci_get_hardware_slot_state(cmd->udev) == SLOT_STATE_DEFAULT)
+        cmd->udev->slot_state = USB_DEV_SLOT_STATE_DEFAULT;
+    else
+    {
+        cmd->udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
+        /* the EP0 packet size the command carried is the controller's now */
+        xhci_ep0_commit_max_packet(cmd->udev);
+    }
     cmd->udev->xhci_address = xhci_get_hardware_address(cmd->udev) & 0xffU;
-    cmd->udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
-    KprintfT("Assigned xHCI address %lu to slot %lu (Virtual address %lu)\n",
-             (ULONG)cmd->udev->xhci_address, (ULONG)cmd->udev->slot_id, (cmd->req) ? (ULONG)cmd->req->virtual_address : (ULONG)0);
+    KprintfT("Slot %lu state %lu, xHCI address %lu (Virtual address %lu)\n",
+             (ULONG)cmd->udev->slot_id, (ULONG)cmd->udev->slot_state, (ULONG)cmd->udev->xhci_address,
+             (cmd->req) ? (ULONG)cmd->req->virtual_address : (ULONG)0);
 
     /* Continue the original request after the device is addressed. */
     if (cmd->req)
@@ -898,7 +912,7 @@ void xhci_reset_ep(struct usb_device *udev, u8 ep_index)
     }
 
     // set TSP=0 - reset split transaction, flush cached TDs
-    xhci_queue_command(ctrl, 0, udev->slot_id, ep_index, TRB_RESET_EP, NULL, udev); // handle_reset_ep
+    xhci_queue_command(ctrl, 0, udev->slot_id, ep_index, TRB_RESET_EP, 0, NULL, udev); // handle_reset_ep
 }
 
 /*
@@ -911,7 +925,7 @@ void xhci_stop_ring(struct usb_device *udev, u8 ep_index)
     if (!udev || !udev->controller)
         return;
 
-    xhci_queue_command(udev->controller, 0, udev->slot_id, ep_index, TRB_STOP_RING, NULL, udev);
+    xhci_queue_command(udev->controller, 0, udev->slot_id, ep_index, TRB_STOP_RING, 0, NULL, udev);
 }
 
 /*
@@ -929,7 +943,7 @@ void xhci_set_deq_pointer(struct usb_device *udev, u8 ep_index, u32 deq_ptr)
         return;
     }
 
-    xhci_queue_command(ctrl, deq_ptr, udev->slot_id, ep_index, TRB_SET_DEQ, NULL, udev);
+    xhci_queue_command(ctrl, deq_ptr, udev->slot_id, ep_index, TRB_SET_DEQ, 0, NULL, udev);
 }
 
 /*
@@ -942,7 +956,7 @@ void xhci_reset_device(struct usb_device *udev)
 {
     struct xhci_ctrl *ctrl = udev->controller;
     // set slot id, cycle bit; clear other fields and issue reset device command
-    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_RESET_DEV, NULL, udev);
+    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_RESET_DEV, 0, NULL, udev);
 }
 
 /**
@@ -961,7 +975,7 @@ void xhci_configure_endpoints(struct usb_device *udev, BOOL ctx_change, struct U
 
     xhci_flush_cache(in_ctx->bytes, in_ctx->size, 0);
     // TODO support deconfigure - DC flag?
-    xhci_queue_command(ctrl, (dma_addr_t)in_ctx->bytes, udev->slot_id, 0, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, req, udev);
+    xhci_queue_command(ctrl, (dma_addr_t)in_ctx->bytes, udev->slot_id, 0, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, 0, req, udev);
 }
 
 /**
@@ -976,7 +990,7 @@ void xhci_configure_endpoints(struct usb_device *udev, BOOL ctx_change, struct U
 void xhci_enable_slot(struct usb_device *udev, struct USBIORequest *req)
 {
     struct xhci_ctrl *ctrl = udev->controller;
-    xhci_queue_command(ctrl, 0, 0, 0, TRB_ENABLE_SLOT, req, udev);
+    xhci_queue_command(ctrl, 0, 0, 0, TRB_ENABLE_SLOT, 0, req, udev);
 }
 
 void xhci_disable_slot(struct usb_device *udev)
@@ -996,7 +1010,7 @@ void xhci_disable_slot(struct usb_device *udev)
     }
 
     udev->slot_state = USB_DEV_SLOT_STATE_DISABLED;
-    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_DISABLE_SLOT, NULL, udev);
+    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_DISABLE_SLOT, 0, NULL, udev);
 }
 
 static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
@@ -1014,17 +1028,42 @@ static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
         return;
     }
 
-    udev->parent = ctrl->pending_parent;
-    udev->parent_port = ctrl->pending_parent_port;
-    udev->speed = ctrl->pending_parent_speed;
+    struct USBSetupPacket *setup = req ? &req->setup : NULL;
+    const BOOL is_set_address = setup && setup->bRequest == USB_REQ_SET_ADDRESS &&
+                                (setup->bmRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD;
+    u32 trb_flags = 0;
 
-    /*
-     * This is the first Set Address since device plug-in
-     * so setting up the slot context.
-     */
-    xhci_setup_addressable_virt_dev(udev);
+    if (udev->slot_state == USB_DEV_SLOT_STATE_DEFAULT)
+    {
+        /* The SET_ADDRESS that follows the requests the device answered at
+         * address 0: the controller sends it now. */
+        xhci_setup_default_virt_dev(udev);
+    }
+    else
+    {
+        udev->parent = ctrl->pending_parent;
+        udev->parent_port = ctrl->pending_parent_port;
+        udev->speed = ctrl->pending_parent_speed;
 
-    KprintfT("queue ADDR_DEV cmd, in_ctx->bytes=%lx addr=%lu slot=%lu parent_addr=%lu parent_port=%lu route=0x%lx, depth=%lu\n",
+        /*
+         * This is the first Set Address since device plug-in
+         * so setting up the slot context.
+         */
+        xhci_setup_addressable_virt_dev(udev);
+
+        /* Neptune reads the device descriptor at address 0 before it sends
+         * SET_ADDRESS, and waits out the device's recovery interval after it
+         * (USB 2.0 9.2.6.3).  The slot of a USB 2 device asked something
+         * else first goes to the Default state, and its SET_ADDRESS goes out
+         * when Neptune sends it (xhci_setup_default_virt_dev()).  A USB 3
+         * device is addressed at once, as Linux does: some fail requests in
+         * the Default state. */
+        if (!is_set_address && udev->speed != USB_SPEED_SUPER && udev->speed != USB_SPEED_SUPER_PLUS)
+            trb_flags = TRB_BSR;
+    }
+
+    KprintfT("queue ADDR_DEV cmd, bsr=%lu in_ctx->bytes=%lx addr=%lu slot=%lu parent_addr=%lu parent_port=%lu route=0x%lx, depth=%lu\n",
+             (ULONG)((trb_flags & TRB_BSR) != 0),
              (ULONG)udev->in_ctx->bytes,
              (ULONG)udev->virtual_address,
              (ULONG)slot_id,
@@ -1039,7 +1078,7 @@ static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
         xhci_dump_slot_ctx("[xhci-commands] ADDR_DEV parent hub:", udev->parent, FALSE);
 #endif
 
-    xhci_queue_command(ctrl, (dma_addr_t)udev->in_ctx->bytes, slot_id, 0, TRB_ADDR_DEV, req, udev);
+    xhci_queue_command(ctrl, (dma_addr_t)udev->in_ctx->bytes, slot_id, 0, TRB_ADDR_DEV, trb_flags, req, udev);
 }
 
 void xhci_address_device(struct usb_device *udev, struct USBIORequest *req)

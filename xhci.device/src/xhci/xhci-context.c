@@ -150,6 +150,21 @@ u32 xhci_get_hardware_address(struct usb_device *udev)
     return le32(slot_ctx->dev_state) & DEV_ADDR_MASK;
 }
 
+/**
+ * xhci_get_hardware_slot_state() - The Slot State the controller reports
+ * @udev: the device
+ *
+ * Return: SLOT_STATE_DISABLED (Enabled reads the same), SLOT_STATE_DEFAULT,
+ * SLOT_STATE_ADDRESSED or SLOT_STATE_CONFIGURED, from the output Slot Context.
+ */
+u32 xhci_get_hardware_slot_state(struct usb_device *udev)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_slot_ctx *slot_ctx = xhci_get_slot_ctx(udev->controller, udev->out_ctx);
+    xhci_inval_cache(slot_ctx, sizeof(struct xhci_slot_ctx));
+    return GET_SLOT_STATE(le32(slot_ctx->dev_state));
+}
+
 u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
 {
     struct ExecBase *SysBase = udev->sysBase;
@@ -468,6 +483,46 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctrl_ctx->drop_flags = 0;
 
     xhci_flush_cache(ctrl_ctx, sizeof(struct xhci_input_control_ctx), 0);
+}
+
+/**
+ * xhci_setup_default_virt_dev() - Ready the input context of a slot in the
+ *                                 Default state for its SET_ADDRESS
+ * @udev: the device, its slot in the Default state (an Address Device with
+ *        TRB_BSR has completed)
+ *
+ * The second Address Device copies the Input Slot and Endpoint 0 Contexts to
+ * the output context again (xHCI 4.6.5).  The slot context still holds what
+ * xhci_setup_addressable_virt_dev() wrote.  EP0's is written anew, as that
+ * function does, with two values brought up to date: the TR Dequeue Pointer,
+ * to where the EP0 ring stands after the requests sent at address 0 (Linux's
+ * xhci_copy_ep0_dequeue_into_input_ctx()), and the packet size the input
+ * context carries last.  That is bMaxPacketSize0 once xhci_update_maxpacket()
+ * has run, and an Evaluate Context for it may still be queued: it reads the
+ * same packet size from this context.
+ */
+void xhci_setup_default_virt_dev(struct usb_device *udev)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_ctrl *ctrl = udev->controller;
+    struct xhci_ep_ctx *ep0_ctx = xhci_get_ep_ctx(ctrl, udev->in_ctx, 0);
+    struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, 0));
+    const u32 max_packet_size = MAX_PACKET_DECODED(le32(ep0_ctx->ep_info2));
+
+    ep0_ctx->ep_info = 0;
+    ep0_ctx->ep_info2 = le32(EP_TYPE(CTRL_EP) | MAX_PACKET(max_packet_size) |
+                             MAX_BURST(0) | ERROR_COUNT(3));
+    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(ring));
+    ep0_ctx->tx_info = le32(EP_AVG_TRB_LENGTH(8));
+    xhci_flush_cache(ep0_ctx, sizeof(struct xhci_ep_ctx), 0);
+
+    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
+    ctrl_ctx->add_flags = le32(SLOT_FLAG | EP0_FLAG);
+    ctrl_ctx->drop_flags = 0;
+    xhci_flush_cache(ctrl_ctx, sizeof(struct xhci_input_control_ctx), 0);
+
+    KprintfT("xhci_setup_default_virt_dev: slot=%lu ep0 deq=%lx mps=%lu\n",
+             (ULONG)udev->slot_id, (ULONG)le64(ep0_ctx->deq), (ULONG)max_packet_size);
 }
 
 static void xhci_update_hub_tt(struct usb_device *udev, struct xhci_container_ctx *in_ctx)
