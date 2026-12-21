@@ -15,7 +15,8 @@ enum ep_state
     USB_DEV_EP_STATE_SUSPENDED, /* rings stopped for port U3; TDs stay queued for resume */
     USB_DEV_EP_STATE_RT_ISO_STOPPED,
     USB_DEV_EP_STATE_RT_ISO_RUNNING,
-    USB_DEV_EP_STATE_RT_ISO_STOPPING
+    USB_DEV_EP_STATE_RT_ISO_STOPPING,
+    USB_DEV_EP_STATE_SETTLING /* EP0 after the controller's SET_ADDRESS: requests wait (xhci_udev_settle_ep0) */
 };
 
 struct usb_device;
@@ -39,6 +40,7 @@ void xhci_ep_set_receiving(struct ep_context *ep_ctx, struct USBIORequest *req, 
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
                               u16 frame, u16 dir, BOOL staging, dma_addr_t *trb_addrs, u32 trb_count);
 void xhci_ep_set_resetting(struct ep_context *ep_ctx);
+void xhci_ep_set_settling(struct ep_context *ep_ctx);
 void xhci_ep_set_aborting(struct ep_context *ep_ctx);
 
 void xhci_ep_request_abort(struct ep_context *ep_ctx, struct USBIORequest *abort_req);

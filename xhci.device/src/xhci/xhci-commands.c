@@ -646,6 +646,12 @@ static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command
             /* Upper layer will migrate the context based on virtual address. */
             xhci_udev_io_reply_data(cmd->udev, cmd->req, ERR_NO_ERROR, 0);
         }
+        else if (cmd->udev->slot_state == USB_DEV_SLOT_STATE_ADDRESSED)
+        {
+            /* the controller has just sent SET_ADDRESS (a USB 3 device): the
+             * request waits for the device to settle at its address */
+            xhci_udev_settle_ep0(cmd->udev, cmd->req);
+        }
         else
         {
             s8 ret = xhci_udev_send_ctrl(cmd->udev, cmd->req);

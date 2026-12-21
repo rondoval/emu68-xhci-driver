@@ -20,6 +20,7 @@
 #include <xhci/xhci.h> /* struct xhci_ctrl, xhci_reset_quiesce */
 #include <xhci/xhci-events.h>
 #include <xhci/xhci-commands.h>
+#include <xhci/xhci-udev.h>
 
 
 /*
@@ -110,6 +111,18 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
         goto free_ports;
     }
 
+    /* The settle timer: one-shot, on the same port and timer unit, armed while
+     * an EP0 settles after the controller's SET_ADDRESS (xhci_udev_settle_poll()). */
+    struct timerequest *settleReq = CreateIORequest(microHZTimerPort, sizeof(struct timerequest));
+    if (settleReq == NULL)
+    {
+        Kprintf("[xhci] %s: Failed to create the settle timer\n", __func__);
+        goto close_timer;
+    }
+    settleReq->tr_node.io_Device = packetTimerReq->tr_node.io_Device;
+    settleReq->tr_node.io_Unit = packetTimerReq->tr_node.io_Unit;
+    BOOL settle_armed = FALSE;
+
     const u32 delay = UNIT_TASK_POLL_DELAY_MS * 1000;
 
     // Set a timer... we need to pull on RX
@@ -157,18 +170,41 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
         // Timer expired, time to check timeouts
         if (sigset & (1UL << microHZTimerPort->mp_SigBit))
         {
+            /* the port serves both timers: each is handled once it is back */
             if (CheckIO(&packetTimerReq->tr_node))
+            {
                 WaitIO(&packetTimerReq->tr_node);
 
-            xhci_process_command_timeouts(unit->xhci_ctrl);
-            xhci_process_event_timeouts(unit->xhci_ctrl);
-            xhci_reset_warn_tick(unit);
+                xhci_process_command_timeouts(unit->xhci_ctrl);
+                xhci_process_event_timeouts(unit->xhci_ctrl);
+                xhci_reset_warn_tick(unit);
 
-            /* Re-arm timer */
-            packetTimerReq->tr_node.io_Command = TR_ADDREQUEST;
-            packetTimerReq->tr_time.tv_secs = 0;
-            packetTimerReq->tr_time.tv_micro = delay;
-            SendIO(&packetTimerReq->tr_node);
+                /* Re-arm timer */
+                packetTimerReq->tr_node.io_Command = TR_ADDREQUEST;
+                packetTimerReq->tr_time.tv_secs = 0;
+                packetTimerReq->tr_time.tv_micro = delay;
+                SendIO(&packetTimerReq->tr_node);
+            }
+
+            if (settle_armed && CheckIO(&settleReq->tr_node))
+            {
+                WaitIO(&settleReq->tr_node);
+                settle_armed = FALSE;
+            }
+        }
+
+        /* EP0s settling after SET_ADDRESS: start those done, wake for the rest */
+        if (!settle_armed)
+        {
+            const u32 settle_us = xhci_udev_settle_poll(unit->xhci_ctrl);
+            if (settle_us)
+            {
+                settleReq->tr_node.io_Command = TR_ADDREQUEST;
+                settleReq->tr_time.tv_secs = 0;
+                settleReq->tr_time.tv_micro = settle_us;
+                SendIO(&settleReq->tr_node);
+                settle_armed = TRUE;
+            }
         }
 
         if (sigset & SIGBREAKF_CTRL_C)
@@ -176,9 +212,16 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             KprintfT("[xhci] %s: Received SIGBREAKF_CTRL_C, stopping xhci task\n", __func__);
             AbortIO(&packetTimerReq->tr_node);
             WaitIO(&packetTimerReq->tr_node);
+            if (settle_armed)
+            {
+                AbortIO(&settleReq->tr_node);
+                WaitIO(&settleReq->tr_node);
+            }
         }
     } while ((sigset & SIGBREAKF_CTRL_C) == 0);
 
+    DeleteIORequest((struct IORequest *)settleReq);
+close_timer:
     CloseDevice(&packetTimerReq->tr_node);
 free_ports:
     DeleteIORequest((struct IORequest *)packetTimerReq);

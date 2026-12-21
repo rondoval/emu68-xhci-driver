@@ -369,6 +369,17 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
     return TRUE;
 }
 
+/**
+ * xhci_ep_set_settling() - Hold new requests on EP0 of a device just addressed.
+ * @ep_ctx: EP0
+ *
+ * They wait on its queue until xhci_ep_set_idle() (xhci_udev_settle_poll()).
+ */
+void xhci_ep_set_settling(struct ep_context *ep_ctx)
+{
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_SETTLING);
+}
+
 void xhci_ep_set_resetting(struct ep_context *ep_ctx)
 {
     xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RESETTING);

@@ -175,6 +175,8 @@ struct xhci_ctrl
 	struct MinList pending_commands; /* list of pending commands */
 	BOOL cmd_abort_pending;			 /* TRUE while CA bit is asserted; doorbell suppressed */
 	u32 cmd_abort_deadline_us;		 /* while cmd_abort_pending: when the ring is taken as stopped */
+	BOOL settle_pending;			 /* an EP0 settles after the controller's SET_ADDRESS (xhci_udev_settle_ep0) */
+	u32 settle_due_us;				 /* while settle_pending: when the last one to start is done (get_time()) */
 };
 
 /* Pre-DMA flush for a buffer.  @flags is passed straight to CachePreDMA: 0 for a

@@ -311,6 +311,10 @@ s8 xhci_udev_send(struct USBIORequest *req);
 void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, s8 err);
 void xhci_udev_io_reply_data(struct usb_device *udev, struct USBIORequest *io, s8 err, u32 actual);
 
+/* EP0 settling after the controller's SET_ADDRESS; the unit task polls */
+void xhci_udev_settle_ep0(struct usb_device *udev, struct USBIORequest *req);
+u32 xhci_udev_settle_poll(struct xhci_ctrl *ctrl);
+
 /* Resume a SET_CONFIGURATION deferred behind a BOS/hub pre-fetch (EP0 must be idle) */
 void xhci_udev_run_pending_set_config(struct usb_device *udev);
 

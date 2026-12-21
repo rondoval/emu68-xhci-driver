@@ -72,7 +72,8 @@ static const ep_state_handler ep_state_dispatch[] = {
     [USB_DEV_EP_STATE_SUSPENDED] = ep_handle_suspended,
     [USB_DEV_EP_STATE_RT_ISO_STOPPED] = NULL,
     [USB_DEV_EP_STATE_RT_ISO_RUNNING] = ep_handle_receiving_generic,
-    [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic};
+    [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic,
+    [USB_DEV_EP_STATE_SETTLING] = NULL};
 
 /* Endpoint event dispatcher
  * Called when a Transfer Event TRB is received

@@ -30,6 +30,7 @@
 #include <byteorder.h>
 #include <memory.h>
 #include <minlist.h>
+#include <timing.h>
 
 #ifdef DEBUG
 #undef Kprintf
@@ -191,6 +192,56 @@ s8 xhci_udev_send_ctrl(struct usb_device *udev, struct USBIORequest *io)
     s8 ret = xhci_ring_enqueue_td(udev, io, timeout_ms, FALSE);
 
     return ret;
+}
+
+/**
+ * xhci_udev_settle_ep0() - Hold a request until the device has settled at the
+ * address the controller just gave it.
+ * @udev: the device; its Address Device (without BSR) sent SET_ADDRESS
+ * @req: the request that waited for the address
+ *
+ * EP0 queues @req, and any request after it, for SET_ADDRESS_SETTLE_MS, until
+ * xhci_udev_settle_poll() starts the queue.  An abort or the device's removal
+ * answers a request on the queue as any other.
+ */
+void xhci_udev_settle_ep0(struct usb_device *udev, struct USBIORequest *req)
+{
+    struct xhci_ctrl *ctrl = udev->controller;
+    struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
+
+    xhci_ep_set_settling(ep0);
+    xhci_ep_enqueue(ep0, req);
+    ctrl->settle_pending = TRUE;
+    ctrl->settle_due_us = get_time() + SET_ADDRESS_SETTLE_MS * 1000U;
+}
+
+/**
+ * xhci_udev_settle_poll() - Start the EP0 queues once their settling is over.
+ * @ctrl: the controller
+ *
+ * All settling EP0s start together, once the last to begin is done: one that
+ * began earlier waits up to SET_ADDRESS_SETTLE_MS longer.
+ *
+ * Return: microseconds until they are done, 0 when none settles.
+ */
+u32 xhci_udev_settle_poll(struct xhci_ctrl *ctrl)
+{
+    if (!ctrl->settle_pending)
+        return 0;
+
+    const s32 wait_us = (s32)(ctrl->settle_due_us - get_time());
+    if (wait_us > 0)
+        return (u32)wait_us;
+
+    ctrl->settle_pending = FALSE;
+    for (u32 addr = 0; addr <= USB_MAX_ADDRESS; ++addr)
+    {
+        struct usb_device *udev = ctrl->devices_by_virtual_address[addr];
+        struct ep_context *ep0 = udev ? xhci_ep_get_context_for_index(udev, 0) : NULL;
+        if (ep0 && xhci_ep_get_state(ep0) == USB_DEV_EP_STATE_SETTLING)
+            xhci_ep_set_idle(ep0);
+    }
+    return 0;
 }
 
 /**

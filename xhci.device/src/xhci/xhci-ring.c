@@ -1327,9 +1327,13 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 		return ERR_HCI_ERROR;
 	}
 
-	if (cur_state == USB_DEV_EP_STATE_ABORTING ||
-		cur_state == USB_DEV_EP_STATE_RESETTING ||
-		cur_state == USB_DEV_EP_STATE_SUSPENDED)
+	/* States in which the endpoint keeps new requests on its queue.  One mask
+	 * test: a chain of comparisons here grows the inlined code by about 4 KB. */
+	const u32 holding_states = (1UL << USB_DEV_EP_STATE_ABORTING) |
+							   (1UL << USB_DEV_EP_STATE_RESETTING) |
+							   (1UL << USB_DEV_EP_STATE_SUSPENDED) |
+							   (1UL << USB_DEV_EP_STATE_SETTLING);
+	if ((1UL << cur_state) & holding_states)
 	{
 		KprintfT("Cannot submit transfer, ep in state %ld\n", cur_state);
 		xhci_ep_enqueue(udev_ep_ctx, io);

@@ -60,6 +60,11 @@
  * devices behind it fails: their class drivers give up after some 20 failures
  * in a row, about 1.2 s.  A device has 50 ms to answer (USB 2.0 9.2.6.4). */
 #define INTERNAL_REQUEST_TT_TIMEOUT_MS 250
+/* The first request to a device the controller has just addressed (Address
+ * Device without BSR: a USB 3 device) waits this long (xhci_udev_settle_ep0()).
+ * USB 3.2 9.2.6.3 requires no recovery interval after SET_ADDRESS and USB 2.0
+ * 9.2.6.3 allows 2 ms, but some devices need longer. */
+#define SET_ADDRESS_SETTLE_MS 10
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16
