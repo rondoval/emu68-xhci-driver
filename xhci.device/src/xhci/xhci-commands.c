@@ -402,7 +402,6 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
  */
 static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
-    (void)ctrl;
     const u32 status = le32(event->event_cmd.status);
     xhci_comp_code comp = GET_COMP_CODE(status);
 #ifdef TRACE
@@ -451,6 +450,10 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
         KprintfT("ERROR: %s command for slot %lu returned completion code 0x%lx.\n", type_name, (ULONG)slot_id, (ULONG)comp);
         if (cmd->type == TRB_EVAL_CONTEXT && cmd->udev)
             xhci_udev_op_cancel(cmd->udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+        /* the SET_CONFIGURATION that waited for the command is not sent: the
+         * controller did not take the new endpoints */
+        if (cmd->req)
+            xhci_udev_io_reply_failed(ctrl, cmd->req, ERR_HCI_ERROR);
         return;
     }
 
