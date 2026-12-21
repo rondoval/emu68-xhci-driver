@@ -398,6 +398,36 @@ static void rt_advance(struct ep_context *ep_ctx, u32 bytes)
     ep_ctx->rt->inflight_bytes += bytes;
 }
 
+/**
+ * rt_queue_empty_out() - Send an interval the class had nothing for.
+ * @ep_ctx: the OUT stream's endpoint.
+ * @far: the pass is far ahead (rt_pass_is_far()).
+ *
+ * A request hook that gives no span gives an empty interval: it goes out as
+ * a zero-length packet, as other hosts send it (AROS's pcixhci, denebusb),
+ * so the stream keeps its timing and the done hook hears of the interval.
+ * The pass ends with it: asking again at once would get the same answer.
+ * The TD interrupts, so the class is asked again once it has gone: with
+ * nothing else in flight nothing else would ask, and the stream stayed
+ * silent until the next START.  A class that keeps answering empty costs an
+ * interrupt an interval.
+ */
+static void rt_queue_empty_out(struct ep_context *ep_ctx, BOOL far)
+{
+    const struct xhci_rt_td_desc desc = {
+        .frame = rt_pick_frame(ep_ctx, far), /* the hook may have run long */
+        .dir = XHCI_DIR_OUT,
+        .signal = XHCI_RT_INTERRUPT,
+    };
+    s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx, NULL, 0, &desc, far);
+    if (ret != UHIOERR_NO_ERROR)
+    {
+        Kprintf("RT ISO empty TD failed %ld\n", (LONG)ret);
+        return;
+    }
+    rt_advance(ep_ctx, 0);
+}
+
 static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
 {
     struct USBIsoHooks *hooks = ep_ctx->rt->hooks;
@@ -432,6 +462,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         if (!rt_buffer_req.data || rt_buffer_req.length == 0)
         {
             KprintfT("RT ISO hook provided no buffer/length\n");
+            rt_queue_empty_out(ep_ctx, far);
             break;
         }
 
