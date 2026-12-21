@@ -161,6 +161,9 @@ void xhci_ep_schedule_next(struct ep_context *ep_ctx);
  * and the IN staging slab destruction. */
 void xhci_ep_rt_iso_fire_release(struct ep_context *ep_ctx);
 void xhci_ep_destroy_rt_staging_slab(struct ep_context *ep_ctx);
+/* A stream with nothing left in flight has stopped: its STOP is answered
+ * (xhci-ep-rtiso.c). */
+void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx);
 
 /* The default ring's TD list (RT-ISO and single-ring paths; RT-ISO endpoints
  * never have streams). */

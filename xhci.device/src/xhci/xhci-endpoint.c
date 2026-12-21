@@ -524,19 +524,35 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
  * Recovery
  *
  * Taking TDs off a ring the controller may be working on - an abort, a NAK
- * timeout, a flush, a halt - needs the endpoint stopped first; so does a port
- * suspend.  All of them run the same course:
+ * timeout, a flush, a halt, the last TDs of an RT ISO stop - needs the
+ * endpoint stopped first; so does a port suspend.  All of them run the same
+ * course:
  *
  *   1. note what is wanted (a wish), in whatever state the endpoint is;
- *   2. get the endpoint stopped: Stop Endpoint from RECEIVING, Reset Endpoint
- *      after a halt, nothing when it is PARKED;
+ *   2. get the endpoint stopped: Stop Endpoint from RECEIVING or an RT ISO
+ *      state, Reset Endpoint after a halt, nothing when it is PARKED;
  *   3. ep_service(): retire the victims, re-arm the rings that lost TDs, then
- *      run again - unless something holds the endpoint.
+ *      run again - unless something holds the endpoint, or an RT ISO stop
+ *      ends there.
  *
  * While a command of steps 2 or 3 is in flight the endpoint is RECOVERING:
  * new wishes are only noted, and the completion of the last command
  * (xhci_ep_command_done) is where they are served.
  */
+
+/**
+ * ep_rt_iso_stopping() - Whether a client's RT ISO STOP waits on the endpoint.
+ * @ep_ctx: the endpoint.
+ *
+ * Set from the STOP until the stream has stopped (xhci_ep_rt_iso_stop(),
+ * xhci_ep_rt_iso_stopped()), across a recovery that the stop needed too.
+ *
+ * Return: TRUE while the STOP is pending.
+ */
+static BOOL ep_rt_iso_stopping(const struct ep_context *ep_ctx)
+{
+    return ep_ctx->rt && ep_ctx->rt->stop_pending;
+}
 
 static BOOL ep_wishes(struct ep_context *ep_ctx)
 {
@@ -589,6 +605,7 @@ static void ep_want_stop(struct ep_context *ep_ctx)
     {
     case USB_DEV_EP_STATE_RECEIVING:
     case USB_DEV_EP_STATE_RT_ISO_RUNNING:
+    case USB_DEV_EP_STATE_RT_ISO_STOPPING:
         ep_command(ep_ctx, TRB_STOP_RING, 0, NULL, 0);
         break;
     case USB_DEV_EP_STATE_PARKED:
@@ -714,10 +731,12 @@ static void ep_service(struct ep_context *ep_ctx)
 
         if (flush)
         {
-            /* an iso stream that was flushed away is dead without a STOP.
-             * What a halt waits for is still owed (EP_HOLD_WAITS). */
+            /* an iso stream that was flushed away is dead without a STOP;
+             * one that was being stopped ends below.  What a halt waits for
+             * is still owed (EP_HOLD_WAITS). */
             ep_ctx->hold &= EP_HOLD_WAITS;
-            xhci_ep_rt_iso_fire_release(ep_ctx);
+            if (!ep_rt_iso_stopping(ep_ctx))
+                xhci_ep_rt_iso_fire_release(ep_ctx);
         }
 
         if (ep_ctx->cmds_pending)
@@ -731,7 +750,9 @@ static void ep_service(struct ep_context *ep_ctx)
      * kept on the rings. */
     ep_suspend_parked(ep_ctx);
 
-    if (ep_ctx->hold)
+    if (ep_rt_iso_stopping(ep_ctx) && ep_tds_empty(ep_ctx))
+        xhci_ep_rt_iso_stopped(ep_ctx); /* the stop that needed the endpoint stopped */
+    else if (ep_ctx->hold)
         xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_PARKED);
     else
     {
@@ -984,6 +1005,7 @@ void xhci_ep_request_stop(struct ep_context *ep_ctx)
     case USB_DEV_EP_STATE_RECOVERING:
     case USB_DEV_EP_STATE_PARKED:
     case USB_DEV_EP_STATE_RT_ISO_RUNNING:
+    case USB_DEV_EP_STATE_RT_ISO_STOPPING:
         ep_ctx->want_flush = TRUE;
         ep_want_stop(ep_ctx);
         break;

@@ -159,8 +159,9 @@ void xhci_ep_abort_cookie(struct ep_context *ep_ctx, APTR cookie);
  * their NAK deadline, and let an endpoint run on that has waited too long for
  * a halt to be cleared. */
 void xhci_ep_check_timeouts(struct ep_context *ep_ctx);
-/* CMD_FLUSH: give up every TD on the rings (IOERR_ABORTED).  The pending
- * queue is the caller's: xhci_ep_flush(). */
+/* CMD_FLUSH, and a stopping RT ISO stream with a TD left: stop the endpoint
+ * and give up every TD on the rings (IOERR_ABORTED).  The pending queue is the
+ * caller's: xhci_ep_flush(). */
 void xhci_ep_request_stop(struct ep_context *ep_ctx);
 /* The device is being torn down: nothing new reaches the rings from here on;
  * what is on them is answered when the context goes. */
@@ -222,7 +223,8 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
  * oldest TD if the controller sent it without an event, one a call (see
  * xhci_td_take_sent_rt()).  FALSE when there is none left to take. */
 BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completion *out);
-/* A ring underrun / overrun event arrived for a stream that is being stopped. */
+/* A ring underrun / overrun event arrived for a stream that is being stopped:
+ * the stop ends, or the endpoint is stopped first when a TD is left. */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
 
 /* Free a staging IN buffer back to the endpoint's per-endpoint slab. */

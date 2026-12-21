@@ -590,7 +590,7 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
  * dropped on the way out would leave behind.  Then the client's STOP is
  * answered.
  */
-static void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
+void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
 {
     struct xhci_xfer *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
 
@@ -607,16 +607,27 @@ BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completi
     return xhci_td_take_sent_rt(ep_default_tds(ep_ctx), out);
 }
 
-/* The controller reports the ring empty while the stream is being stopped,
- * and the silent TDs it sent have been delivered (xhci_ep_rt_iso_take_sent).
- * A stop waits for the TDs in flight to complete - but a TD the controller
- * missed without an event only leaves the list when a later TD's event names
- * it, and after the last one there is no later TD.  Whatever is still
- * tracked now will never complete: drop it, which lets the stop finish. */
+/**
+ * xhci_ep_rt_iso_ring_empty() - A stopping stream's ring ran empty.
+ * @ep_ctx: the stream's endpoint, in RT_ISO_STOPPING.
+ *
+ * The silent TDs the controller sent before the ring ran empty have been
+ * delivered (xhci_ep_rt_iso_take_sent()).  With nothing left on the list the
+ * stop is done.  A TD that is left owes an event, and it is one of two kinds:
+ * queued after the ring ran empty, with this event already on its way, so the
+ * controller is serving it now; or missed without an event, so nothing will
+ * ever name it.  The event does not tell them apart: a controller older than
+ * xHCI 1.1 names no TRB in it (xHCI 4.10.3.1).  Dropping a TD the controller
+ * still serves would give its IN buffer back while the controller writes into
+ * it.  So the endpoint is stopped first (xhci_ep_request_stop()), and the
+ * recovery that follows retires what is left and ends the stop (ep_service()).
+ */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx)
 {
-    xhci_td_fail_all(ep_default_tds(ep_ctx), IOERR_ABORTED);
-    xhci_ep_schedule_rt_iso(ep_ctx); /* not running and nothing in flight: stopped */
+    if (xhci_td_is_empty(ep_default_tds(ep_ctx)))
+        xhci_ep_rt_iso_stopped(ep_ctx);
+    else
+        xhci_ep_request_stop(ep_ctx);
 }
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)

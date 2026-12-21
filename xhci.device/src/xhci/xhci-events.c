@@ -369,9 +369,12 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * any other.  Two things differ.  The endpoint's state is not this
      * handler's to change then.  And the "stopped" event of the Stop Endpoint
      * itself names a TD that is still queued: what becomes of that one is
-     * for the recovery to decide. */
+     * for the recovery to decide.  So is what an iso ring that ran empty
+     * left behind: the TRB such an event names (xHCI 4.10.3.1) can be the
+     * first of a TD the controller went on to serve. */
     const BOOL recovering = xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RECOVERING;
-    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT))
+    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT ||
+                       comp == COMP_UNDERRUN || comp == COMP_OVERRUN))
         return;
 
 #ifdef DEBUG_CONTEXT
