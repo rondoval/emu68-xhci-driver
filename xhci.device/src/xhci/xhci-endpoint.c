@@ -921,18 +921,24 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
     xhci_ring_giveback(ep_ctx->udev, ep_ctx);
 }
 
-static void xhci_ep_notify_rt_iso_stopped(struct ep_context *ep_ctx)
+/**
+ * xhci_ep_rt_iso_stopped() - A stream with nothing left in flight has stopped.
+ * @ep_ctx: the stream's endpoint.
+ *
+ * Nothing of the run is kept for the next START: the IN staging slab goes (a
+ * START builds its own, and one built over it would leak it), and so do the
+ * OUT pipeline's byte count and the span a class was filling, which TDs
+ * dropped on the way out would leave behind.  Then the client's STOP is
+ * answered.
+ */
+static void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
 {
-    if (!ep_ctx || !ep_ctx->rt)
-        return;
     struct ExecBase *SysBase = ep_ctx->sysBase;
+    struct USBIORequest *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
 
-    struct USBIORequest *stop_req = ep_ctx->rt->stop_pending;
-
+    xhci_ep_set_rt_stopped(ep_ctx);
     if (!stop_req)
         return;
-
-    ep_ctx->rt->stop_pending = NULL;
 
     stop_req->req.io_Error = ERR_NO_ERROR;
     ReplyMsg((struct Message *)stop_req);
@@ -943,10 +949,7 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
     if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
     {
         if (xhci_td_is_empty(ep_ctx->active_tds))
-        {
-            xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-            xhci_ep_notify_rt_iso_stopped(ep_ctx);
-        }
+            xhci_ep_rt_iso_stopped(ep_ctx);
         return;
     }
 
@@ -1035,10 +1038,7 @@ s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIORequest *req)
     ep_ctx->rt->stop_pending = req;
 
     if (xhci_td_is_empty(ep_ctx->active_tds))
-    {
-        xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-        xhci_ep_notify_rt_iso_stopped(ep_ctx);
-    }
+        xhci_ep_rt_iso_stopped(ep_ctx);
     else
     {
         KprintfT("RT ISO stopping addr=%lu ep=%lu inflight_tds=%lu inflight_bytes=%lu\n",
