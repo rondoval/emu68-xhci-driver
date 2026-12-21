@@ -454,7 +454,8 @@ void xhci_ep_request_stop(struct ep_context *ep_ctx)
         return;
 
     if (state != USB_DEV_EP_STATE_RECEIVING &&
-        state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
+        state != USB_DEV_EP_STATE_RT_ISO_RUNNING &&
+        state != USB_DEV_EP_STATE_RT_ISO_STOPPING)
         return;
 
     KprintfT("EP %lu state %lu -> ABORTING (stop requested)\n", (ULONG)ep_ctx->ep_index, (ULONG)state);
@@ -750,6 +751,13 @@ s8 xhci_ep_rt_iso_rem_handler(struct ep_context *ep_ctx, struct USBIORequest *re
 
 void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 act_len, u16 rt_frame)
 {
+    /* An interval that brought nothing gives the class nothing */
+    if (act_len == 0)
+    {
+        xhci_ep_rt_iso_update_counters(ep_ctx, length);
+        return;
+    }
+
     /* Pull a destination buffer from the class, copy staged DMA into it, then signal completion. */
     struct USBBufferRequest rt_buffer_req;
     rt_buffer_req.frame = rt_frame;
@@ -968,6 +976,45 @@ static void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
 
     stop_req->req.io_Error = ERR_NO_ERROR;
     ReplyMsg((struct Message *)stop_req);
+}
+
+/**
+ * xhci_ep_rt_iso_ring_empty() - A stopping stream's ring ran empty.
+ * @ep_ctx: the stream's endpoint, in RT_ISO_STOPPING.
+ *
+ * The controller reports the ring empty (Ring Underrun or Overrun, xHCI
+ * 4.10.3.1).  With nothing left on the list the stop is done.  A TD that is
+ * left owes an event, and it is one of two kinds: queued after the ring ran
+ * empty, with this event already on its way, so the controller serves it now;
+ * or missed without an event (xHCI 4.10.3.2), so nothing will ever name it.
+ * The event does not tell them apart: a controller older than xHCI 1.1 names
+ * no TRB in it.  Giving back a TD the controller still serves would free its
+ * IN buffer while the controller writes into it.  So the endpoint is stopped
+ * first (xhci_ep_request_stop()); its Stop Endpoint completion gives up what
+ * is left (xhci_ep_rt_iso_give_up()), and the Set TR Dequeue after it ends
+ * the stop (xhci_ep_rt_iso_ring_moved()).
+ */
+void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx)
+{
+    if (xhci_td_is_empty(ep_ctx->active_tds))
+        xhci_ep_rt_iso_stopped(ep_ctx);
+    else
+        xhci_ep_request_stop(ep_ctx);
+}
+
+BOOL xhci_ep_rt_iso_stop_pending(struct ep_context *ep_ctx)
+{
+    return ep_ctx->rt && ep_ctx->rt->stop_pending;
+}
+
+void xhci_ep_rt_iso_give_up(struct ep_context *ep_ctx)
+{
+    xhci_td_fail_all(ep_ctx->active_tds, IOERR_ABORTED);
+}
+
+void xhci_ep_rt_iso_ring_moved(struct ep_context *ep_ctx)
+{
+    xhci_ep_rt_iso_stopped(ep_ctx);
 }
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)

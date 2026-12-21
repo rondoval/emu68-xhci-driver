@@ -74,6 +74,15 @@ void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 a
 void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 act_len, u16 rt_frame);
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
+void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
+/* Whether a client's RT ISO STOP waits on the endpoint. */
+BOOL xhci_ep_rt_iso_stop_pending(struct ep_context *ep_ctx);
+/* A stopping stream's endpoint has stopped (Stop Endpoint completed): give
+ * up the TDs still on its ring. */
+void xhci_ep_rt_iso_give_up(struct ep_context *ep_ctx);
+/* ...and its ring was moved past them (Set TR Dequeue completed): the stream
+ * has stopped, and its STOP is answered. */
+void xhci_ep_rt_iso_ring_moved(struct ep_context *ep_ctx);
 
 /* Free a staging IN buffer back to the endpoint's per-endpoint slab. */
 void xhci_ep_free_rt_iso_buffer(struct ep_context *ep_ctx, APTR data_buffer);

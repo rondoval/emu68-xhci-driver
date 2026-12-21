@@ -537,6 +537,34 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_add
     if (!td)
         return FALSE;
 
+    /* An iso ring retires its TDs in queue order, and every RT ISO TD asks
+     * for an event (TRB_IOC).  An event that names a TD behind the oldest one
+     * says the controller went past the TDs before it without an event for
+     * them: while its event ring is full it reports only the last missed TD of
+     * each ring, and a controller without the Contiguous Frame ID capability
+     * need not report every missed interval (xHCI 4.10.3.2).  Nothing of such
+     * a TD was transferred, and no event will ever name it: left on the list,
+     * it held a STOP for good. */
+    struct xhci_td *oldest = (struct xhci_td *)td_list->list.mlh_Head;
+    if (td->is_rt_iso && td != oldest && oldest->is_rt_iso)
+    {
+        out->rt = TRUE;
+        out->passed = TRUE;
+        out->req = NULL;
+        out->act_len = 0;
+        out->rt_buffer = oldest->u.rt.span.cpu;
+        out->rt_length = oldest->u.rt.span.length;
+        out->rt_frame = oldest->u.rt.frame;
+        out->rt_dir = oldest->u.rt.dir;
+        xhci_dma_span_unmap(td_list->ctrl, &oldest->u.rt.span, FALSE);
+
+        RemoveMinNode((struct MinNode *)oldest);
+        xhci_td_decrease_queued(td_list, oldest);
+        xhci_td_free(td_list, oldest);
+        return TRUE;
+    }
+    out->passed = FALSE;
+
     s32 idx = td_find_trb_index(td, trb_addr); /* >= 0: find_td_by_trb matched */
 
     if (short_packet && (u32)idx + 1 < td->trb_count)

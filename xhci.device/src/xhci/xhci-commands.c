@@ -318,6 +318,13 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
         }
     }
 
+    /* the ring of a stream being stopped is empty again: the stop is done */
+    if (xhci_ep_rt_iso_stop_pending(ep_ctx))
+    {
+        xhci_ep_rt_iso_ring_moved(ep_ctx);
+        return;
+    }
+
     xhci_ep_set_idle(ep_ctx);
 
     /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
@@ -384,6 +391,16 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
             xhci_reset_ep(cmd->udev, ep_index);
         else
             xhci_set_deq_pointer(cmd->udev, ep_index, (u32)deq_ptr);
+        return;
+    }
+
+    /* a stopping RT ISO stream (xhci_ep_rt_iso_ring_empty()): what is left on
+     * its ring is given up, and the ring restarts empty */
+    if (xhci_ep_rt_iso_stop_pending(ep_ctx))
+    {
+        xhci_ep_rt_iso_give_up(ep_ctx);
+        deq_ptr = xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx));
+        xhci_set_deq_pointer(cmd->udev, ep_index, (u32)deq_ptr);
         return;
     }
 

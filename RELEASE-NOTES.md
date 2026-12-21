@@ -48,6 +48,24 @@ Changes since v5.10.
 - **USB could stop until the Amiga was restarted.** When the driver looked for the
   controller's news and found none yet, the controller sent no further interrupt, and nothing
   else made the driver look again.
+- **A program recording from a USB audio device could hang for good when it stopped.** When
+  a program switched the device to another rate or format, the driver confirmed the switch
+  before the controller had taken it, and a recording started at once never ran: its stop
+  then waited forever. Seen with a UMC204HD, recording while playing.
+- **Stopping a USB audio stream could wait forever on a busy Amiga.** The controller may skip
+  part of a stream without reporting it when the driver falls behind, and the stop waited for
+  news of that part that never came.
+- **A USB recording could hang when it stopped, depending on where its buffers landed in
+  memory.** When a buffer for incoming audio or video crossed a 64 KB boundary and the device
+  sent less than it held, the controller reported nothing for that transfer: it never completed,
+  the packet was lost, and stopping the recording waited for it forever.
+- **The Behringer UMC204HD behind a hub was not recognised once the driver had been closed
+  and opened again**, a replug included ("packet crc error" in the USB log). The driver gave a
+  new device its address and asked it something at once, before the device was ready. It now
+  asks first and gives the address after, in the order Neptune uses, which leaves the device
+  its settling time.
+- **Closing the driver gave back none of its memory.** Each close, such as switching to
+  another USB driver, left the controller's memory allocated until the Amiga was restarted.
 
 ---
 

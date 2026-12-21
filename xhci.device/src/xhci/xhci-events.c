@@ -59,6 +59,7 @@ static void ep_handle_default(struct usb_device *udev, struct ep_context *ep_ctx
 #endif
 static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done);
+static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done);
 static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 
@@ -313,6 +314,13 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 
     /* RT ISO ring status events are controller/schedule feedback, not TD completion. */
     if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
+        xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_STOPPING)
+    {
+        xhci_ep_rt_iso_ring_empty(ep_ctx);
+        return;
+    }
+
+    if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
         xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_RUNNING)
     {
         Kprintf("RT ISO ring %s addr=%lu ep=%lu flags=0x%08lx xfer=0x%08lx trb=%08lx%08lx\n",
@@ -335,10 +343,17 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * events consume the TD with an exact act_len. */
     struct xhci_td_completion done;
     BOOL deferred;
-    if (!xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
-                                 EVENT_TRB_LEN(transfer_len),
-                                 comp == COMP_SHORT_TX,
-                                 &done, &deferred))
+    BOOL got;
+    /* On an iso stream the TDs the controller went past on the way to the
+     * event's own come out first, as lost intervals, so the class sees the
+     * stream in order. */
+    while ((got = xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
+                                          EVENT_TRB_LEN(transfer_len),
+                                          comp == COMP_SHORT_TX,
+                                          &done, &deferred)) &&
+           done.rt && done.passed)
+        rt_iso_deliver(ep_ctx, &done);
+    if (!got)
     {
         if (!deferred)
             Kprintf("No TD found for TRB %08lx%08lx  %08lx %08lx on EP %lu\n",
@@ -354,6 +369,10 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
                     (ULONG)ep_index,
                     (ULONG)done.rt_frame,
                     (ULONG)done.rt_length);
+
+        /* a missed interval moved nothing, whatever its event's length field says */
+        if (comp == COMP_MISSED_INT)
+            done.act_len = 0;
 
         ep_handle_rt_iso(ep_ctx, &done);
         return;
@@ -385,18 +404,21 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
     xhci_ep_set_idle(ep_ctx);
 }
 
-static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
+/* Hand one retired RT ISO TD to the stream's hooks. */
+static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
 {
     if (done->rt_dir == DIRECTION_IN)
     {
-        if (done->act_len > 0)
-            xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
-
+        xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
         xhci_ep_free_rt_iso_buffer(ep_ctx, done->rt_buffer);
     }
     else
         xhci_ep_rt_iso_out(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
+}
 
+static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
+{
+    rt_iso_deliver(ep_ctx, done);
     xhci_ep_schedule_rt_iso(ep_ctx);
 }
 
