@@ -1189,19 +1189,6 @@ static void handle_set_address(struct usb_device *udev, struct USBIORequest *io)
     KprintfT("migrated ctx from addr %lu to %lu\n", (ULONG)old_addr, (ULONG)new_addr);
 }
 
-static void handle_set_interface(struct usb_device *udev, struct USBIORequest *io)
-{
-    u8 iface = le16(io->setup.wIndex) & 0xFFU;
-    u8 alt = le16(io->setup.wValue) & 0xFFU;
-
-    s8 err = xhci_set_interface(udev, iface, alt);
-    if (err != ERR_NO_ERROR)
-    {
-        Kprintf("SET_INTERFACE iface=%lu alt=%lu failed err=%ld\n",
-                (ULONG)iface, (ULONG)alt, (LONG)err);
-    }
-}
-
 static void xhci_udev_parse_control_message(struct usb_device *udev, struct USBIORequest *io)
 {
     KprintfT("dev=%lx addr=%lu bmReqType=%02lx bReq=%02lx wValue=%04lx wIndex=%04lx wLength=%04lx actual=%lu\n",
@@ -1273,10 +1260,6 @@ static void xhci_udev_parse_control_message(struct usb_device *udev, struct USBI
          * Hence virtual_address is what the stack uses; xhci_address is the real one.
          */
         handle_set_address(udev, io);
-        break;
-
-    case (InterfaceOutRequest | USB_REQ_SET_INTERFACE):
-        handle_set_interface(udev, io);
         break;
 
     case (DeviceOutRequest | USB_REQ_SET_CONFIGURATION):
@@ -1356,6 +1339,25 @@ static BOOL xhci_udev_ctrl_set_config(struct usb_device *udev, struct USBIOReque
     /* LS/FS, or the prefetch wasn't submitted: configure immediately. */
     xhci_udev_run_pending_set_config(udev);
     return TRUE;
+}
+
+/* SET_INTERFACE: the controller switches the interface's endpoints first
+ * (Configure Endpoint), and the request goes to the device when that has
+ * completed (handle_config_ep()), as SET_CONFIGURATION does.  So the class
+ * hears of the new setting only once its endpoints are enabled: a stream
+ * started before would ring the doorbell of a disabled endpoint, which the
+ * controller may ignore (xHCI 4.7), and an IN stream whose TDs are all queued
+ * rings no other.  Returns TRUE when the request was taken; FALSE sends it on
+ * as it is. */
+static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORequest *io)
+{
+    struct USBSetupPacket *setup = &io->setup;
+    if (!(setup->bRequest == USB_REQ_SET_INTERFACE &&
+          setup->bmRequestType == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE)))
+        return FALSE;
+
+    return xhci_set_interface(udev, (u8)(le16(setup->wIndex) & 0xFFU),
+                              (u8)(le16(setup->wValue) & 0xFFU), io);
 }
 
 /* CLEAR_FEATURE(ENDPOINT_HALT) from the stack: keep the controller-side
@@ -1458,6 +1460,9 @@ static s8 xhci_udev_send_ctrl_first(struct usb_device *udev, struct USBIORequest
 
     /* Standard-request special cases, each fully handled when it applies. */
     if (xhci_udev_ctrl_set_config(udev, io))
+        return ERR_NO_ERROR;
+
+    if (xhci_udev_ctrl_set_interface(udev, io))
         return ERR_NO_ERROR;
 
     if (xhci_udev_ctrl_clear_ep_halt(udev, io))

@@ -872,12 +872,24 @@ s8 xhci_set_configuration(struct usb_device *udev, u32 config_value)
     return ERR_NO_ERROR;
 }
 
-s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
+/**
+ * xhci_set_interface() - Switch an interface's endpoints on the controller.
+ * @udev: the device
+ * @iface_number: bInterfaceNumber
+ * @alt_setting: bAlternateSetting
+ * @req: the SET_INTERFACE request; it goes to the device once the Configure
+ *       Endpoint command has completed (handle_config_ep())
+ *
+ * Return: TRUE when a Configure Endpoint command now carries @req.  FALSE when
+ * the controller has nothing to change (the interface is already at that
+ * setting) or the switch failed (logged): @req is the caller's to send.
+ */
+BOOL xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting, struct USBIORequest *req)
 {
     if (!udev || !udev->controller)
     {
         Kprintf("xhci_set_interface: invalid usb_device pointer\n");
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
     struct ExecBase *SysBase = udev->sysBase;
 
@@ -885,7 +897,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     if (!cfg)
     {
         Kprintf("xhci_set_interface: no active config for addr %lu\n", (ULONG)udev->virtual_address);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
     struct usb_interface *iface = xhci_find_interface(cfg, iface_number);
@@ -893,7 +905,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         Kprintf("xhci_set_interface: interface %lu not found in config %lu\n",
                 (ULONG)iface_number, (ULONG)cfg->desc.bConfigurationValue);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
     struct usb_interface_altsetting *current_alt = iface->active_altsetting;
@@ -902,7 +914,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         KprintfT("xhci_set_interface: iface %lu already at alt %lu\n",
                  (ULONG)iface_number, (ULONG)alt_setting);
-        return ERR_NO_ERROR;
+        return FALSE;
     }
 
     struct usb_interface_altsetting *new_alt = xhci_find_altsetting(iface, alt_setting);
@@ -910,7 +922,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         Kprintf("xhci_set_interface: alt %lu missing for iface %lu\n",
                 (ULONG)alt_setting, (ULONG)iface_number);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
     struct xhci_ctrl *ctrl = udev->controller;
@@ -930,15 +942,14 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
 
     struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
 
-    s8 err = ERR_NO_ERROR;
     if (new_alt->no_of_ep > 0)
     {
-        err = xhci_init_ep_contexts_if(udev, iface);
+        s8 err = xhci_init_ep_contexts_if(udev, iface);
         if (err != ERR_NO_ERROR)
         {
             Kprintf("xhci_set_interface: failed to init ep contexts (err=%ld)\n", (LONG)err);
             iface->active_altsetting = current_alt;
-            return err;
+            return FALSE;
         }
     }
 
@@ -957,9 +968,8 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
              (ULONG)drop_mask,
              (ULONG)add_mask);
 
-    xhci_configure_endpoints(udev, FALSE, NULL);
-
-    return err;
+    xhci_configure_endpoints(udev, FALSE, req);
+    return TRUE;
 }
 
 #ifdef DEBUG /* name helpers below are used only by the context dumps */
