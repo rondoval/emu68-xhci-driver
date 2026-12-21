@@ -41,6 +41,13 @@ Changes since v5.10.
 - **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
   error.** The request that clears a failed transfer out of the hub went out late, and on hubs
   with a single translator it could name the wrong port.
+- **Recording from a USB audio device no longer loses memory each time it starts again.** A
+  program that stopped recording and started it again without closing its audio lost the
+  buffers of the take before: about 42 KB of Fast RAM each time on a UMC204HD, until the Amiga
+  was restarted.
+- **USB could stop until the Amiga was restarted.** When the driver looked for the
+  controller's news and found none yet, the controller sent no further interrupt, and nothing
+  else made the driver look again.
 
 ---
 

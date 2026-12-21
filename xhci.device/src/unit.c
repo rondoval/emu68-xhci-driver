@@ -277,12 +277,16 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	if (result < 0)
 	{
 		Kprintf("[xhci] %s: Failed to enable interrupts (%ld)\n", __func__, (LONG)result);
-		goto err_shutdown_irq;
+		goto err_stop_task;
 	}
 
 	return ERR_NO_ERROR;
 
-err_shutdown_irq:
+err_stop_task:
+	/* As UnitClose() does: the task first, since it works on the controller
+	 * freed below; then the interrupt (gic400.library and bcmpcie.library
+	 * refuse to remove a server they do not hold). */
+	UnitTaskStop(unit);
 	xhci_int_shutdown(unit);
 err_deregister:
 	xhci_deregister(xhci_ctrl);
