@@ -195,8 +195,13 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
         xhci_ring_consume_event(ctrl);
     }
 
-    if (activity)
-        xhci_ring_ack_events(ctrl);
+    /* Written after every pass, whether it found events or not.  The
+     * interrupt that started it set Event Handler Busy, the controller raises
+     * no other while that is set, and only this write clears it (xHCI 4.17.2,
+     * 5.5.2.3.3).  A pass can find nothing - an event the controller has just
+     * posted may not be visible yet - and EHB then stayed set until the next
+     * tick found events: up to 100 ms without interrupts. */
+    xhci_ring_ack_events(ctrl);
 
     return activity;
 }
