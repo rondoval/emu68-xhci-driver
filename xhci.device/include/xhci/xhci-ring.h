@@ -335,6 +335,7 @@ void xhci_ring_giveback(struct usb_device *udev, struct ep_context *ep_ctx);
 void xhci_ring_kick_ep(struct usb_device *udev, u8 ep_index);
 
 void xhci_ring_acknowledge_event(struct xhci_ctrl *ctrl);
+void xhci_ring_ack_events(struct xhci_ctrl *ctrl);
 union xhci_trb *xhci_ring_get_event_trb(struct xhci_ring *ring);
 
 u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring);

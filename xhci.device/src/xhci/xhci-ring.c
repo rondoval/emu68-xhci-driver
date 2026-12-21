@@ -664,6 +664,17 @@ void xhci_ring_acknowledge_event(struct xhci_ctrl *ctrl)
 {
 	/* Advance our dequeue pointer to the next event and inform the hardware */
 	inc_deq(ctrl->event_ring);
+	xhci_ring_ack_events(ctrl);
+}
+
+/**
+ * xhci_ring_ack_events() - Tell the controller how far the event ring is read.
+ * @ctrl: host controller.
+ *
+ * Writes ERDP, which clears Event Handler Busy.
+ */
+void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
+{
 	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
 }
 

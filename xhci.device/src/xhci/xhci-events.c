@@ -180,6 +180,15 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
         xhci_ring_acknowledge_event(ctrl);
     }
 
+    /* A pass that found no event writes ERDP all the same.  The interrupt
+     * that started it set Event Handler Busy, the controller raises no other
+     * while that is set, and only an ERDP write clears it (xHCI 4.17.2,
+     * 5.5.2.3.3).  A pass can find nothing - an event the controller has just
+     * posted may not be visible yet - and the events were read nowhere else:
+     * USB stood still until the next reset. */
+    if (!activity)
+        xhci_ring_ack_events(ctrl);
+
     return activity;
 }
 
