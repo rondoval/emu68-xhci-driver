@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **6.9 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **6.x requires [Neptune](https://github.com/rondoval/neptune-usb-stack) 6.x**, whose
   context HCD interface is the only one this line implements.  Neptune is an
   incompatible fork of the Poseidon USB stack; its 6.0–6.2 releases were
@@ -42,6 +45,13 @@ Changes since v6.8.
 - **USB no longer stands still for up to a tenth of a second now and then.** When the driver
   looked for the controller's news and found none yet, the controller sent no further
   interrupt until the driver's next periodic look.
+
+---
+
+## Requirements
+
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
+  driver archive. With an older `bcmpcie.library` alone the driver does not start.
 
 ---
 

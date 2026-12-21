@@ -8,7 +8,7 @@ endif()
 set(VERSTRING "$VER: ${PROJECT_NAME} ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR} ${CURRENT_DATE}")
 
 find_package(Emu68Common 2.8 REQUIRED) # 2.8: PERF_T0_IF(), PERF_ADD_IF(); 2.7: reset_guard_remove() refuses during a reset; 2.6: reset_guard_set_defer(); 2.1: DT_OpenSymbol
-find_package(Emu68PCIe 2.3 REQUIRED) # 2.3: libraries/pci_irq.h
+find_package(Emu68PCIe 3.0 REQUIRED) # 3.0: pcie.library (bcmpcie.library before), proto/pcie.h
 
 # Set default install prefix to ./install subdirectory
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

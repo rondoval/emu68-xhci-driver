@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <exec/types.h>
@@ -111,22 +111,19 @@ s32 xhci_open_pcie_library(struct XHCIDevice *base)
     if (base->pcieBase != NULL)
         return 0;
 
-    /* v2: the typed multi-vector interrupt API (AllocIntVectors, LVO -342…) is
-     * only present in bcmpcie.library 2.0.  Requesting v2 makes the open fail
-     * cleanly against an older 1.x library rather than crashing on a call that
-     * lands past its function table. */
-    base->pcieBase = OpenLibrary((CONST_STRPTR) "bcmpcie.library", 2);
+    /* The library has this name since its version 3 (bcmpcie.library before);
+     * it finds the machine's PCIe host bridge by itself. */
+    base->pcieBase = OpenLibrary((CONST_STRPTR) "pcie.library", 3);
     if (base->pcieBase == NULL)
     {
-        Kprintf("[xhci] %s: Failed to open %s\n", __func__, "bcmpcie.library");
+        Kprintf("[xhci] %s: Failed to open %s\n", __func__, "pcie.library 3");
         return -1;
     }
 
     struct Library *pcielibBase = base->pcieBase;
-    UWORD flags = pci_bus();
-    if (!(flags & BCM2711PCIeBus))
+    if (!pci_bus()) /* non-zero while a bus is up */
     {
-        Kprintf("[xhci] %s: %s bus flags=0x%04lx, BCM2711PCIeBus not set\n", __func__, "bcmpcie.library", (ULONG)flags);
+        Kprintf("[xhci] %s: pcie.library has no PCIe bus\n", __func__);
         CloseLibrary(pcielibBase);
         base->pcieBase = NULL;
         return -1;
