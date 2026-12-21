@@ -369,12 +369,17 @@ s32 UnitClose(struct XHCIUnit *unit)
 		Kprintf("[xhci] %s: Last opener closed, cleaning up unit\n", __func__);
 		/* Taken now: xhci_deregister() clears the controller, pci_dev with it,
 		 * and the board would stay owned, refusing the next open. */
-		struct pci_dev *pci_dev = unit->xhci_ctrl->pci_dev;
+		struct xhci_ctrl *xhci_ctrl = unit->xhci_ctrl;
+		struct pci_dev *pci_dev = xhci_ctrl->pci_dev;
 		UnitTaskStop(unit);
 		xhci_int_shutdown(unit);
-		xhci_deregister(unit->xhci_ctrl);
+		xhci_deregister(xhci_ctrl);
+		/* As the open's error path does: a reset during this close walks the
+		 * units (xhci_reset_prepare(), xhci_reset_defer()) and must not halt
+		 * a controller that is gone; close_device() unlinks the unit after. */
+		unit->xhci_ctrl = NULL;
 		unit_release_controller(unit, pci_dev);
-		FreeMem(unit->xhci_ctrl, sizeof(*unit->xhci_ctrl));
+		FreeMem(xhci_ctrl, sizeof(*xhci_ctrl));
 		DeletePool(unit->memoryPool);
 		unit->memoryPool = NULL;
 	}
