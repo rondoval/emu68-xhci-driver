@@ -157,40 +157,52 @@ BOOL xhci_ep_create_context(struct usb_device *udev, u8 ep_index, u32 max_packet
     return TRUE;
 }
 
+/**
+ * xhci_ep_free_context() - Free one endpoint context and its ring.
+ * @ep_ctx: the context; the controller must no longer use its ring
+ * @reply_code: the answer for requests still queued or in flight on it
+ */
+void xhci_ep_free_context(struct ep_context *ep_ctx, s8 reply_code)
+{
+    struct usb_device *udev = ep_ctx->udev;
+    struct ExecBase *SysBase = udev->sysBase;
+
+    KprintfT("tearing down addr %lu EP %lu context, state %lu\n", (ULONG)udev->virtual_address, (ULONG)ep_ctx->ep_index, (ULONG)ep_ctx->state);
+    struct MinNode *node;
+    while ((node = RemHeadMinList(&ep_ctx->pending_reqs)) != NULL)
+    {
+        struct USBIORequest *req = (struct USBIORequest *)node;
+        xhci_udev_io_reply_failed(udev->controller, req, reply_code);
+    }
+
+    xhci_td_destroy_list(ep_ctx->active_tds, reply_code);
+
+    if (ep_ctx->rt)
+    {
+        if (ep_ctx->rt->stop_pending)
+            xhci_udev_io_reply_failed(udev->controller, ep_ctx->rt->stop_pending, reply_code);
+        xhci_ep_destroy_rt_staging_slab(ep_ctx);
+        pool_free(udev->controller->metaPool, ep_ctx->rt);
+        ep_ctx->rt = NULL;
+    }
+
+    xhci_ep_clear_stop_processing(ep_ctx);
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_IDLE);
+
+    if (ep_ctx->ring)
+        xhci_ring_free(udev->controller, ep_ctx->ring);
+
+    pool_free(udev->controller->metaPool, ep_ctx);
+}
+
 void xhci_ep_destroy_contexts(struct usb_device *udev, s8 reply_code)
 {
-    struct ExecBase *SysBase = udev->sysBase;
     for (int i = 0; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
     {
         struct ep_context *ep_ctx = udev->ep_context[i];
         if (ep_ctx)
         {
-            KprintfT("tearing down addr %lu EP %lu context, state %lu\n", (ULONG)udev->virtual_address, (ULONG)i, (ULONG)ep_ctx->state);
-            struct MinNode *node;
-            while ((node = RemHeadMinList(&ep_ctx->pending_reqs)) != NULL)
-            {
-                struct USBIORequest *req = (struct USBIORequest *)node;
-                xhci_udev_io_reply_failed(udev->controller, req, reply_code);
-            }
-
-            xhci_td_destroy_list(ep_ctx->active_tds, reply_code);
-
-            if (ep_ctx->rt)
-            {
-                if (ep_ctx->rt->stop_pending)
-                    xhci_udev_io_reply_failed(udev->controller, ep_ctx->rt->stop_pending, reply_code);
-                xhci_ep_destroy_rt_staging_slab(ep_ctx);
-                pool_free(ep_ctx->udev->controller->metaPool, ep_ctx->rt);
-                ep_ctx->rt = NULL;
-            }
-
-            xhci_ep_clear_stop_processing(ep_ctx);
-            xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_IDLE);
-
-            if (ep_ctx->ring)
-                xhci_ring_free(udev->controller, ep_ctx->ring);
-
-            pool_free(ep_ctx->udev->controller->metaPool, ep_ctx);
+            xhci_ep_free_context(ep_ctx, reply_code);
             udev->ep_context[i] = NULL;
         }
     }

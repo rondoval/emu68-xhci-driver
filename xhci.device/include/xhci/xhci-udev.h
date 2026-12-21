@@ -170,6 +170,29 @@ struct udev_operation {
 	struct USBIORequest *stash; /* request to resume/forward when the op completes */
 };
 
+/* A SET_INTERFACE in flight, one per device: the controller switches to the
+ * new setting's endpoints first, and switches back when the device rejects the
+ * request (xhci_set_interface(), xhci_alt_switch_answer()). */
+enum alt_switch_phase {
+	ALT_SWITCH_NONE = 0,
+	ALT_SWITCH_CONFIGURING, /* Configure Endpoint in flight */
+	ALT_SWITCH_SENT,        /* the controller switched; the request is with the device */
+	ALT_SWITCH_REVERTING,   /* the device rejected it; Configure Endpoint switches back */
+};
+
+struct alt_switch {
+	enum alt_switch_phase phase;               /* where the switch stands */
+	struct USBIORequest *req;                  /* the SET_INTERFACE; NULL with ALT_SWITCH_NONE */
+	struct usb_interface *iface;               /* the interface switched */
+	struct usb_interface_altsetting *prev_alt; /* the setting the controller leaves */
+	u32 ep_mask;                               /* EP_FLAG() of each endpoint switched */
+	s8 revert_err;                             /* REVERTING: the device's answer, given once the controller is back */
+	/* The contexts of those endpoints before the switch, kept until the
+	 * controller has the new ones: if it never takes them, it still uses
+	 * these. */
+	struct ep_context *replaced[USB_MAX_ENDPOINT_CONTEXTS];
+};
+
 /**
  * struct usb_device - information about a USB device
  *
@@ -208,6 +231,9 @@ struct usb_device {
 	/* The single in-flight multi-step operation (configure prefetch, LPM
 	 * enable, port suspend) - see enum udev_op / xhci_udev_op_advance(). */
 	struct udev_operation op;
+
+	/* The SET_INTERFACE whose endpoints are being switched, if any. */
+	struct alt_switch alt_switch;
 
 	/* Split routing data */
 	struct usb_device *parent;    /* Parent hub device, NULL for root */

@@ -62,6 +62,8 @@ struct xhci_slot_ctx
 #define LAST_CTX_TO_EP_NUM(p) (((p) >> 27) - 1)
 #define SLOT_FLAG BIT(0)
 #define EP0_FLAG BIT(1)
+/* Add or drop flag of the endpoint context at @ep_index (its DCI is index + 1) */
+#define EP_FLAG(ep_index) BIT((ep_index) + 1)
 
 /* dev_info2 bitmasks */
 /* Max Exit Latency (µs) - worst case time to wake up all links in dev path */
@@ -242,6 +244,11 @@ void xhci_update_maxpacket(struct usb_device *udev, u16 max_packet_size);
 void xhci_ep0_commit_max_packet(struct usb_device *udev);
 s8 xhci_set_configuration(struct usb_device *udev, u32 config_value);
 BOOL xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting, struct USBIORequest *req);
+/* The SET_INTERFACE switch in flight (udev->alt_switch): its Configure
+ * Endpoint succeeded, the request is being answered, the device goes away. */
+BOOL xhci_alt_switch_configured(struct usb_device *udev, struct USBIORequest *req);
+BOOL xhci_alt_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 *err);
+void xhci_alt_switch_forget(struct usb_device *udev);
 
 /* Context dumps are debug-only; compiled out (calls included) without DEBUG. */
 #ifdef DEBUG

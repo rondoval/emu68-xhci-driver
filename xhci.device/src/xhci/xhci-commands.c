@@ -476,7 +476,8 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
         if (cmd->type == TRB_EVAL_CONTEXT && cmd->udev)
             xhci_udev_op_cancel(cmd->udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
         /* the SET_CONFIGURATION or SET_INTERFACE that waited for the command
-         * is not sent: the controller did not take the new endpoints */
+         * is not sent: the controller did not take the new endpoints (a
+         * SET_INTERFACE's switch is undone by xhci_alt_switch_answer()) */
         if (cmd->req)
             xhci_udev_io_reply_failed(ctrl, cmd->req, ERR_HCI_ERROR);
         return;
@@ -502,7 +503,10 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
         xhci_udev_op_advance(cmd->udev, UDEV_OP_EVENT_MEL_EVAL_DONE);
     }
 
-    if (cmd->req)
+    /* The request goes on to the device, unless the command switched the
+     * controller back after the device rejected a SET_INTERFACE: then it has
+     * been answered. */
+    if (cmd->req && xhci_alt_switch_configured(cmd->udev, cmd->req))
     {
         u32 timeout = XHCI_TIMEOUT;
         if (cmd->req->flags & DRIVER_FLAG_TIMEOUT_DEFINED)

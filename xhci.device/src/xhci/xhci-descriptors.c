@@ -92,7 +92,7 @@ u32 xhci_collect_ep_mask(const struct usb_interface_altsetting *alt, u32 *max_fl
     {
         const struct usb_endpoint_descriptor *epd = &alt->ep_desc[i];
         u8 ep_index = xhci_get_ep_index((struct usb_endpoint_descriptor *)epd);
-        mask |= 1U << (ep_index + 1);
+        mask |= EP_FLAG(ep_index);
         if (max_flag && ep_index > *max_flag)
             *max_flag = ep_index;
     }

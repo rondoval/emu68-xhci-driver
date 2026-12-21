@@ -140,6 +140,9 @@ static void xhci_udev_flush(struct usb_device *udev, s8 reply_code)
         xhci_roothub_abort_int_request(ctrl->root_hub);
     }
 
+    /* before the requests are answered: a SET_INTERFACE failed by the device's
+     * removal must not switch it back */
+    xhci_alt_switch_forget(udev);
     xhci_ep_destroy_contexts(udev, reply_code);
 }
 
@@ -315,6 +318,14 @@ void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, 
     struct ExecBase *SysBase = ctrl->sysBase;
     if (io)
     {
+        /* a SET_INTERFACE the device rejected waits for the controller to
+         * switch back (xhci_alt_switch_answer()) */
+        struct usb_device *owner = (io->virtual_address <= USB_MAX_ADDRESS)
+                                       ? ctrl->devices_by_virtual_address[io->virtual_address]
+                                       : NULL;
+        if (owner && xhci_alt_switch_answer(owner, io, &err))
+            return;
+
         io->req.io_Error = err;
         if (io->req.io_Command == CMD_REQUEST_BULK)
             ctrl->bulk_activity++; /* xhci_reset_warn_tick */
@@ -1278,6 +1289,9 @@ void xhci_udev_io_reply_data(struct usb_device *udev, struct USBIORequest *io, s
     if (!io || !udev)
         return;
 
+    if (xhci_alt_switch_answer(udev, io, &err))
+        return;
+
     io->actual_length = actual;
     io->req.io_Error = err;
     if (io->req.io_Command == CMD_REQUEST_BULK)
@@ -1347,14 +1361,23 @@ static BOOL xhci_udev_ctrl_set_config(struct usb_device *udev, struct USBIOReque
  * hears of the new setting only once its endpoints are enabled: a stream
  * started before would ring the doorbell of a disabled endpoint, which the
  * controller may ignore (xHCI 4.7), and an IN stream whose TDs are all queued
- * rings no other.  Returns TRUE when the request was taken; FALSE sends it on
- * as it is. */
+ * rings no other.  If the device rejects the request, the controller switches
+ * back (xhci_alt_switch_answer()).  One switch at a time: while one is in
+ * flight, another SET_INTERFACE waits on EP0's queue.  Returns TRUE when the
+ * request was taken; FALSE sends it on as it is. */
 static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORequest *io)
 {
     struct USBSetupPacket *setup = &io->setup;
     if (!(setup->bRequest == USB_REQ_SET_INTERFACE &&
           setup->bmRequestType == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE)))
         return FALSE;
+
+    struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
+    if (udev->alt_switch.phase != ALT_SWITCH_NONE && ep0)
+    {
+        xhci_ep_enqueue(ep0, io);
+        return TRUE;
+    }
 
     return xhci_set_interface(udev, (u8)(le16(setup->wIndex) & 0xFFU),
                               (u8)(le16(setup->wValue) & 0xFFU), io);

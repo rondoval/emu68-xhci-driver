@@ -45,6 +45,10 @@ Changes since v5.10.
   program that stopped recording and started it again without closing its audio lost the
   buffers of the take before: about 42 KB of Fast RAM each time on a UMC204HD, until the Amiga
   was restarted.
+- **Opening a USB audio or video stream again lost memory each time**: about 14 KB for each
+  recording started on a UMC204HD, until the Amiga was restarted or the driver closed. When a
+  program switched a device to another setting, the driver kept the endpoints of the setting it
+  left.
 - **USB could stop until the Amiga was restarted.** When the driver looked for the
   controller's news and found none yet, the controller sent no further interrupt, and nothing
   else made the driver look again.
