@@ -253,7 +253,6 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 	xhci_scratchpad_free(ctrl);
 	dma_free(ctrl->dmaPool, ctrl->erst.entries);
 	dma_free(ctrl->dmaPool, ctrl->dcbaa);
-	memset(ctrl, 0, sizeof(struct xhci_ctrl));
 }
 
 /**
@@ -676,4 +675,7 @@ void xhci_deregister(struct xhci_ctrl *ctrl)
 		DeletePool(ctrl->metaPool);
 		ctrl->metaPool = NULL;
 	}
+
+	/* Last: the slabs and pools above are found through the controller */
+	memset(ctrl, 0, sizeof(struct xhci_ctrl));
 }
