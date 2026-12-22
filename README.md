@@ -24,7 +24,7 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
 > the two have different names and can be installed side by side.
 
 > **Upgrading from an older release?** See the *Upgrade notes* at the top of
-> [RELEASE-NOTES.md](RELEASE-NOTES.md) — unit renumbering and the `bcmpcie.library`
+> [RELEASE-NOTES.md](RELEASE-NOTES.md) — unit renumbering and the `pcie.library`
 > requirement.
 
 ## What you get
@@ -54,7 +54,7 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
 - [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B or CM4.
 - Emu68 1.1 alpha.1 or later — needed to map the PCIe BAR window into the lower 4 GB.
 - `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library).
-- `bcmpcie.library` — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
+- `pcie.library` 3.0 with `bcm2711-pcie.hostbridge` — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
   **required for unit 1+ (the VL805 and any other PCIe controller)**.
 - `otg_mode=1` in `config.txt` if you want to use the OTG port.
 

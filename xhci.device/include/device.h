@@ -19,7 +19,7 @@
 
 #define LIB_MIN_VERSION 39 /* we use memory pools */
 
-/* Below bcmpcie.library (-41), which we OpenLibrary() from our resident init, and
+/* Below pcie.library (-41), which we OpenLibrary() from our resident init, and
  * above the Poseidon ROM set (-45 and below) that psdAddHardware()es us.  Negative
  * because the Emu68 module window - devicetree.resource and friends, which live in
  * Emu68's own Z3 board ROM - only opens at `romboot` (-40). */
@@ -95,7 +95,7 @@ void xhci_device_reset_unit_done(struct XHCIDevice *base);
 void beginIO(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 LONG abortIO(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 
-/* PCI library: lazy-open on first PCIe unit, tries bcmpcie.library then openpci.library */
+/* PCI library: lazy-open on first PCIe unit, pcie.library */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
 
 /* Unit interface */

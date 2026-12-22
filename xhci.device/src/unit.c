@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <exec/execbase.h>
@@ -284,7 +284,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 
 err_stop_task:
 	/* As UnitClose() does: the task first, since it works on the controller
-	 * freed below; then the interrupt (gic400.library and bcmpcie.library
+	 * freed below; then the interrupt (gic400.library and pcie.library
 	 * refuse to remove a server they do not hold). */
 	UnitTaskStop(unit);
 	xhci_int_shutdown(unit);

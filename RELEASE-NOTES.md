@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **5.11 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **5.6 renames the driver to `xhci-legacy.device`.**  The 6.x line keeps
   `xhci.device`, so the two can be installed side by side.  To use 5.6 with
   Poseidon 4.x, select `xhci-legacy.device` in Trident and save; the old
@@ -70,6 +73,13 @@ Changes since v5.10.
   its settling time.
 - **Closing the driver gave back none of its memory.** Each close, such as switching to
   another USB driver, left the controller's memory allocated until the Amiga was restarted.
+
+---
+
+## Requirements
+
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
+  driver archive. With an older `bcmpcie.library` alone the driver does not start.
 
 ---
 

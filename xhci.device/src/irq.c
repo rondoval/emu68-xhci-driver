@@ -2,15 +2,15 @@
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
 #include <clib/gic400_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
 #define GIC400_BASE_NAME unit->device->gic400Base
 #include <proto/gic400.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <iomem.h>
