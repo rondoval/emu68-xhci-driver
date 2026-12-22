@@ -45,6 +45,11 @@ Changes since v6.8.
 - **USB no longer stands still for up to a tenth of a second now and then.** When the driver
   looked for the controller's news and found none yet, the controller sent no further
   interrupt until the driver's next periodic look.
+- **A USB device switched to another of its configurations no longer keeps the endpoints of
+  the one before** (with Neptune 6.6). Neptune USB switches a device to its next
+  configuration when no class takes the first. The controller kept the old configuration's
+  endpoints, and the USB bandwidth set aside for them, which other devices on the same
+  controller then could not use.
 
 ---
 

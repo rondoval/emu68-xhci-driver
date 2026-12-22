@@ -913,17 +913,39 @@ void xhci_update_mel_in_input_ctx(struct usb_device *udev)
  * list — there is no descriptor model.  The issued command's completion
  * (handle_config_ep) replies the op request via the REQ_CTX_OP path. */
 
+/**
+ * xhci_live_ep_flags() - The drop flags of every endpoint the device has, EP0 aside.
+ * @udev: the device
+ *
+ * The live contexts are the endpoints the controller has enabled: software
+ * endpoint state follows the controller's (ctx_done_configure()).
+ *
+ * Return: the flag of each live endpoint context, at bit DCI.
+ */
+static u32 xhci_live_ep_flags(struct usb_device *udev)
+{
+    u32 flags = 0;
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+    {
+        if (xhci_ep_get_context_for_index(udev, ep_index))
+            flags |= BIT(ep_index + 1);
+    }
+    return flags;
+}
+
 s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
                                       const struct UhcdEndpointDesc *add, u16 num_add,
                                       const u8 *drop_addresses, u16 num_drop,
-                                      struct xhci_xfer *req)
+                                      BOOL replace, struct xhci_xfer *req)
 {
     struct xhci_ctrl *ctrl = udev->controller;
 
     xhci_refresh_input_from_output(udev, udev->in_ctx, 0);
 
     u32 add_flags = SLOT_FLAG;
-    u32 drop_flags = 0;
+    /* a SET_CONFIGURATION (UHCD_CEF_REPLACE) keeps no endpoint it does not
+     * add: every one is dropped, and one that is added again is replaced */
+    u32 drop_flags = replace ? xhci_live_ep_flags(udev) : 0;
 
     for (u16 i = 0; i < num_add; ++i)
     {
@@ -987,16 +1009,9 @@ void xhci_deconfigure(struct usb_device *udev, struct xhci_xfer *req)
 
     xhci_refresh_input_from_output(udev, udev->in_ctx, 0);
 
-    u32 drop_flags = 0;
-    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
-    {
-        if (xhci_ep_get_context_for_index(udev, ep_index))
-            drop_flags |= BIT(ep_index + 1);
-    }
-
     struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
     ctrl_ctx->add_flags = le32(SLOT_FLAG);
-    ctrl_ctx->drop_flags = le32(drop_flags);
+    ctrl_ctx->drop_flags = le32(xhci_live_ep_flags(udev));
 
     xhci_update_slot_last_ctx(ctrl, udev, 0); /* only EP0 remains */
 

@@ -288,7 +288,7 @@ static u32 ctx_op_configure_endpoints(struct xhci_ctrl *ctrl, struct xhci_xfer *
     s8 err = xhci_configure_endpoints_from_list(udev,
                                                 op->ceo_Add, op->ceo_NumAdd,
                                                 op->ceo_DropAddresses, op->ceo_NumDrop,
-                                                io);
+                                                (op->ceo_Flags & UHCD_CEF_REPLACE) != 0, io);
     if (err != UHIOERR_NO_ERROR)
         return ctx_reply_error(io, err);
 
@@ -590,6 +590,19 @@ static void ctx_done_update_ep0(struct usb_device *udev, struct xhci_xfer *io, s
     }
 }
 
+/**
+ * ctx_retire_endpoints() - Retire every endpoint context of the device but EP0's.
+ * @udev: the device
+ *
+ * For a command that has dropped every endpoint in the controller. What is
+ * still in flight on them ends as it does on any dropped endpoint.
+ */
+static void ctx_retire_endpoints(struct usb_device *udev)
+{
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+        xhci_ep_destroy_context(udev, ep_index, UHIOERR_TIMEOUT);
+}
+
 /* Software endpoint state follows the controller's: the contexts built for
  * the command (xhci_ep_prepare_context) replace the live ones only once it
  * has succeeded. A command timeout arrives without the device: the stack
@@ -613,7 +626,9 @@ static void ctx_done_configure(struct usb_device *udev, struct xhci_xfer *io, s8
 
     /* the controller has disabled the dropped endpoints (drops go before
      * adds): their contexts retire, and those re-added in this command
-     * (an alternate-setting switch) are replaced by the new ones */
+     * are replaced by the new ones. A SET_CONFIGURATION dropped them all. */
+    if (op->ceo_Flags & UHCD_CEF_REPLACE)
+        ctx_retire_endpoints(udev);
     for (u16 i = 0; i < op->ceo_NumDrop; ++i)
         xhci_ep_destroy_context(udev, xhci_ep_index_from_address(op->ceo_DropAddresses[i]), UHIOERR_TIMEOUT);
     xhci_ep_commit_pending(udev, UHIOERR_TIMEOUT);
@@ -631,10 +646,7 @@ static void ctx_done_deconfigure(struct usb_device *udev, struct xhci_xfer *io, 
         return;
 
     udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
-
-    /* every endpoint but EP0 is disabled in the controller now */
-    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
-        xhci_ep_destroy_context(udev, ep_index, UHIOERR_TIMEOUT);
+    ctx_retire_endpoints(udev);
 }
 
 /* Software stream state commits with the hardware: an alloc whose Configure
