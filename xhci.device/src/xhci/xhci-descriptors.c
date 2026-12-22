@@ -100,15 +100,21 @@ u32 xhci_collect_ep_mask(const struct usb_interface_altsetting *alt, u32 *max_fl
     return mask;
 }
 
-u32 xhci_collect_config_masks(const struct usb_config *cfg, u32 limit, u32 *max_flag)
+/**
+ * xhci_collect_config_masks() - The endpoints of a configuration's settings.
+ * @cfg: the configuration, or NULL
+ * @max_flag: raised to the highest endpoint index found; NULL to skip
+ *
+ * Return: EP_FLAG() of each endpoint of each interface's active setting.
+ */
+u32 xhci_collect_config_masks(const struct usb_config *cfg, u32 *max_flag)
 {
     if (!cfg)
         return 0;
 
     u32 mask = 0;
-    u32 max_if = limit < (u32)cfg->no_of_if ? limit : (u32)cfg->no_of_if;
 
-    for (u32 ifnum = 0; ifnum < max_if; ++ifnum)
+    for (u32 ifnum = 0; ifnum < cfg->no_of_if; ++ifnum)
     {
         const struct usb_interface *iface = &cfg->if_desc[ifnum];
         const struct usb_interface_altsetting *active_alt = iface->active_altsetting;
@@ -139,33 +145,22 @@ struct usb_config *xhci_find_config(struct usb_device *udev, int config_value)
     return NULL;
 }
 
-struct usb_interface_altsetting *xhci_select_active_alt(struct usb_interface *iface)
+/**
+ * xhci_default_altsetting() - The setting a newly configured interface is at.
+ * @iface: the interface
+ *
+ * USB 2.0 9.2.3: alternate setting zero.  A descriptor that lacks one gets its
+ * first setting.
+ *
+ * Return: that setting, or NULL when the interface has none.
+ */
+struct usb_interface_altsetting *xhci_default_altsetting(struct usb_interface *iface)
 {
-    if (!iface)
-        return NULL;
-
-    if (iface->active_altsetting)
-        return iface->active_altsetting;
-
     if (iface->num_altsetting == 0)
         return NULL;
 
-    struct usb_interface_altsetting *fallback = NULL;
-    for (u32 idx = 0; idx < iface->num_altsetting; ++idx)
-    {
-        struct usb_interface_altsetting *candidate = &iface->altsetting[idx];
-        if (candidate->desc.bAlternateSetting == 0)
-        {
-            fallback = candidate;
-            break;
-        }
-    }
-
-    if (!fallback)
-        fallback = &iface->altsetting[0];
-
-    iface->active_altsetting = fallback;
-    return fallback;
+    struct usb_interface_altsetting *alt0 = xhci_find_altsetting(iface, 0);
+    return alt0 ? alt0 : &iface->altsetting[0];
 }
 
 u32 compute_max_ep_flag(const struct usb_config *cfg)
@@ -174,7 +169,7 @@ u32 compute_max_ep_flag(const struct usb_config *cfg)
         return 0;
 
     u32 max_flag = 0;
-    xhci_collect_config_masks(cfg, cfg->no_of_if, &max_flag);
+    xhci_collect_config_masks(cfg, &max_flag);
 
     return max_flag;
 }
@@ -509,9 +504,6 @@ static BOOL parse_interface_descriptor(struct cfg_parse_state *st, struct usb_in
              (ULONG)ifd->bInterfaceSubClass,
              (ULONG)ifd->bInterfaceProtocol,
              (ULONG)ifd->iInterface);
-
-    if (st->current_if->active_altsetting == NULL || st->current_alt->desc.bAlternateSetting == 0)
-        st->current_if->active_altsetting = st->current_alt;
     return TRUE;
 }
 
@@ -554,22 +546,25 @@ static void parse_ss_ep_comp_descriptor(struct cfg_parse_state *st, struct usb_s
     }
 }
 
-/* Parse a complete configuration descriptor (config + interface/altsetting/
- * endpoint/SS-companion sub-descriptors) into a fresh usb_config and store it on
- * the device, replacing any prior config with the same bConfigurationValue. */
+/**
+ * xhci_parse_config_descriptor() - Keep a configuration the device described.
+ * @udev: the device
+ * @data: a GET_DESCRIPTOR(CONFIGURATION) answer
+ * @len: its length
+ *
+ * Parses the configuration descriptor with its interface, endpoint and
+ * SuperSpeed companion descriptors into a usb_config on the device.  The stack
+ * reads the 9-byte header first and the whole descriptor after it: a short
+ * answer is ignored, and so is a configuration the device has already: the
+ * copy it has stays, as udev->active_config or a switch's saved settings may
+ * point at it.
+ */
 void xhci_parse_config_descriptor(struct usb_device *udev, u8 *data, u16 len)
 {
     struct ExecBase *SysBase = udev->sysBase;
-    if (len < 2)
+    if (len < USB_DT_CONFIG_SIZE)
     {
         KprintfT("too short, len=%lu\n", (ULONG)len);
-        return;
-    }
-
-    struct usb_config *conf = pool_zalloc(udev->controller->metaPool, sizeof(*conf));
-    if (!conf)
-    {
-        Kprintf("pool_zalloc failed\n");
         return;
     }
 
@@ -577,13 +572,26 @@ void xhci_parse_config_descriptor(struct usb_device *udev, u8 *data, u16 len)
     if (desc->bDescriptorType != USB_DT_CONFIG)
     {
         Kprintf("bad desc type %lu\n", (ULONG)desc->bDescriptorType);
-        goto error;
+        return;
     }
 
     u16 total_len = le16(desc->wTotalLength);
     if (len < total_len)
     {
         KprintfT("short buffer len=%lu total_len=%lu\n", (ULONG)len, (ULONG)total_len);
+        return;
+    }
+
+    if (xhci_find_config(udev, desc->bConfigurationValue))
+    {
+        KprintfT("config %lu known already\n", (ULONG)desc->bConfigurationValue);
+        return;
+    }
+
+    struct usb_config *conf = pool_zalloc(udev->controller->metaPool, sizeof(*conf));
+    if (!conf)
+    {
+        Kprintf("pool_zalloc failed\n");
         return;
     }
 
@@ -662,17 +670,6 @@ void xhci_parse_config_descriptor(struct usb_device *udev, u8 *data, u16 len)
         goto error;
     }
 
-    for (struct MinNode *n = udev->configurations.mlh_Head; n->mln_Succ; n = n->mln_Succ)
-    {
-        struct usb_config *oldconf = (struct usb_config *)n;
-        if (oldconf->desc.bConfigurationValue == conf->desc.bConfigurationValue)
-        {
-            KprintfT("removing old config with value %lu\n", (ULONG)oldconf->desc.bConfigurationValue);
-            RemoveMinNode(n);
-            pool_free(udev->controller->metaPool, oldconf);
-            break;
-        }
-    }
     AddHeadMinList(&udev->configurations, (struct MinNode *)conf);
 
     return;

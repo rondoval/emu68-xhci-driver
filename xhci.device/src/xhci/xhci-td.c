@@ -645,15 +645,21 @@ void xhci_td_fail_all(TransferDescriptorList *td_list, s8 io_Error)
     td_list->queued_tds = 0;
 }
 
-/*
- * Abort the given IOUsbHWReq by removing it from any queues it may be on, and if it's already on the hardware ring, patching its TRBs to NOOP so that it won't complete.
- * The request is completed with IOERR_ABORTED if it was not yet completed, otherwise the abort is silently ignored.
+/**
+ * xhci_td_abort_req() - Abort a request the unit task has not answered yet.
+ * @io: the request
+ *
+ * A request on the transfer ring is stopped there, and one in its endpoint's
+ * queue (or that of the context an endpoint switch set aside) is taken off it;
+ * both are answered with IOERR_ABORTED.  A request that a command, an
+ * operation or a stopping stream holds is only marked: its holder answers it,
+ * with IOERR_ABORTED instead of sending it.  An answered request is left
+ * alone.
  */
 void xhci_td_abort_req(struct USBIORequest *io)
 {
     if (!io || !io->req.io_Unit || io->virtual_address > USB_MAX_ADDRESS)
         return;
-    struct ExecBase *SysBase = ((struct XHCIUnit *)io->req.io_Unit)->sysBase;
 
     if (io->req.io_Flags & IOF_QUICK || io->req.io_Message.mn_Node.ln_Type != NT_MESSAGE)
         return;
@@ -669,14 +675,15 @@ void xhci_td_abort_req(struct USBIORequest *io)
 
     if (io->driver_private_flags & REQ_ON_RING)
         xhci_ep_request_abort(ep_ctx, io);
+    else if (io->req.io_Command == CMD_REQUEST_INTERRUPT && io->virtual_address == xhci_roothub_get_address(ctrl->root_hub))
+        xhci_roothub_abort_int_request(ctrl->root_hub);
+    else if (xhci_ep_dequeue(ep_ctx, io) || xhci_ep_dequeue(udev->ep_switch.replaced[ep_index], io))
+        xhci_udev_io_reply_failed(ctrl, io, IOERR_ABORTED);
     else
     {
-        if (io->req.io_Command == CMD_REQUEST_INTERRUPT && io->virtual_address == xhci_roothub_get_address(ctrl->root_hub))
-            xhci_roothub_abort_int_request(ctrl->root_hub);
-        else
-        {
-            Remove(&io->req.io_Message.mn_Node);
-            xhci_udev_io_reply_failed(ctrl, io, IOERR_ABORTED);
-        }
+        /* A command, an operation or a stopping stream holds it, on no list:
+         * that answers it when it lets go, and it goes to the device no more
+         * (enqueue_td_internal()). */
+        io->driver_private_flags |= REQ_ABORTED;
     }
 }

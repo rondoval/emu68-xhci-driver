@@ -15,6 +15,7 @@
 
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
+#include <exec/errors.h>
 #include <config.h>
 #include <debug.h>
 #include <memory.h>
@@ -1307,6 +1308,10 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 	// 	xhci_dump_request("[xhci-ring] xhci_ring_enqueue_td: ", io);
 	// #endif
 	struct xhci_ctrl *ctrl = udev->controller;
+
+	/* AbortIO came while something held the request (xhci_td_abort_req()) */
+	if (io->driver_private_flags & REQ_ABORTED)
+		return IOERR_ABORTED;
 
 	const u8 ep_index = xhci_ep_index_from_parts(io->endpoint, io->direction);
 	struct ep_context *udev_ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);

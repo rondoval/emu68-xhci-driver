@@ -275,6 +275,30 @@ void xhci_ep_enqueue(struct ep_context *ep_ctx, struct USBIORequest *io)
              (ULONG)(io->endpoint & 0x0F));
 }
 
+/**
+ * xhci_ep_dequeue() - Take a request off the endpoint's queue.
+ * @ep_ctx: the endpoint, or NULL
+ * @io: the request
+ *
+ * Return: TRUE when @io was on the queue; it is off it now.
+ */
+BOOL xhci_ep_dequeue(struct ep_context *ep_ctx, struct USBIORequest *io)
+{
+    if (!ep_ctx)
+        return FALSE;
+    struct ExecBase *SysBase = ep_ctx->sysBase;
+
+    for (struct MinNode *node = ep_ctx->pending_reqs.mlh_Head; node->mln_Succ; node = node->mln_Succ)
+    {
+        if (node == (struct MinNode *)io)
+        {
+            Remove(&io->req.io_Message.mn_Node);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void xhci_ep_schedule_next(struct ep_context *ep_ctx)
 {
     struct ExecBase *SysBase = ep_ctx->sysBase;

@@ -453,7 +453,7 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
         {
             Kprintf("MEL retry limit reached for slot %lu (eld=%lu), giving up\n",
                     (ULONG)udev->slot_id, (ULONG)eld);
-            xhci_udev_op_cancel(udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+            xhci_udev_lpm_enable_end(udev);
             if (cmd->req)
                 xhci_udev_io_reply_failed(udev->controller, cmd->req, ERR_HCI_ERROR);
             return;
@@ -474,10 +474,10 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
     {
         KprintfT("ERROR: %s command for slot %lu returned completion code 0x%lx.\n", type_name, (ULONG)slot_id, (ULONG)comp);
         if (cmd->type == TRB_EVAL_CONTEXT && cmd->udev)
-            xhci_udev_op_cancel(cmd->udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+            xhci_udev_lpm_enable_end(cmd->udev);
         /* the SET_CONFIGURATION or SET_INTERFACE that waited for the command
-         * is not sent: the controller did not take the new endpoints (a
-         * SET_INTERFACE's switch is undone by xhci_alt_switch_answer()) */
+         * is not sent: the controller did not take the new endpoints, and
+         * xhci_ep_switch_answer() undoes the switch on the driver's side */
         if (cmd->req)
             xhci_udev_io_reply_failed(ctrl, cmd->req, ERR_HCI_ERROR);
         return;
@@ -487,16 +487,19 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
 
     cmd->udev->mel_retry_count = 0;
 
-    /* Configure Endpoint takes the slot to Configured; Evaluate Context leaves
+    /* Configure Endpoint takes the slot to Configured, or back to Addressed
+     * when it leaves no endpoint but EP0 (xHCI 4.6.6); Evaluate Context leaves
      * the slot state as it was (xHCI 4.6.7): an EP0 packet size evaluated
      * while the slot is in the Default state still awaits its SET_ADDRESS. */
     if (cmd->type == TRB_CONFIG_EP)
-        cmd->udev->slot_state = USB_DEV_SLOT_STATE_CONFIGURED;
+        cmd->udev->slot_state = (xhci_get_hardware_slot_state(cmd->udev) == SLOT_STATE_ADDRESSED)
+                                    ? USB_DEV_SLOT_STATE_ADDRESSED
+                                    : USB_DEV_SLOT_STATE_CONFIGURED;
 
-    /* LPM enable starts from the SET_CONFIGURATION wire completion
-     * (xhci_udev_parse_control_message): the device rejects
-     * SET_FEATURE(U1/U2_ENABLE) until it is in the Configured state.  The MEL
-     * Evaluate Context it issues resumes the sequence here. */
+    /* LPM enable starts at the end of an endpoint switch
+     * (xhci_ep_switch_end()), once the device is configured: it rejects
+     * SET_FEATURE(U1/U2_ENABLE) in the Address state.  The MEL Evaluate
+     * Context it issues resumes the sequence here. */
     if (cmd->type == TRB_EVAL_CONTEXT)
     {
         xhci_ep0_commit_max_packet(cmd->udev);
@@ -506,13 +509,15 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
     /* The request goes on to the device, unless the command switched the
      * controller back after the device rejected a SET_INTERFACE: then it has
      * been answered. */
-    if (cmd->req && xhci_alt_switch_configured(cmd->udev, cmd->req))
+    if (cmd->req && xhci_ep_switch_configured(cmd->udev, cmd->req))
     {
         u32 timeout = XHCI_TIMEOUT;
         if (cmd->req->flags & DRIVER_FLAG_TIMEOUT_DEFINED)
             timeout = cmd->req->timeout;
 
-        xhci_ring_enqueue_td(cmd->udev, cmd->req, timeout, FALSE);
+        s8 ret = xhci_ring_enqueue_td(cmd->udev, cmd->req, timeout, FALSE);
+        if (ret != ERR_NO_ERROR)
+            xhci_udev_io_reply_failed(ctrl, cmd->req, ret);
     }
 }
 
@@ -1012,7 +1017,8 @@ void xhci_configure_endpoints(struct usb_device *udev, BOOL ctx_change, struct U
     struct xhci_container_ctx *in_ctx = udev->in_ctx;
 
     xhci_flush_cache(in_ctx->bytes, in_ctx->size, 0);
-    // TODO support deconfigure - DC flag?
+    /* A deconfiguration drops each endpoint rather than setting the DC flag:
+     * the two are equivalent (xHCI 4.6.6), and every switch takes one path. */
     xhci_queue_command(ctrl, (dma_addr_t)in_ctx->bytes, udev->slot_id, 0, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, 0, req, udev);
 }
 

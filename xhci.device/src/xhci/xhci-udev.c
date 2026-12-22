@@ -143,7 +143,7 @@ static void xhci_udev_flush(struct usb_device *udev, s8 reply_code)
 
     /* before the requests are answered: a SET_INTERFACE failed by the device's
      * removal must not switch it back */
-    xhci_alt_switch_forget(udev);
+    xhci_ep_switch_forget(udev);
     xhci_ep_destroy_contexts(udev, reply_code);
 }
 
@@ -370,11 +370,11 @@ void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, 
     if (io)
     {
         /* a SET_INTERFACE the device rejected waits for the controller to
-         * switch back (xhci_alt_switch_answer()) */
+         * switch back (xhci_ep_switch_answer()) */
         struct usb_device *owner = (io->virtual_address <= USB_MAX_ADDRESS)
                                        ? ctrl->devices_by_virtual_address[io->virtual_address]
                                        : NULL;
-        if (owner && xhci_alt_switch_answer(owner, io, &err))
+        if (owner && xhci_ep_switch_answer(owner, io, &err))
             return;
 
         io->req.io_Error = err;
@@ -414,7 +414,7 @@ void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, 
             {
                 struct usb_device *udev = ctrl->devices_by_virtual_address[io->virtual_address];
                 if (udev)
-                    xhci_udev_op_cancel(udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+                    xhci_udev_lpm_enable_end(udev);
             }
             if (ctrl && io->data_buffer)
                 dma_free(ctrl->dmaPool, io->data_buffer);
@@ -470,22 +470,76 @@ static void xhci_udev_op_clear(struct usb_device *udev)
     udev->op.stash = NULL;
 }
 
+/**
+ * xhci_udev_restart_ep0() - Let EP0's queue go on.
+ * @udev: the device
+ *
+ * A SET_INTERFACE or SET_CONFIGURATION that waited there for a switch or an
+ * LPM enable to end (xhci_udev_switch_waits()) goes next.  A busy EP0 restarts
+ * its queue itself when its transfer completes.
+ */
+void xhci_udev_restart_ep0(struct usb_device *udev)
+{
+    struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
+    if (ep0 && xhci_ep_get_state(ep0) == USB_DEV_EP_STATE_IDLE)
+        xhci_ep_set_idle(ep0);
+}
+
+/**
+ * xhci_udev_switch_waits() - Hold a SET_INTERFACE or SET_CONFIGURATION while
+ * the device is busy.
+ * @udev: the device
+ * @io: the request
+ *
+ * One endpoint switch at a time, and none during an LPM enable: its Evaluate
+ * Context and a switch's Configure Endpoint share udev->in_ctx, which the
+ * controller reads only when it runs the command.  @io waits on EP0's queue
+ * until xhci_udev_restart_ep0() sends it again.
+ *
+ * Return: TRUE when @io waits.
+ */
+static BOOL xhci_udev_switch_waits(struct usb_device *udev, struct USBIORequest *io)
+{
+    struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
+    if (!ep0 || (udev->ep_switch.phase == EP_SWITCH_NONE && udev->op.op != UDEV_OP_LPM_ENABLE))
+        return FALSE;
+
+    xhci_ep_enqueue(ep0, io);
+    return TRUE;
+}
+
+/**
+ * xhci_udev_lpm_enable_end() - End the LPM enable in flight, if any.
+ * @udev: the device
+ *
+ * The sequence is done or given up; it holds no request.  A switch that
+ * waited for it goes next.
+ */
+void xhci_udev_lpm_enable_end(struct usb_device *udev)
+{
+    if (udev->op.op != UDEV_OP_LPM_ENABLE)
+        return;
+
+    xhci_udev_op_clear(udev);
+    xhci_udev_restart_ep0(udev);
+}
+
 /* Program the configuration and issue CONFIG_EP for req (the stashed
- * SET_CONFIGURATION travels onward as the command's completion request). */
+ * SET_CONFIGURATION travels onward as the command's completion request).
+ * While the device is busy (xhci_udev_switch_waits()), req waits on EP0's
+ * queue and comes back through xhci_udev_ctrl_set_config(). */
 static void xhci_udev_do_set_config(struct usb_device *udev, struct USBIORequest *req)
 {
-    struct ExecBase *SysBase = udev->sysBase;
+    if (xhci_udev_switch_waits(udev, req))
+        return;
+
     const u8 config_value = (u8)(le16(req->setup.wValue) & 0xffU);
-    s8 ret = xhci_set_configuration(udev, config_value);
+    s8 ret = xhci_set_configuration(udev, config_value, req);
     if (ret != ERR_NO_ERROR)
     {
         Kprintf("SET_CONFIGURATION failed after pre-fetch\n");
-        req->req.io_Error = ret;
-        ReplyMsg((struct Message *)req);
-        return;
+        xhci_udev_io_reply_failed(udev->controller, req, ret);
     }
-
-    xhci_configure_endpoints(udev, FALSE, req);
 }
 
 /**
@@ -505,7 +559,11 @@ void xhci_udev_run_pending_set_config(struct usb_device *udev)
     if (!orig_req)
         return;
 
-    xhci_udev_do_set_config(udev, orig_req);
+    /* AbortIO came during the pre-fetch (xhci_td_abort_req()) */
+    if (orig_req->driver_private_flags & REQ_ABORTED)
+        xhci_udev_io_reply_failed(udev->controller, orig_req, IOERR_ABORTED);
+    else
+        xhci_udev_do_set_config(udev, orig_req);
 }
 
 /* Phase 1 of the BOS pre-fetch: validate the 5-byte header and issue the
@@ -637,7 +695,7 @@ static void xhci_udev_complete_internal(struct usb_device *udev, struct USBIOReq
     /* SET_SEL OUT transfer completed: free its 6-byte payload buffer and, now
      * that the device knows the exit latencies, enable device-initiated U1/U2
      * (UDEV_OP_LPM_ENABLE step 1).  A failed SET_SEL goes through
-     * xhci_udev_io_reply_failed instead, which cancels the op. */
+     * xhci_udev_io_reply_failed instead, which ends the op. */
     if (io->driver_private_flags & REQ_SET_SEL)
     {
         if (ctrl && io->data_buffer)
@@ -747,8 +805,8 @@ void xhci_udev_op_cancel(struct usb_device *udev, enum udev_op which, s8 err)
 
 BOOL xhci_udev_op_begin(struct usb_device *udev, enum udev_op op, struct USBIORequest *stash)
 {
-    if (udev->op.op == UDEV_OP_LPM_ENABLE && op != UDEV_OP_LPM_ENABLE)
-        xhci_udev_op_cancel(udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+    if (op != UDEV_OP_LPM_ENABLE)
+        xhci_udev_lpm_enable_end(udev);
 
     if (udev->op.op != UDEV_OP_NONE)
     {
@@ -813,7 +871,9 @@ static void xhci_udev_suspend_finish(struct usb_device *udev)
     if (req)
     {
         u32 timeout_ms = (req->flags & DRIVER_FLAG_TIMEOUT_DEFINED) ? req->timeout : 0;
-        xhci_ring_enqueue_td(udev->parent, req, timeout_ms, FALSE);
+        s8 ret = xhci_ring_enqueue_td(udev->parent, req, timeout_ms, FALSE);
+        if (ret != ERR_NO_ERROR)
+            xhci_udev_io_reply_failed(udev->controller, req, ret);
     }
 }
 
@@ -887,12 +947,14 @@ void xhci_udev_op_advance(struct usb_device *udev, enum udev_op_event event)
             op->step = 1;
             /* No SET_SEL submitted: host-initiated only, sequence complete. */
             if (!xhci_lpm_enable_stage2(udev))
-                xhci_udev_op_clear(udev);
+                xhci_udev_lpm_enable_end(udev);
         }
         else if (event == UDEV_OP_EVENT_SET_SEL_DONE && op->step == 1)
         {
-            xhci_udev_op_clear(udev);
+            /* before the end: a switch waiting for it goes next, and the
+             * LPM off it starts with must follow these on EP0 */
             xhci_lpm_devinit_enable(udev);
+            xhci_udev_lpm_enable_end(udev);
         }
         return;
 
@@ -1323,14 +1385,6 @@ static void xhci_udev_parse_control_message(struct usb_device *udev, struct USBI
          */
         handle_set_address(udev, io);
         break;
-
-    case (DeviceOutRequest | USB_REQ_SET_CONFIGURATION):
-        /* The device is now in the Configured state and accepts the LPM
-         * feature requests (SET_FEATURE U1/U2_ENABLE is a Request Error in the
-         * Address state, USB 3.2 9.4.9). */
-        if (le16(io->setup.wValue) != 0)
-            xhci_lpm_enable(udev);
-        break;
     }
 }
 
@@ -1340,7 +1394,7 @@ void xhci_udev_io_reply_data(struct usb_device *udev, struct USBIORequest *io, s
     if (!io || !udev)
         return;
 
-    if (xhci_alt_switch_answer(udev, io, &err))
+    if (xhci_ep_switch_answer(udev, io, &err))
         return;
 
     io->actual_length = actual;
@@ -1383,6 +1437,11 @@ static BOOL xhci_udev_ctrl_set_config(struct usb_device *udev, struct USBIOReque
           (setup->bmRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD))
         return FALSE;
 
+    /* before the op starts: it would call off an LPM enable whose Evaluate
+     * Context is still to run */
+    if (xhci_udev_switch_waits(udev, io))
+        return TRUE;
+
     if (!xhci_udev_op_begin(udev, UDEV_OP_CONFIGURE, io))
     {
         /* op slot busy (unexpected): configure without the prefetch */
@@ -1413,9 +1472,10 @@ static BOOL xhci_udev_ctrl_set_config(struct usb_device *udev, struct USBIOReque
  * started before would ring the doorbell of a disabled endpoint, which the
  * controller may ignore (xHCI 4.7), and an IN stream whose TDs are all queued
  * rings no other.  If the device rejects the request, the controller switches
- * back (xhci_alt_switch_answer()).  One switch at a time: while one is in
- * flight, another SET_INTERFACE waits on EP0's queue.  Returns TRUE when the
- * request was taken; FALSE sends it on as it is. */
+ * back (xhci_ep_switch_answer()).  While the device is busy with another
+ * switch or an LPM enable, the request waits on EP0's queue
+ * (xhci_udev_switch_waits()).  Returns TRUE when the request was taken; FALSE
+ * sends it on as it is. */
 static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORequest *io)
 {
     struct USBSetupPacket *setup = &io->setup;
@@ -1423,12 +1483,8 @@ static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORe
           setup->bmRequestType == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE)))
         return FALSE;
 
-    struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
-    if (udev->alt_switch.phase != ALT_SWITCH_NONE && ep0)
-    {
-        xhci_ep_enqueue(ep0, io);
+    if (xhci_udev_switch_waits(udev, io))
         return TRUE;
-    }
 
     return xhci_set_interface(udev, (u8)(le16(setup->wIndex) & 0xFFU),
                               (u8)(le16(setup->wValue) & 0xFFU), io);

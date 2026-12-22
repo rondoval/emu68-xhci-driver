@@ -52,6 +52,19 @@ Changes since v5.10.
   recording started on a UMC204HD, until the Amiga was restarted or the driver closed. When a
   program switched a device to another setting, the driver kept the endpoints of the setting it
   left.
+- **A USB device lost memory each time the USB stack switched it to another configuration**, as
+  it does when it starts some network adapters, until the Amiga was restarted or the driver
+  closed. The driver kept the endpoints of the configuration the device left, and told the
+  controller to add the new ones without removing the old.
+- **Each USB device lost about 63 KB of memory for each of its configurations every time it was
+  plugged in**, until the Amiga was restarted or the driver closed. The USB stack reads the
+  first bytes of a configuration's description before the whole of it, and the driver set aside
+  room for all of it before it looked at how much had come.
+- **A USB 3 device that starts streaming no longer keeps power-saving settings that do not suit
+  the stream.** The driver set up a USB 3 device's link power saving once, for its first
+  configuration. When a program then switched the device to a setting that streams audio or
+  video, its link could still enter power-saving states that take longer to leave than the
+  stream allows between packets, which USB 3 does not permit.
 - **USB could stop until the Amiga was restarted.** When the driver looked for the
   controller's news and found none yet, the controller sent no further interrupt, and nothing
   else made the driver look again.

@@ -64,6 +64,7 @@ BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
 void xhci_ep_enqueue(struct ep_context *ep_ctx, struct USBIORequest *io);
+BOOL xhci_ep_dequeue(struct ep_context *ep_ctx, struct USBIORequest *io);
 void xhci_ep_flush(struct ep_context *ep_ctx, s8 reply_code);
 
 /* RT ISO functions */

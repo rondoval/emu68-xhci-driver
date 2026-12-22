@@ -242,13 +242,13 @@ void xhci_evaluate_mel(struct usb_device *udev);
 
 void xhci_update_maxpacket(struct usb_device *udev, u16 max_packet_size);
 void xhci_ep0_commit_max_packet(struct usb_device *udev);
-s8 xhci_set_configuration(struct usb_device *udev, u32 config_value);
+s8 xhci_set_configuration(struct usb_device *udev, u8 config_value, struct USBIORequest *req);
 BOOL xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting, struct USBIORequest *req);
-/* The SET_INTERFACE switch in flight (udev->alt_switch): its Configure
+/* The endpoint switch in flight (udev->ep_switch): its Configure
  * Endpoint succeeded, the request is being answered, the device goes away. */
-BOOL xhci_alt_switch_configured(struct usb_device *udev, struct USBIORequest *req);
-BOOL xhci_alt_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 *err);
-void xhci_alt_switch_forget(struct usb_device *udev);
+BOOL xhci_ep_switch_configured(struct usb_device *udev, struct USBIORequest *req);
+BOOL xhci_ep_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 *err);
+void xhci_ep_switch_forget(struct usb_device *udev);
 
 /* Context dumps are debug-only; compiled out (calls included) without DEBUG. */
 #ifdef DEBUG
