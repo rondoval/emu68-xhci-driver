@@ -192,7 +192,6 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 							   struct xhci_hcor **ret_hcor,
 							   struct XHCIDevice *device)
 {
-	struct ExecBase *SysBase = device->sysBase;
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
@@ -223,9 +222,11 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return ERR_BAD_PARAMETERS;
 	}
 
-	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)FindTask(NULL), TAG_DONE))
+	/* The owner is a Node that lives as long as the claim and names the
+	 * driver: the device base, not the task that happened to open the unit */
+	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)&device->device.dd_Library.lib_Node, TAG_DONE))
 	{
-		Kprintf("[xhci] %s: PCI device already owned by another task\n", __func__);
+		Kprintf("[xhci] %s: PCI device already owned by another driver\n", __func__);
 		return ERR_BAD_PARAMETERS;
 	}
 
