@@ -35,8 +35,9 @@ struct pci_dev;
 #define XHCI_ALIGNMENT 64
 /* Generic timeout for XHCI events */
 #define XHCI_TIMEOUT 5000
-/* Up to 16 ms to halt an HC */
-#define XHCI_MAX_HALT_USEC (16 * 1000)
+/* An HC must halt within 16 ms (xHCI 1.2b 5.4.1.1), but the VL805 was seen to
+ * take 17 ms: wait 32 ms */
+#define XHCI_MAX_HALT_USEC (32 * 1000)
 
 #define XHCI_MAX_RESET_USEC (250 * 1000)
 
