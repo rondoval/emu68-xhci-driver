@@ -603,22 +603,44 @@ static void ctx_retire_endpoints(struct usb_device *udev)
         xhci_ep_destroy_context(udev, ep_index, UHIOERR_TIMEOUT);
 }
 
+/**
+ * ctx_drops_failed() - A Configure Endpoint that drops endpoints did not succeed.
+ * @ctrl: the controller
+ * @udev: the device, or NULL after a command timeout, which arrives without it
+ * @handle: the op's device handle
+ */
+static void ctx_drops_failed(struct xhci_ctrl *ctrl, struct usb_device *udev, u32 handle)
+{
+    const BOOL timed_out = !udev;
+
+    if (timed_out)
+        udev = ctx_device_for_handle(ctrl, handle);
+    if (!udev)
+        return;
+
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+    {
+        struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+        if (ep_ctx)
+            xhci_ep_drop_done(ep_ctx, timed_out);
+    }
+}
+
 /* Software endpoint state follows the controller's: the contexts built for
  * the command (xhci_ep_prepare_context) replace the live ones only once it
  * has succeeded. A command timeout arrives without the device: the stack
  * takes it as device lost, and the pending contexts go with the slot. */
 static void ctx_done_configure(struct usb_device *udev, struct xhci_xfer *io, s8 err)
 {
-    if (!udev)
-        return;
-
     struct UhcdConfigureEndpoints *op = ctx_op_data(io);
 
     if (err != UHIOERR_NO_ERROR)
     {
         /* a failed command leaves the controller as it was: the live
          * contexts still match it */
-        xhci_ep_discard_pending(udev);
+        if (udev)
+            xhci_ep_discard_pending(udev);
+        ctx_drops_failed(io->ctrl, udev, op->ceo_DeviceHandle);
         return;
     }
 
@@ -641,9 +663,12 @@ static void ctx_done_configure(struct usb_device *udev, struct xhci_xfer *io, s8
 
 static void ctx_done_deconfigure(struct usb_device *udev, struct xhci_xfer *io, s8 err)
 {
-    (void)io;
-    if (err != UHIOERR_NO_ERROR || !udev)
+    if (err != UHIOERR_NO_ERROR)
+    {
+        struct UhcdDeconfigure *op = ctx_op_data(io);
+        ctx_drops_failed(io->ctrl, udev, op->dco_DeviceHandle);
         return;
+    }
 
     udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
     ctx_retire_endpoints(udev);
@@ -651,12 +676,13 @@ static void ctx_done_deconfigure(struct usb_device *udev, struct xhci_xfer *io, 
 
 /* Software stream state commits with the hardware: an alloc whose Configure
  * Endpoint failed rolls back to the default ring; a successful free retires
- * the rings the hardware no longer sees. */
+ * the rings the hardware no longer sees.  Then the endpoint runs on. */
 static void ctx_done_streams(struct usb_device *udev, struct xhci_xfer *io, s8 err)
 {
     struct UhcdStreams *op = ctx_op_data(io);
+    const BOOL timed_out = !udev;
 
-    if (!udev)
+    if (timed_out)
     {
         /* timeout paths arrive without the device — recover it so the
          * rollback still runs */
@@ -672,6 +698,8 @@ static void ctx_done_streams(struct usb_device *udev, struct xhci_xfer *io, s8 e
         const BOOL keep_streams = (ctx_op_cmd(io) == NSCMD_USB_ALLOC_STREAMS) == (err == UHIOERR_NO_ERROR);
         if (ep_ctx && !keep_streams)
             xhci_ep_streams_destroy(ep_ctx, IOERR_ABORTED); /* lists are empty: the op gates on zero active TRBs */
+        if (ep_ctx)
+            xhci_ep_drop_done(ep_ctx, timed_out);
     }
 }
 

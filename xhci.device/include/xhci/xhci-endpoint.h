@@ -16,11 +16,12 @@
  *
  * IDLE and RECEIVING: the controller may work on the rings (nothing queued /
  * TDs queued).  RECOVERING and PARKED: it does not - a command that stops,
- * resets or re-arms the endpoint is in flight, or the rings are stopped and
- * something holds the endpoint (EP_HOLD_*: its port is suspended, or after a
- * halt the device's endpoint or the hub's TT buffer is not cleared yet).  In
- * both, new transfers wait in the pending queue and the TDs on the rings stay
- * where they are.
+ * resets or re-arms the endpoint is in flight, or the rings are stopped or
+ * empty and something holds the endpoint (EP_HOLD_*: its port is suspended,
+ * after a halt the device's endpoint or the hub's TT buffer is not cleared
+ * yet, or a command that drops the endpoint is in flight).  In both, new
+ * transfers wait in the pending queue and the TDs on the rings stay where they
+ * are.
  */
 enum ep_state
 {
@@ -171,6 +172,11 @@ void xhci_ep_quiesce(struct ep_context *ep_ctx);
  * The TDs stay on the rings and run on after xhci_ep_resume(). */
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
+/* A Configure Endpoint that drops the endpoint: request_drop goes right before
+ * it on the command ring, drop_done once it is answered - unless it succeeded
+ * and the context is destroyed. */
+void xhci_ep_request_drop(struct ep_context *ep_ctx);
+void xhci_ep_drop_done(struct ep_context *ep_ctx, BOOL timed_out);
 /* A successful EP0 transfer: if it was a CLEAR_FEATURE(ENDPOINT_HALT), release
  * what a halted target endpoint kept, or make the xHC's data toggle for a
  * healthy one follow the device's.  TRUE = req was handed to a Configure

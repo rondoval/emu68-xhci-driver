@@ -219,23 +219,28 @@ s8 xhci_ep_rt_iso_rem_handler(struct ep_context *ep_ctx, struct USBIsoHooks *hoo
     }
     struct ExecBase *SysBase = ep_ctx->sysBase;
 
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_STOPPED)
-    {
-        Kprintf("EP not in RT_ISO_STOPPED/IDLE state. Current state: %lu\n", (ULONG)ep_ctx->state);
-        return UHIOERR_HOSTERROR;
-    }
-
     if (!ep_ctx->rt || hooks != ep_ctx->rt->hooks)
     {
         Kprintf("Mismatched RT ISO handler removal request\n");
         return UHIOERR_BADPARAMS;
     }
 
+    /* Refused only while a TD or a STOP may still need the hooks: the client
+     * frees them after this call whatever the answer.  So an endpoint that
+     * failed, or is about to be dropped, lets go of them too. */
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_RUNNING || ep_ctx->rt->stop_pending ||
+        !xhci_td_is_empty(ep_default_tds(ep_ctx)))
+    {
+        Kprintf("RT ISO stream not stopped. Current state: %lu\n", (ULONG)ep_ctx->state);
+        return UHIOERR_HOSTERROR;
+    }
+
     xhci_ep_destroy_rt_staging_slab(ep_ctx);
     pool_free(ep_ctx->udev->controller->metaPool, ep_ctx->rt);
     ep_ctx->rt = NULL;
-    xhci_ep_set_idle(ep_ctx);
-    KprintfT("Successfully removed ISO handler (state reset to IDLE)\n");
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_STOPPED)
+        xhci_ep_set_idle(ep_ctx);
+    KprintfT("Successfully removed ISO handler\n");
     return UHIOERR_NO_ERROR;
 }
 
@@ -679,6 +684,7 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
     ep_ctx->rt->inflight_tds_target = (target_uframes + uframes_per_esit - 1U) / uframes_per_esit;
 
     ep_ctx->rt->in_irq_period = rt_irq_period(ep_ctx, ep_ctx->rt->inflight_tds_target * uframes_per_esit);
+    ep_ctx->rt->release_fired = FALSE;
     ep_ctx->rt->skipped_uframes = 0;
     ep_ctx->rt->late_refills = 0;
     Kprintf("RT ISO start slot %lu ep %lu: IST %lu uframes\n",
@@ -716,7 +722,12 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
 
 s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIsoHooks *hooks, struct xhci_xfer *stop_token)
 {
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
+    /* being stopped already, for a flush or for the command that drops the
+     * endpoint: what ends the stream then answers this STOP too */
+    const BOOL ending = (ep_ctx->want_flush || (ep_ctx->hold & EP_HOLD_DROP)) &&
+                        !xhci_td_is_empty(ep_default_tds(ep_ctx));
+
+    if (!ep_ctx->rt || (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING && !ending))
     {
         Kprintf("EP not in RT_ISO_RUNNING\n");
         return UHIOERR_HOSTERROR;
@@ -738,6 +749,8 @@ s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIsoHooks *hooks, str
     Kprintf("RT ISO stop slot %lu ep %lu: %lu microframes skipped in %lu late refills\n",
             (ULONG)ep_ctx->udev->slot_id, (ULONG)ep_ctx->ep_index,
             (ULONG)ep_ctx->rt->skipped_uframes, (ULONG)ep_ctx->rt->late_refills);
+    if (ending)
+        return UHIOERR_NO_ERROR;
 
     if (xhci_td_is_empty(ep_default_tds(ep_ctx)))
         xhci_ep_rt_iso_stopped(ep_ctx);

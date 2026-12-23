@@ -336,7 +336,17 @@ void xhci_ep_set_failed(struct ep_context *ep_ctx)
     ep_ctx->cmds_pending = 0;
     ep_fail_all_tds(ep_ctx, UHIOERR_HOSTERROR);
     xhci_ep_flush(ep_ctx, UHIOERR_HOSTERROR);
-    xhci_ep_rt_iso_fire_release(ep_ctx); /* a registered iso stream is dead with the endpoint */
+
+    /* a registered iso stream is dead with the endpoint: a client that waits
+     * for its STOP hears it from there, any other from the release hook */
+    struct xhci_xfer *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
+    if (stop_req)
+    {
+        ep_ctx->rt->stop_pending = NULL;
+        xhci_xfer_complete(ep_ctx->udev, stop_req, UHIOERR_HOSTERROR, 0);
+    }
+    else
+        xhci_ep_rt_iso_fire_release(ep_ctx);
     ep_suspend_parked(ep_ctx);           /* a port suspend must not wait for this endpoint for ever */
 
     /* the transfer a halt happened on keeps its own error */
@@ -702,6 +712,16 @@ static struct xhci_xfer *ep_halt_recovered(struct ep_context *ep_ctx)
  */
 static void ep_service(struct ep_context *ep_ctx)
 {
+    /* On its way out: the rings stay as they are until the Configure Endpoint
+     * is answered (xhci_ep_drop_done()), wishes included.  A Set TR Dequeue
+     * sent now would only reach the controller behind it. */
+    if (ep_ctx->hold & EP_HOLD_DROP)
+    {
+        ep_suspend_parked(ep_ctx);
+        xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_PARKED);
+        return;
+    }
+
     /* 1. What was wished for, ring by ring: retire the victims.  What is
      * left on a ring stays queued, and the ring is re-armed - one Set TR
      * Dequeue - only if the TD the controller stopped in went with them. */
@@ -750,8 +770,8 @@ static void ep_service(struct ep_context *ep_ctx)
      * kept on the rings. */
     ep_suspend_parked(ep_ctx);
 
-    if (ep_rt_iso_stopping(ep_ctx) && ep_tds_empty(ep_ctx))
-        xhci_ep_rt_iso_stopped(ep_ctx); /* the stop that needed the endpoint stopped */
+    if (ep_ctx->rt && ep_tds_empty(ep_ctx) && (ep_rt_iso_stopping(ep_ctx) || !ep_ctx->hold))
+        xhci_ep_rt_iso_stopped(ep_ctx); /* the STOP that needed the endpoint stopped, or a stream flushed away */
     else if (ep_ctx->hold)
         xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_PARKED);
     else
@@ -1055,6 +1075,83 @@ void xhci_ep_resume(struct ep_context *ep_ctx)
         return;
 
     ep_release(ep_ctx, EP_HOLD_SUSPEND);
+}
+
+/**
+ * xhci_ep_request_drop() - Get the endpoint stopped for the command that drops it.
+ * @ep_ctx: the endpoint.
+ *
+ * A Configure Endpoint may only drop an endpoint that is Stopped, or Running
+ * with nothing to do (xHCI 4.6.6).  The caller queues it right after this
+ * call: the controller executes commands in ring order (xHCI 3.3), so a Stop
+ * Endpoint queued here has done its work by then and nobody waits for it.
+ *
+ * Until the Configure Endpoint has completed the endpoint is held
+ * (EP_HOLD_DROP): what is on its rings stays there and new transfers wait in
+ * the pending queue.  An iso stream does not run on afterwards: by then the
+ * frames its TDs were made for have passed, so they are given up.
+ */
+void xhci_ep_request_drop(struct ep_context *ep_ctx)
+{
+    switch (ep_ctx->state)
+    {
+    case USB_DEV_EP_STATE_IDLE:
+    case USB_DEV_EP_STATE_RT_ISO_STOPPED:
+        /* nothing on the rings: it may be dropped as it is */
+        xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_PARKED);
+        break;
+    case USB_DEV_EP_STATE_RT_ISO_RUNNING:
+    case USB_DEV_EP_STATE_RT_ISO_STOPPING:
+        ep_ctx->want_flush = TRUE;
+        /* fallthrough */
+    case USB_DEV_EP_STATE_RECEIVING:
+        if (!ep_command(ep_ctx, TRB_STOP_RING, 0, NULL, 0))
+            return; /* FAILED */
+        break;
+    case USB_DEV_EP_STATE_FAILED:
+    {
+        /* Given up by the driver, in whatever state the controller has it.
+         * It stays FAILED, so nobody takes notice of the completion.  Only a
+         * Set TR Dequeue ends the Error state (xHCI 4.8.3). */
+        const u32 hw_state = xhci_read_hw_ep_state(ep_ctx->udev, ep_ctx->ep_index);
+        if (hw_state == EP_STATE_HALTED)
+            xhci_queue_ep_command(ep_ctx->udev, ep_ctx->ep_index, TRB_RESET_EP, 0, NULL, 0);
+        else if (hw_state == EP_STATE_RUNNING)
+            xhci_queue_ep_command(ep_ctx->udev, ep_ctx->ep_index, TRB_STOP_RING, 0, NULL, 0);
+        else if (hw_state == EP_STATE_ERROR)
+        {
+            struct xhci_ring *ring = ep_ring_by_slot(ep_ctx, 0);
+            xhci_queue_ep_command(ep_ctx->udev, ep_ctx->ep_index, TRB_SET_DEQ, 0, ring,
+                                  xhci_ring_get_new_dequeue_ptr(ring));
+        }
+        return;
+    }
+    default:
+        break; /* PARKED is stopped, RECOVERING will be by the command in flight */
+    }
+
+    ep_ctx->hold |= EP_HOLD_DROP;
+}
+
+/**
+ * xhci_ep_drop_done() - The command that drops the endpoint is over, and the context stays.
+ * @ep_ctx:    the endpoint.
+ * @timed_out: the controller never answered the command.
+ *
+ * The command was refused, which has changed nothing (xHCI 4.6.6), or it has
+ * added the endpoint again in its other stream mode: the endpoint runs on.
+ * After a timeout nobody knows whether the controller still has it: it is given
+ * up, which answers what waits on it.
+ */
+void xhci_ep_drop_done(struct ep_context *ep_ctx, BOOL timed_out)
+{
+    if (!(ep_ctx->hold & EP_HOLD_DROP))
+        return;
+
+    if (timed_out)
+        xhci_ep_set_failed(ep_ctx);
+    else
+        ep_release(ep_ctx, EP_HOLD_DROP);
 }
 
 /* The host data toggle follows a device-side clear-halt.

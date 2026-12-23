@@ -933,6 +933,28 @@ static u32 xhci_live_ep_flags(struct usb_device *udev)
     return flags;
 }
 
+/**
+ * xhci_configure_dropping() - Send the Configure Endpoint built in udev->in_ctx.
+ * @udev: the device
+ * @req: the op the command's completion answers
+ *
+ * Every endpoint the command drops is stopped first, by commands queued
+ * directly ahead of it (xhci_ep_request_drop()).
+ */
+static void xhci_configure_dropping(struct usb_device *udev, struct xhci_xfer *req)
+{
+    const u32 drop_flags = le32(xhci_get_input_control_ctx(udev->in_ctx)->drop_flags);
+
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+    {
+        struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+        if (ep_ctx && (drop_flags & BIT(ep_index + 1)))
+            xhci_ep_request_drop(ep_ctx);
+    }
+
+    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+}
+
 s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
                                       const struct UhcdEndpointDesc *add, u16 num_add,
                                       const u8 *drop_addresses, u16 num_drop,
@@ -958,7 +980,13 @@ s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
             return err;
         }
 
-        add_flags |= BIT(xhci_ep_index(ed) + 1);
+        const u8 ep_index = xhci_ep_index(ed);
+        add_flags |= BIT(ep_index + 1);
+        /* adding an endpoint the controller has enabled, without dropping it,
+         * is undefined (xHCI 4.6.6): one the stack does not name as dropped
+         * is replaced as well */
+        if (xhci_ep_get_context_for_index(udev, ep_index))
+            drop_flags |= BIT(ep_index + 1);
     }
 
     for (u16 i = 0; i < num_drop; ++i)
@@ -997,7 +1025,7 @@ s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
     KprintfT("configure_endpoints_from_list: slot=%lu add=0x%lx drop=0x%lx last=%lu\n",
              (ULONG)udev->slot_id, (ULONG)add_flags, (ULONG)drop_flags, (ULONG)last_ep_index);
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
     return UHIOERR_NO_ERROR;
 }
 
@@ -1015,12 +1043,13 @@ void xhci_deconfigure(struct usb_device *udev, struct xhci_xfer *req)
 
     xhci_update_slot_last_ctx(ctrl, udev, 0); /* only EP0 remains */
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
 }
 
 /* Shared prologue of the two stream-mode switches: refresh the input context
- * from hardware, target one endpoint with an add flag, and return its input
- * endpoint context for patching. */
+ * from hardware, target one endpoint, and return its input endpoint context
+ * for patching.  The endpoint is enabled, so it is dropped and added: adding
+ * alone is undefined then (xHCI 4.6.6). */
 static struct xhci_ep_ctx *xhci_streams_input_ctx(struct usb_device *udev, u8 ep_index)
 {
     struct xhci_ctrl *ctrl = udev->controller;
@@ -1029,7 +1058,7 @@ static struct xhci_ep_ctx *xhci_streams_input_ctx(struct usb_device *udev, u8 ep
 
     struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
     ctrl_ctx->add_flags = le32(SLOT_FLAG | BIT(ep_index + 1));
-    ctrl_ctx->drop_flags = 0;
+    ctrl_ctx->drop_flags = le32(BIT(ep_index + 1));
 
     return xhci_get_ep_ctx(ctrl, udev->in_ctx, ep_index);
 }
@@ -1052,7 +1081,7 @@ void xhci_configure_ep_stream_mode(struct usb_device *udev, u8 ep_index, BOOL en
     epc->deq = enable ? le64((u64)xhci_ep_streams_array_dma(ep_ctx))
                       : le64((u64)xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
 }
 
 /* Build, in the device's private toggle_in_ctx, the input context of a

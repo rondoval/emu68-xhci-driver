@@ -87,6 +87,7 @@ struct ep_context
 #define EP_HOLD_SUSPEND 0x01 /* the port is in U3, or on its way there */
 #define EP_HOLD_HALT    0x02 /* a halt's device side waits for CLEAR_FEATURE(ENDPOINT_HALT) */
 #define EP_HOLD_TT      0x04 /* a halt's hub side waits for CLEAR_TT_BUFFER */
+#define EP_HOLD_DROP    0x08 /* a Configure Endpoint that drops it, or drops and adds it, is in flight */
 #define EP_HOLD_WAITS   (EP_HOLD_HALT | EP_HOLD_TT)
 #define EP_HOLD_WAIT_MS 2000U /* the library's own clear-halt gives up after 1000 */
 #define EP_SOFT_RETRIES 3     /* per transfer, each good for another CErr tries on the wire */
