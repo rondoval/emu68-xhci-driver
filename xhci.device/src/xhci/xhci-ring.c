@@ -15,6 +15,7 @@
 
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
+#include <exec/errors.h>
 #include <config.h>
 #include <debug.h>
 #include <memory.h>
@@ -58,6 +59,9 @@ struct xhci_ring
 	struct xhci_segment *enq_seg;
 	union xhci_trb *dequeue;
 	struct xhci_segment *deq_seg;
+	/* Event ring only: the ERST entry of deq_seg, ERDP's DESI field.  The
+	 * segments are the ERST's entries, in order. */
+	u8 deq_erst_index;
 	/*
 	 * Write the cycle state into the TRB cycle field to give ownership of
 	 * the TRB to the host controller (if we are the producer), or to check
@@ -160,6 +164,7 @@ static void xhci_initialize_ring_info(struct xhci_ring *ring)
 	ring->enq_seg = ring->first_seg;
 	ring->dequeue = ring->enqueue;
 	ring->deq_seg = ring->first_seg;
+	ring->deq_erst_index = 0;
 
 	/*
 	 * The ring is initialized to 0. The producer must write 1 to the
@@ -559,6 +564,11 @@ inline static void inc_deq(struct xhci_ring *ring)
 				last_trb_on_last_seg(ring, ring->deq_seg, ring->dequeue))
 			{
 				ring->cycle_state = (ring->cycle_state ? 0 : 1);
+				ring->deq_erst_index = 0;
+			}
+			else if (ring->is_event_ring)
+			{
+				ring->deq_erst_index++;
 			}
 			ring->deq_seg = ring->deq_seg->next;
 			ring->dequeue = ring->deq_seg->trbs;
@@ -664,7 +674,24 @@ void xhci_ring_acknowledge_event(struct xhci_ctrl *ctrl)
 {
 	/* Advance our dequeue pointer to the next event and inform the hardware */
 	inc_deq(ctrl->event_ring);
-	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
+	xhci_ring_ack_events(ctrl);
+}
+
+/**
+ * xhci_ring_ack_events() - Tell the controller how far the event ring is read.
+ * @ctrl: host controller.
+ *
+ * Writes ERDP, which clears Event Handler Busy.  Its DESI field names the
+ * ERST entry the dequeue pointer is in, as software must write it: a
+ * controller may leave out its check for a full event ring while it posts
+ * into another segment than that one (xHCI 5.5.2.3.3).
+ */
+void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
+{
+	const struct xhci_ring *ring = ctrl->event_ring;
+
+	xhci_intr_ack_events(ctrl->ir_set,
+						 (dma_addr_t)ring->dequeue | (ring->deq_erst_index & ERST_DESI_MASK));
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the
@@ -733,11 +760,11 @@ void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size)
 	ring->max_packet_size = max_packet_size;
 }
 
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd)
+dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags)
 {
 	prepare_ring(ring);
 
-	u32 field3 = TRB_TYPE(cmd) | SLOT_ID_FOR_TRB(slot_id) | ring->cycle_state;
+	u32 field3 = TRB_TYPE(cmd) | SLOT_ID_FOR_TRB(slot_id) | trb_flags | ring->cycle_state;
 
 	/*
 	 * Only 'reset endpoint', 'stop endpoint' and 'set TR dequeue pointer'
@@ -1151,12 +1178,15 @@ inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring,
 						io->req.io_Command == CMD_REQUEST_ISOCHRONOUS;
 
 	/* xHCI 4.11.2.3: only the first TRB in an ISO TD carries the ISOC type and
-	 * iso-specific bits (Frame ID/SIA, TBC, TLBPC). Chain TRBs are NORMAL,
-	 * without ISP. */
+	 * iso-specific bits (Frame ID/SIA, TBC, TLBPC); chain TRBs are NORMAL.
+	 * Every TRB of an IN TD but the last has ISP, iso or not: a short packet
+	 * on a TRB with neither ISP nor IOC raises no event, and the controller
+	 * goes on to the next TD (xHCI 6.4.1.3, 4.10.1.1.2), so the TD would
+	 * never complete. */
 	xhci_ring_enqueue_data_trbs(ep_ring, addr, io->data_buffer_length,
 								num_trbs, trb_buff_len, td_trb_addrs,
 								is_iso ? (TRB_TYPE(TRB_ISOC) | iso_extra_bits) : TRB_TYPE(TRB_NORMAL),
-								(io->direction == DIRECTION_IN && !is_iso) ? TRB_ISP : 0,
+								(io->direction == DIRECTION_IN) ? TRB_ISP : 0,
 								FALSE);
 }
 
@@ -1279,6 +1309,10 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 	// #endif
 	struct xhci_ctrl *ctrl = udev->controller;
 
+	/* AbortIO came while something held the request (xhci_td_abort_req()) */
+	if (io->driver_private_flags & REQ_ABORTED)
+		return IOERR_ABORTED;
+
 	const u8 ep_index = xhci_ep_index_from_parts(io->endpoint, io->direction);
 	struct ep_context *udev_ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
 	if (!udev_ep_ctx)
@@ -1298,9 +1332,14 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 		return ERR_HCI_ERROR;
 	}
 
-	if (cur_state == USB_DEV_EP_STATE_ABORTING ||
-		cur_state == USB_DEV_EP_STATE_RESETTING ||
-		cur_state == USB_DEV_EP_STATE_SUSPENDED)
+	/* States in which the endpoint keeps new requests on its queue.  One mask
+	 * test: a chain of comparisons here grows the inlined code by about 4 KB. */
+	const u32 holding_states = (1UL << USB_DEV_EP_STATE_ABORTING) |
+							   (1UL << USB_DEV_EP_STATE_RESETTING) |
+							   (1UL << USB_DEV_EP_STATE_SUSPENDED) |
+							   (1UL << USB_DEV_EP_STATE_SETTLING) |
+							   (1UL << USB_DEV_EP_STATE_DROPPING);
+	if ((1UL << cur_state) & holding_states)
 	{
 		KprintfT("Cannot submit transfer, ep in state %ld\n", cur_state);
 		xhci_ep_enqueue(udev_ep_ctx, io);
@@ -1436,8 +1475,11 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 	 * schedules ASAP (SIA). */
 	u32 iso_bits = (ctrl->cfc_supported ? TRB_FRAME_ID(frame) : TRB_SIA) |
 				   iso_burst_bits(udev, ep_ctx, length);
+	/* An IN staging buffer that crosses a 64 KB boundary makes a TD of two
+	 * TRBs: ISP on the first, as on every IN TD (enqueue_non_control_trbs). */
 	xhci_ring_enqueue_data_trbs(ep_ring, addr, length, num_trbs, trb_buff_len, td_trb_addrs,
-								TRB_TYPE(TRB_ISOC) | iso_bits, 0, FALSE);
+								TRB_TYPE(TRB_ISOC) | iso_bits,
+								(dir == DIRECTION_IN) ? TRB_ISP : 0, FALSE);
 
 	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, frame, dir, staging_in, td_trb_addrs, num_trbs))
 		return ERR_ALLOC_ERROR;

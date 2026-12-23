@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <exec/execbase.h>
@@ -192,7 +192,6 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 							   struct xhci_hcor **ret_hcor,
 							   struct XHCIDevice *device)
 {
-	struct ExecBase *SysBase = device->sysBase;
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
@@ -223,9 +222,11 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return ERR_BAD_PARAMETERS;
 	}
 
-	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)FindTask(NULL), TAG_DONE))
+	/* The owner is a Node that lives as long as the claim and names the
+	 * driver: the device base, not the task that happened to open the unit */
+	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)&device->device.dd_Library.lib_Node, TAG_DONE))
 	{
-		Kprintf("[xhci] %s: PCI device already owned by another task\n", __func__);
+		Kprintf("[xhci] %s: PCI device already owned by another driver\n", __func__);
 		return ERR_BAD_PARAMETERS;
 	}
 
@@ -277,12 +278,16 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	if (result < 0)
 	{
 		Kprintf("[xhci] %s: Failed to enable interrupts (%ld)\n", __func__, (LONG)result);
-		goto err_shutdown_irq;
+		goto err_stop_task;
 	}
 
 	return ERR_NO_ERROR;
 
-err_shutdown_irq:
+err_stop_task:
+	/* As UnitClose() does: the task first, since it works on the controller
+	 * freed below; then the interrupt (gic400.library and pcie.library
+	 * refuse to remove a server they do not hold). */
+	UnitTaskStop(unit);
 	xhci_int_shutdown(unit);
 err_deregister:
 	xhci_deregister(xhci_ctrl);
@@ -365,12 +370,17 @@ s32 UnitClose(struct XHCIUnit *unit)
 		Kprintf("[xhci] %s: Last opener closed, cleaning up unit\n", __func__);
 		/* Taken now: xhci_deregister() clears the controller, pci_dev with it,
 		 * and the board would stay owned, refusing the next open. */
-		struct pci_dev *pci_dev = unit->xhci_ctrl->pci_dev;
+		struct xhci_ctrl *xhci_ctrl = unit->xhci_ctrl;
+		struct pci_dev *pci_dev = xhci_ctrl->pci_dev;
 		UnitTaskStop(unit);
 		xhci_int_shutdown(unit);
-		xhci_deregister(unit->xhci_ctrl);
+		xhci_deregister(xhci_ctrl);
+		/* As the open's error path does: a reset during this close walks the
+		 * units (xhci_reset_prepare(), xhci_reset_defer()) and must not halt
+		 * a controller that is gone; close_device() unlinks the unit after. */
+		unit->xhci_ctrl = NULL;
 		unit_release_controller(unit, pci_dev);
-		FreeMem(unit->xhci_ctrl, sizeof(*unit->xhci_ctrl));
+		FreeMem(xhci_ctrl, sizeof(*xhci_ctrl));
 		DeletePool(unit->memoryPool);
 		unit->memoryPool = NULL;
 	}

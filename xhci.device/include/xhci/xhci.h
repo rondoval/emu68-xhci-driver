@@ -35,8 +35,9 @@ struct pci_dev;
 #define XHCI_ALIGNMENT 64
 /* Generic timeout for XHCI events */
 #define XHCI_TIMEOUT 5000
-/* Up to 16 ms to halt an HC */
-#define XHCI_MAX_HALT_USEC (16 * 1000)
+/* An HC must halt within 16 ms (xHCI 1.2b 5.4.1.1), but the VL805 was seen to
+ * take 17 ms: wait 32 ms */
+#define XHCI_MAX_HALT_USEC (32 * 1000)
 
 #define XHCI_MAX_RESET_USEC (250 * 1000)
 
@@ -174,6 +175,9 @@ struct xhci_ctrl
 
 	struct MinList pending_commands; /* list of pending commands */
 	BOOL cmd_abort_pending;			 /* TRUE while CA bit is asserted; doorbell suppressed */
+	u32 cmd_abort_deadline_us;		 /* while cmd_abort_pending: when the ring is taken as stopped */
+	BOOL settle_pending;			 /* an EP0 settles after the controller's SET_ADDRESS (xhci_udev_settle_ep0) */
+	u32 settle_due_us;				 /* while settle_pending: when the last one to start is done (get_time()) */
 };
 
 /* Pre-DMA flush for a buffer.  @flags is passed straight to CachePreDMA: 0 for a

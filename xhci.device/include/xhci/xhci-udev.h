@@ -67,6 +67,16 @@ struct usb_config {
 	struct usb_interface if_desc[USB_MAXINTERFACES];
 };
 
+/* The settings a device runs with: its configuration and the active setting
+ * of each of that configuration's interfaces.  A switch saves them before it
+ * changes them and puts them back when the controller keeps the old
+ * endpoints. */
+struct usb_settings {
+	struct usb_config *config;	/* NULL: not configured (Address state) */
+	/* config->if_desc[i].active_altsetting, for each interface i */
+	struct usb_interface_altsetting *alt[USB_MAXINTERFACES];
+};
+
 enum {
 	/* Maximum packet size; encoded as 0,1,2,3 = 8,16,32,64 */
 	PACKET_SIZE_8   = 0,
@@ -127,6 +137,7 @@ struct usb_hub_descriptor {
 #define REQ_DMA_MAPPED 0x8      /* Request data buffer is DMA mapped */
 #define REQ_HUB_DESC_FETCH 0x10 /* Internal hub descriptor fetch before CONFIG_EP */
 #define REQ_BOS_FETCH      0x20 /* Internal BOS descriptor fetch (phase 1+2) before CONFIG_EP */
+#define REQ_ABORTED      0x40   /* AbortIO came while it was held off any queue: its holder answers it unsent */
 #define REQ_SET_SEL      0x80   /* Internal SET_SEL OUT transfer for USB3 LPM */
 
 /* bounce class — which bounce slab the bounce buffer came from (0 = dma_alloc fallback) */
@@ -170,6 +181,30 @@ struct udev_operation {
 	struct USBIORequest *stash; /* request to resume/forward when the op completes */
 };
 
+/* A SET_INTERFACE or SET_CONFIGURATION in flight, one per device: the
+ * controller switches to the new endpoints first, and after a rejected
+ * request it switches back (xhci_set_interface(), xhci_set_configuration(),
+ * xhci_ep_switch_answer()). */
+enum ep_switch_phase {
+	EP_SWITCH_NONE = 0,
+	EP_SWITCH_CONFIGURING, /* Configure Endpoint in flight */
+	EP_SWITCH_SENT,        /* the controller switched; the request is with the device */
+	EP_SWITCH_REVERTING,   /* the device rejected the request; Configure Endpoint switches back */
+};
+
+struct ep_switch {
+	enum ep_switch_phase phase;   /* where the switch stands */
+	struct USBIORequest *req;     /* the SET_INTERFACE or SET_CONFIGURATION; NULL with EP_SWITCH_NONE */
+	struct usb_interface *iface;  /* the interface switched; NULL for a configuration */
+	struct usb_settings prev;     /* the device's settings before the switch */
+	u32 ep_mask;                  /* EP_FLAG() of each endpoint switched */
+	s8 revert_err;                /* REVERTING: the device's answer, given once the controller is back */
+	/* While the Configure Endpoint is in flight: the contexts made for those
+	 * endpoints.  The device keeps the old ones until the controller has
+	 * taken the new: if it never does, it still uses the old. */
+	struct ep_context *aside[USB_MAX_ENDPOINT_CONTEXTS];
+};
+
 /**
  * struct usb_device - information about a USB device
  *
@@ -209,6 +244,10 @@ struct usb_device {
 	 * enable, port suspend) - see enum udev_op / xhci_udev_op_advance(). */
 	struct udev_operation op;
 
+	/* The SET_INTERFACE or SET_CONFIGURATION whose endpoints are being
+	 * switched, if any. */
+	struct ep_switch ep_switch;
+
 	/* Split routing data */
 	struct usb_device *parent;    /* Parent hub device, NULL for root */
 	u8 parent_port;               /* Parent hub downstream port (all speeds) */
@@ -240,7 +279,7 @@ struct usb_device {
 	BOOL usb2_hw_lpm_capable;      /* root-hub port advertises HLC and device is eligible */
 	BOOL usb2_hw_lpm_besl_capable; /* root-hub port advertises BLC */
 
-	BOOL lpm_setup_done;           /* LPM enable sequence already run after CONFIG_EP */
+	BOOL lpm_setup_done;           /* LPM is set up for the current settings (xhci_lpm_enable()); xhci_lpm_off() clears it */
 	BOOL ltm_capable;              /* USB3: BOS SS Device Cap advertises LTM */
 	BOOL ltm_setup_done;           /* SET_FEATURE(LTM_ENABLE) already sent */
 
@@ -273,6 +312,18 @@ struct usb_device *xhci_udev_alloc(struct xhci_ctrl *ctrl, u16 virtual_address);
 struct usb_device *xhci_udev_get(struct XHCIUnit *unit, u16 virtual_address);
 void xhci_udev_free(struct usb_device *udev);
 
+/**
+ * xhci_udev_going_away() - The device's Disable Slot is queued.
+ * @udev: the device
+ *
+ * Its completion frees the device: no command may be queued for it any more.
+ * A device that has no slot yet is not going away.
+ */
+static inline BOOL xhci_udev_going_away(const struct usb_device *udev)
+{
+	return udev->slot_id != 0 && udev->slot_state == USB_DEV_SLOT_STATE_DISABLED;
+}
+
 /* Device-tree lifecycle helpers (also used by the SS-hub emulation in xhci-hub.c) */
 struct usb_device *xhci_udev_find_child_on_port(struct usb_device *hub, u32 port);
 void xhci_udev_disconnect(struct usb_device *udev, BOOL recursive);
@@ -285,12 +336,17 @@ s8 xhci_udev_send(struct USBIORequest *req);
 void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, s8 err);
 void xhci_udev_io_reply_data(struct usb_device *udev, struct USBIORequest *io, s8 err, u32 actual);
 
+/* EP0 settling after the controller's SET_ADDRESS; the unit task polls */
+void xhci_udev_settle_ep0(struct usb_device *udev, struct USBIORequest *req);
+u32 xhci_udev_settle_poll(struct xhci_ctrl *ctrl);
+
 /* Resume a SET_CONFIGURATION deferred behind a BOS/hub pre-fetch (EP0 must be idle) */
 void xhci_udev_run_pending_set_config(struct usb_device *udev);
 
 /* Send commands to device */
 void xhci_udev_clear_feature_halt(struct usb_device *udev, u8 ep_index);
 void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type);
+void xhci_udev_reset_tt(struct usb_device *udev);
 
 /* Build and submit a fire-and-forget internal control request on EP0 (shared by
  * the LPM senders in xhci-lpm.c and the halt/TT recovery senders here). */
@@ -303,6 +359,10 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
 BOOL xhci_udev_op_begin(struct usb_device *udev, enum udev_op op, struct USBIORequest *stash);
 void xhci_udev_op_advance(struct usb_device *udev, enum udev_op_event event);
 void xhci_udev_op_cancel(struct usb_device *udev, enum udev_op which, s8 err); /* UDEV_OP_NONE = any */
+void xhci_udev_lpm_enable_end(struct usb_device *udev);
+
+/* EP0's queue goes on, if EP0 is idle: a switch held there goes next. */
+void xhci_udev_restart_ep0(struct usb_device *udev);
 
 /* Port suspend (U3) sequencing */
 BOOL xhci_udev_suspend_port(struct usb_device *hub_udev, u8 port);

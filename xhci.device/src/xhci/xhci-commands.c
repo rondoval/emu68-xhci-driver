@@ -42,6 +42,8 @@ struct pending_command
     trb_type type;            /* command type */
     BOOL deadline_active;
     u32 deadline_us;
+    BOOL tt_reset_tried;      /* see xhci_unblock_command() */
+    u32 tt_reset_us;          /* while !tt_reset_tried: when the translator is reset */
 };
 
 static const command_handler command_handlers[];
@@ -110,8 +112,30 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
         return;
 
     struct pending_command *cmd = (struct pending_command *)head;
-    cmd->deadline_us = get_time() + CMD_TIMEOUT_MS * 1000UL;
+    const u32 now = get_time();
+    cmd->deadline_us = now + CMD_TIMEOUT_MS * 1000UL;
     cmd->deadline_active = TRUE;
+    cmd->tt_reset_us = now + TT_RESET_AFTER_MS * 1000UL;
+}
+
+/**
+ * command_endpoint() - The endpoint a finished endpoint command goes on with.
+ * @cmd: a Stop Endpoint, Reset Endpoint or Set TR Dequeue
+ *
+ * Return: the endpoint.  NULL when the command has no next step: its endpoint
+ * is gone (logged), or the controller is about to lose it
+ * (xhci_ep_set_dropping()).
+ */
+static struct ep_context *command_endpoint(const struct pending_command *cmd)
+{
+    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, cmd->ep_index);
+    if (!ep_ctx)
+    {
+        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)cmd->ep_index);
+        return NULL;
+    }
+
+    return (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_DROPPING) ? NULL : ep_ctx;
 }
 
 static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_command *cmd)
@@ -146,7 +170,7 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
     case TRB_SET_DEQ:
         if (cmd->udev)
         {
-            struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, cmd->ep_index);
+            struct ep_context *ep_ctx = command_endpoint(cmd);
             if (ep_ctx)
                 xhci_ep_set_failed(ep_ctx);
         }
@@ -169,26 +193,44 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
  * @param slot_id	Slot ID to encode in the flags field (opt.)
  * @param ep_index	Endpoint index to encode in the flags field (opt.)
  * @param cmd		Command type to enqueue
- * @param req       Optional IOUsbHWReq to continue control transfers after configuring endpoints
+ * @param trb_flags	Command-specific flags of the TRB (TRB_BSR), else 0
+ * @param req       Optional IOUsbHWReq to continue control transfers after configuring endpoints;
+ *                  answered here when the command cannot be queued
  * @param udev      Optional usb_device for slot/endpoint checks
  * Return: none
  */
-static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot_id, u8 ep_index, trb_type cmd, struct USBIORequest *req, struct usb_device *udev)
+static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags, struct USBIORequest *req, struct usb_device *udev)
 {
     struct ExecBase *SysBase = ctrl->sysBase;
 
-    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd);
-    if (trb_dma == NULL)
+    /* It would complete after the Disable Slot, which frees the device. */
+    if (udev && cmd != TRB_DISABLE_SLOT && xhci_udev_going_away(udev))
     {
-        Kprintf("Failed to queue command TRB for cmd %s\n", xhci_command_type_name(cmd));
+        KprintfT("addr %lu is going away: no %s\n", (ULONG)udev->virtual_address, xhci_command_type_name(cmd));
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_HCI_ERROR);
         return;
     }
 
-    /* Add command handler to pending list */
+    /* The pending entry before the TRB: a command on the ring without one
+     * would complete with no handler.  A command that cannot be queued
+     * answers @req, which nothing else would. */
     struct pending_command *pending_cmd = pool_zalloc(ctrl->metaPool, sizeof(struct pending_command));
     if (!pending_cmd)
     {
         Kprintf("Failed to allocate pending command\n");
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_ALLOC_ERROR);
+        return;
+    }
+
+    dma_addr_t trb_dma = xhci_ring_enqueue_command(ctrl->cmd_ring, addr, slot_id, ep_index, cmd, trb_flags);
+    if (trb_dma == NULL)
+    {
+        Kprintf("Failed to queue command TRB for cmd %s\n", xhci_command_type_name(cmd));
+        pool_free(ctrl->metaPool, pending_cmd);
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_HCI_ERROR);
         return;
     }
 
@@ -229,12 +271,9 @@ static void handle_reset_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd,
     const u32 slot_id = cmd->udev->slot_id;
     const u8 ep_index = cmd->ep_index;
 
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (TRB_TO_SLOT_ID(flags) != slot_id)
     {
@@ -268,12 +307,9 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
     u32 slot_id = cmd->udev->slot_id;
     u8 ep_index = cmd->ep_index;
     xhci_comp_code comp = GET_COMP_CODE(le32(event->event_cmd.status));
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (TRB_TO_SLOT_ID(flags) != slot_id || comp != COMP_SUCCESS)
     {
@@ -313,6 +349,13 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
         }
     }
 
+    /* the ring of a stream is empty again: the stream has stopped */
+    if (xhci_ep_has_rt_iso(ep_ctx))
+    {
+        xhci_ep_rt_iso_ring_moved(ep_ctx);
+        return;
+    }
+
     xhci_ep_set_idle(ep_ctx);
 
     /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
@@ -332,12 +375,9 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
     xhci_comp_code comp = GET_COMP_CODE(le32(event->event_cmd.status));
     u32 slot_id = cmd->udev->slot_id;
     u8 ep_index = cmd->ep_index;
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (type != TRB_COMPLETION || TRB_TO_SLOT_ID(flags) != slot_id)
     {
@@ -372,6 +412,22 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
 
     if (deq_ptr)
     {
+        /* The endpoint halted before the stop reached it, and its halt event was
+         * dropped as one of a ring being stopped.  Set TR Dequeue is refused
+         * until a Reset Endpoint has been there. */
+        if (comp == COMP_CTX_STATE && xhci_read_hw_ep_state(cmd->udev, ep_index) == EP_STATE_HALTED)
+            xhci_reset_ep(cmd->udev, ep_index);
+        else
+            xhci_set_deq_pointer(cmd->udev, ep_index, (u32)deq_ptr);
+        return;
+    }
+
+    /* a stopping RT ISO stream (xhci_ep_rt_iso_ring_empty()): what is left on
+     * its ring is given up, and the ring restarts empty */
+    if (xhci_ep_rt_iso_stop_pending(ep_ctx))
+    {
+        xhci_ep_rt_iso_give_up(ep_ctx);
+        deq_ptr = xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx));
         xhci_set_deq_pointer(cmd->udev, ep_index, (u32)deq_ptr);
         return;
     }
@@ -391,7 +447,6 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
  */
 static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
-    (void)ctrl;
     const u32 status = le32(event->event_cmd.status);
     xhci_comp_code comp = GET_COMP_CODE(status);
 #ifdef TRACE
@@ -418,7 +473,7 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
         {
             Kprintf("MEL retry limit reached for slot %lu (eld=%lu), giving up\n",
                     (ULONG)udev->slot_id, (ULONG)eld);
-            xhci_udev_op_cancel(udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+            xhci_udev_lpm_enable_end(udev);
             if (cmd->req)
                 xhci_udev_io_reply_failed(udev->controller, cmd->req, ERR_HCI_ERROR);
             return;
@@ -439,7 +494,12 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
     {
         KprintfT("ERROR: %s command for slot %lu returned completion code 0x%lx.\n", type_name, (ULONG)slot_id, (ULONG)comp);
         if (cmd->type == TRB_EVAL_CONTEXT && cmd->udev)
-            xhci_udev_op_cancel(cmd->udev, UDEV_OP_LPM_ENABLE, ERR_NO_ERROR);
+            xhci_udev_lpm_enable_end(cmd->udev);
+        /* the SET_CONFIGURATION or SET_INTERFACE that waited for the command
+         * is not sent: the controller did not take the new endpoints, and
+         * xhci_ep_switch_answer() undoes the switch on the driver's side */
+        if (cmd->req)
+            xhci_udev_io_reply_failed(ctrl, cmd->req, ERR_HCI_ERROR);
         return;
     }
 
@@ -447,25 +507,38 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
 
     cmd->udev->mel_retry_count = 0;
 
-    cmd->udev->slot_state = USB_DEV_SLOT_STATE_CONFIGURED;
+    /* Configure Endpoint takes the slot to Configured, or back to Addressed
+     * when it leaves no endpoint but EP0 (xHCI 4.6.6); Evaluate Context leaves
+     * the slot state as it was (xHCI 4.6.7): an EP0 packet size evaluated
+     * while the slot is in the Default state still awaits its SET_ADDRESS.
+     * A device that went away meanwhile stays marked so. */
+    if (cmd->type == TRB_CONFIG_EP && !xhci_udev_going_away(cmd->udev))
+        cmd->udev->slot_state = (xhci_get_hardware_slot_state(cmd->udev) == SLOT_STATE_ADDRESSED)
+                                    ? USB_DEV_SLOT_STATE_ADDRESSED
+                                    : USB_DEV_SLOT_STATE_CONFIGURED;
 
-    /* LPM enable starts from the SET_CONFIGURATION wire completion
-     * (xhci_udev_parse_control_message): the device rejects
-     * SET_FEATURE(U1/U2_ENABLE) until it is in the Configured state.  The MEL
-     * Evaluate Context it issues resumes the sequence here. */
+    /* LPM enable starts at the end of an endpoint switch
+     * (xhci_ep_switch_end()), once the device is configured: it rejects
+     * SET_FEATURE(U1/U2_ENABLE) in the Address state.  The MEL Evaluate
+     * Context it issues resumes the sequence here. */
     if (cmd->type == TRB_EVAL_CONTEXT)
     {
         xhci_ep0_commit_max_packet(cmd->udev);
         xhci_udev_op_advance(cmd->udev, UDEV_OP_EVENT_MEL_EVAL_DONE);
     }
 
-    if (cmd->req)
+    /* The request goes on to the device, unless the command switched the
+     * controller back after the device rejected a SET_INTERFACE: then it has
+     * been answered. */
+    if (cmd->req && xhci_ep_switch_configured(cmd->udev, cmd->req))
     {
         u32 timeout = XHCI_TIMEOUT;
         if (cmd->req->flags & DRIVER_FLAG_TIMEOUT_DEFINED)
             timeout = cmd->req->timeout;
 
-        xhci_ring_enqueue_td(cmd->udev, cmd->req, timeout, FALSE);
+        s8 ret = xhci_ring_enqueue_td(cmd->udev, cmd->req, timeout, FALSE);
+        if (ret != ERR_NO_ERROR)
+            xhci_udev_io_reply_failed(ctrl, cmd->req, ret);
     }
 }
 
@@ -523,7 +596,6 @@ static void handle_disable_slot(struct xhci_ctrl *ctrl, struct pending_command *
 
 static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
-    (void)ctrl;
     const u32 status = le32(event->event_cmd.status);
     const xhci_comp_code comp = GET_COMP_CODE(status);
 
@@ -573,10 +645,18 @@ static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command
         return;
     }
 
+    /* With TRB_BSR the slot is now in the Default state, the device still at
+     * address 0; without, it is Addressed (xHCI 4.6.5).  A device that went
+     * away meanwhile stays marked so. */
+    const BOOL addressed = xhci_get_hardware_slot_state(cmd->udev) != SLOT_STATE_DEFAULT;
+    if (!xhci_udev_going_away(cmd->udev))
+        cmd->udev->slot_state = addressed ? USB_DEV_SLOT_STATE_ADDRESSED : USB_DEV_SLOT_STATE_DEFAULT;
+    if (addressed)
+        xhci_ep0_commit_max_packet(cmd->udev); /* the size the command carried is the controller's now */
     cmd->udev->xhci_address = xhci_get_hardware_address(cmd->udev) & 0xffU;
-    cmd->udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
-    KprintfT("Assigned xHCI address %lu to slot %lu (Virtual address %lu)\n",
-             (ULONG)cmd->udev->xhci_address, (ULONG)cmd->udev->slot_id, (cmd->req) ? (ULONG)cmd->req->virtual_address : (ULONG)0);
+    KprintfT("Slot %lu state %lu, xHCI address %lu (Virtual address %lu)\n",
+             (ULONG)cmd->udev->slot_id, (ULONG)cmd->udev->slot_state, (ULONG)cmd->udev->xhci_address,
+             (cmd->req) ? (ULONG)cmd->req->virtual_address : (ULONG)0);
 
     /* Continue the original request after the device is addressed. */
     if (cmd->req)
@@ -589,6 +669,12 @@ static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command
         {
             /* Upper layer will migrate the context based on virtual address. */
             xhci_udev_io_reply_data(cmd->udev, cmd->req, ERR_NO_ERROR, 0);
+        }
+        else if (cmd->udev->slot_state == USB_DEV_SLOT_STATE_ADDRESSED)
+        {
+            /* the controller has just sent SET_ADDRESS (a USB 3 device): the
+             * request waits for the device to settle at its address */
+            xhci_udev_settle_ep0(cmd->udev, cmd->req);
         }
         else
         {
@@ -632,11 +718,102 @@ static const command_handler command_handlers[] = {
     [TRB_RESET_DEV] = handle_reset_device,    /* Reset Device Command */
 };
 
+/*
+ * xhci_cmd_ring_resume_ptr - where the command ring resumes after it stopped
+ * @ctrl: the controller
+ *
+ * At the next queued command: its TRB has not run (the abort held the
+ * doorbell, or the controller stopped in front of it).  A queued TRB carries
+ * the ring's cycle state at its position, which is the RCS the restart
+ * needs.  With nothing queued, at the software enqueue position.
+ *
+ * Return: the CRCR value, pointer and RCS.
+ */
+static u64 xhci_cmd_ring_resume_ptr(struct xhci_ctrl *ctrl)
+{
+    const struct MinNode *head = ctrl->pending_commands.mlh_Head;
+    if (!head->mln_Succ)
+        return xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
+
+    const struct pending_command *next = (const struct pending_command *)head;
+    const union xhci_trb *trb = (const union xhci_trb *)next->cmd_trb_dma;
+    return (u64)next->cmd_trb_dma | (le32(trb->generic.field[3]) & TRB_CYCLE);
+}
+
+/*
+ * xhci_cmd_ring_stopped - restart the command ring after a timed-out command
+ * @ctrl: the controller
+ *
+ * Runs on the Command Ring Stopped event that ends an abort, when that event
+ * has not come CMD_ABORT_TIMEOUT_MS after the abort, and when a command timed
+ * out on a ring that was not running at all.  The timed-out command is the
+ * head with its deadline cleared, unless the abort's own completion
+ * (COMP_CMD_ABORT) has retired it already; it is failed here.  The doorbell
+ * stays held (cmd_abort_pending) while the failure queues follow-up commands,
+ * a Disable Slot for one, until CRCR points at the next queued command: a
+ * doorbell rung before that would restart the ring wherever it stopped.
+ */
+static void xhci_cmd_ring_stopped(struct xhci_ctrl *ctrl)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    struct MinNode *head = ctrl->pending_commands.mlh_Head;
+
+    ctrl->cmd_abort_pending = TRUE;
+    if (head->mln_Succ && !((struct pending_command *)head)->deadline_active)
+    {
+        struct pending_command *timed_out_cmd = (struct pending_command *)head;
+
+        Kprintf("Failing timed out %s slot=%ld trb_dma=%lx\n",
+                xhci_command_type_name(timed_out_cmd->type),
+                timed_out_cmd->udev ? (LONG)timed_out_cmd->udev->slot_id : -1L,
+                (ULONG)timed_out_cmd->cmd_trb_dma);
+        Remove((struct Node *)timed_out_cmd);
+        xhci_fail_timed_out_command(ctrl, timed_out_cmd);
+        pool_free(ctrl->metaPool, timed_out_cmd);
+    }
+
+    /* CRCR takes a new pointer only while the ring is stopped */
+    xhci_writeq(&ctrl->hcor->or_crcr, xhci_cmd_ring_resume_ptr(ctrl) & (u64)~CMD_RING_ADDR_MASK);
+    ctrl->cmd_abort_pending = FALSE;
+
+    if (ctrl->pending_commands.mlh_Head->mln_Succ)
+    {
+        xhci_start_head_command_clock(ctrl);
+        xhci_db_ring(ctrl->dba, 0, DB_VALUE_HOST);
+    }
+}
+
+/**
+ * xhci_unblock_command() - Help a command that waits for a locked-up translator.
+ * @cmd: the command the controller is executing
+ * @now: get_time() of this tick
+ *
+ * The controller answers a Stop Endpoint only once the transaction in progress
+ * has ended, and works on no other command meanwhile.  For a low or full speed
+ * device the hub's transaction translator has to end it; one that has locked
+ * up (seen when a keyboard was pulled off its hub in use) never does, and the
+ * command ring stands still for every device on the controller, Command Abort
+ * included.  Resetting the translator ends the transaction, and the command
+ * completes.  A Disable Slot can meet the same with a request still on EP0, and
+ * an Address Device with the SET_ADDRESS it sends.  Once per command: if the
+ * reset does not help, the command times out.
+ */
+static void xhci_unblock_command(struct pending_command *cmd, u32 now)
+{
+    if (cmd->tt_reset_tried || !time_deadline_passed(now, cmd->tt_reset_us))
+        return;
+    if (cmd->type != TRB_STOP_RING && cmd->type != TRB_DISABLE_SLOT && cmd->type != TRB_ADDR_DEV)
+        return;
+
+    cmd->tt_reset_tried = TRUE;
+    xhci_udev_reset_tt(cmd->udev);
+}
+
 /* Command ring timeout handler
  * Called every UNIT_TASK_POLL_DELAY_MS ticks.
  *
  * Only the HEAD command is ever executing; the rest queue behind it.
- * When the head has been outstanding for CMD_TIMEOUT_TICKS without a
+ * When the head has been outstanding for CMD_TIMEOUT_MS without a
  * hardware completion event, we initiate the xHCI Command Abort sequence
  * per spec §4.6.1.2:
  *   1. Assert CA bit in CRCR.
@@ -644,13 +821,24 @@ static const command_handler command_handlers[] = {
  *   3. HC generates COMP_CMD_STOP.
  *
  * While cmd_abort_pending is TRUE, xhci_queue_command suppresses the
- * doorbell so newly queued TRBs stay queued and are executed when the ring restarts.
+ * doorbell so newly queued TRBs stay queued and are executed when the ring
+ * restarts.  A controller that posts neither event, or one whose ring was
+ * not running at all, has its timed-out command failed all the same
+ * (xhci_cmd_ring_stopped): no command may wait for good, nor the stack's
+ * request behind it.
  */
 void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
 {
-    /* Already waiting for COMP_CMD_ABORT + COMP_CMD_STOP events — do nothing. */
     if (ctrl->cmd_abort_pending)
+    {
+        if (!time_deadline_passed(get_time(), ctrl->cmd_abort_deadline_us))
+            return; /* still waiting for COMP_CMD_ABORT + COMP_CMD_STOP */
+
+        Kprintf("No Command Ring Stopped event %lu ms after the abort (CRCR 0x%lx); taking the ring as stopped\n",
+                (ULONG)CMD_ABORT_TIMEOUT_MS, (ULONG)xhci_readq(&ctrl->hcor->or_crcr));
+        xhci_cmd_ring_stopped(ctrl);
         return;
+    }
 
     /* Only the head command is executing; ignore the rest. */
     struct MinNode *head = ctrl->pending_commands.mlh_Head;
@@ -661,25 +849,30 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     if (!cmd->deadline_active)
         return; /* abort already fired */
 
-    u32 now_us = get_time();
-    if ((int32_t)(now_us - cmd->deadline_us) < 0)
+    const u32 now = get_time();
+    if (!time_deadline_passed(now, cmd->deadline_us))
+    {
+        xhci_unblock_command(cmd, now);
         return; /* not timed out yet */
+    }
 
     Kprintf("Command timeout: type=%s trb_dma=%lx slot=%ld — asserting Command Abort (CA)\n",
             xhci_command_type_name(cmd->type),
             (ULONG)cmd->cmd_trb_dma,
             cmd->udev ? (LONG)cmd->udev->slot_id : -1L);
 
+    cmd->deadline_active = FALSE;
     u64 crcr = xhci_readq(&ctrl->hcor->or_crcr);
     if (!(crcr & CMD_RING_RUNNING))
     {
-        Kprintf("Command ring already stopped\n");
-        // TODO restart controller?
+        /* Nothing to abort: the controller is not executing the ring */
+        Kprintf("Command ring not running; failing the command\n");
+        xhci_cmd_ring_stopped(ctrl);
         return;
     }
 
     ctrl->cmd_abort_pending = TRUE;
-    cmd->deadline_active = FALSE;
+    ctrl->cmd_abort_deadline_us = get_time() + CMD_ABORT_TIMEOUT_MS * 1000UL;
     /* Ring is running — assert CA and wait for hardware events. */
     xhci_writeq(&ctrl->hcor->or_crcr, CMD_RING_ABORT);
 }
@@ -694,50 +887,21 @@ void xhci_dispatch_command_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
     const dma_addr_t trb_addr = (dma_addr_t)le64(event->event_cmd.cmd_trb);
 
     /* COMP_CMD_STOP means the command ring has stopped after a CA abort.
-     * The aborted command is handled by COMP_CMD_ABORT below; here we only
-     * clear the abort state and restart the ring for queued commands. */
+     * The aborted command is handled by COMP_CMD_ABORT below; here the abort
+     * ends and the ring restarts for the queued commands.  One that comes
+     * after the abort timed out needs the restart just the same: the attempt
+     * made at the timeout came to nothing if the controller was still at the
+     * command then, for CRCR takes no pointer while the ring runs.  Only if
+     * that attempt did succeed is the ring running now. */
     if (comp == COMP_CMD_STOP)
     {
+        if (!ctrl->cmd_abort_pending && (xhci_readq(&ctrl->hcor->or_crcr) & CMD_RING_RUNNING))
+        {
+            Kprintf("Command Ring Stopped after the abort timed out; running again already\n");
+            return;
+        }
         Kprintf("Command Ring Stopped; restarting\n");
-
-        struct pending_command *timed_out_cmd = NULL;
-        struct MinNode *head = ctrl->pending_commands.mlh_Head;
-        if (head->mln_Succ)
-        {
-            struct pending_command *head_cmd = (struct pending_command *)head;
-            if (!head_cmd->deadline_active)
-                timed_out_cmd = head_cmd;
-        }
-
-        ctrl->cmd_abort_pending = FALSE;
-
-        if (timed_out_cmd)
-        {
-            Kprintf("Missing Command Abort completion; failing timed out %s slot=%ld trb_dma=%lx on Command Ring Stop\n",
-                    xhci_command_type_name(timed_out_cmd->type),
-                    timed_out_cmd->udev ? (LONG)timed_out_cmd->udev->slot_id : -1L,
-                    (ULONG)timed_out_cmd->cmd_trb_dma);
-            Remove((struct Node *)timed_out_cmd);
-            xhci_fail_timed_out_command(ctrl, timed_out_cmd);
-            pool_free(ctrl->metaPool, timed_out_cmd);
-        }
-
-        /*
-         * After a Command Abort the HC has stopped on the old command ring
-         * dequeue pointer. Reprogram CRCR to the next software enqueue
-         * position so restart resumes with queued commands instead of the
-         * aborted TRB.
-         */
-        u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
-        xhci_writeq(&ctrl->hcor->or_crcr,
-                    trb_64 & (u64)~CMD_RING_ADDR_MASK);
-
-        /* Restart only if there are still pending commands. */
-        if (ctrl->pending_commands.mlh_Head->mln_Succ)
-        {
-            xhci_start_head_command_clock(ctrl);
-            xhci_db_ring(ctrl->dba, 0, DB_VALUE_HOST);
-        }
+        xhci_cmd_ring_stopped(ctrl);
         return;
     }
 
@@ -799,6 +963,10 @@ void xhci_reset_ep(struct usb_device *udev, u8 ep_index)
         return;
     }
 
+    /* about to be dropped, and its halt goes with it */
+    if (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_DROPPING)
+        return;
+
     xhci_ep_set_resetting(ep_ctx);
 
     if (xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_ERROR)
@@ -810,7 +978,7 @@ void xhci_reset_ep(struct usb_device *udev, u8 ep_index)
     }
 
     // set TSP=0 - reset split transaction, flush cached TDs
-    xhci_queue_command(ctrl, 0, udev->slot_id, ep_index, TRB_RESET_EP, NULL, udev); // handle_reset_ep
+    xhci_queue_command(ctrl, 0, udev->slot_id, ep_index, TRB_RESET_EP, 0, NULL, udev); // handle_reset_ep
 }
 
 /*
@@ -823,7 +991,7 @@ void xhci_stop_ring(struct usb_device *udev, u8 ep_index)
     if (!udev || !udev->controller)
         return;
 
-    xhci_queue_command(udev->controller, 0, udev->slot_id, ep_index, TRB_STOP_RING, NULL, udev);
+    xhci_queue_command(udev->controller, 0, udev->slot_id, ep_index, TRB_STOP_RING, 0, NULL, udev);
 }
 
 /*
@@ -841,7 +1009,7 @@ void xhci_set_deq_pointer(struct usb_device *udev, u8 ep_index, u32 deq_ptr)
         return;
     }
 
-    xhci_queue_command(ctrl, deq_ptr, udev->slot_id, ep_index, TRB_SET_DEQ, NULL, udev);
+    xhci_queue_command(ctrl, deq_ptr, udev->slot_id, ep_index, TRB_SET_DEQ, 0, NULL, udev);
 }
 
 /*
@@ -854,7 +1022,7 @@ void xhci_reset_device(struct usb_device *udev)
 {
     struct xhci_ctrl *ctrl = udev->controller;
     // set slot id, cycle bit; clear other fields and issue reset device command
-    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_RESET_DEV, NULL, udev);
+    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_RESET_DEV, 0, NULL, udev);
 }
 
 /**
@@ -872,8 +1040,9 @@ void xhci_configure_endpoints(struct usb_device *udev, BOOL ctx_change, struct U
     struct xhci_container_ctx *in_ctx = udev->in_ctx;
 
     xhci_flush_cache(in_ctx->bytes, in_ctx->size, 0);
-    // TODO support deconfigure - DC flag?
-    xhci_queue_command(ctrl, (dma_addr_t)in_ctx->bytes, udev->slot_id, 0, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, req, udev);
+    /* A deconfiguration drops each endpoint rather than setting the DC flag:
+     * the two are equivalent (xHCI 4.6.6), and every switch takes one path. */
+    xhci_queue_command(ctrl, (dma_addr_t)in_ctx->bytes, udev->slot_id, 0, ctx_change ? TRB_EVAL_CONTEXT : TRB_CONFIG_EP, 0, req, udev);
 }
 
 /**
@@ -888,7 +1057,7 @@ void xhci_configure_endpoints(struct usb_device *udev, BOOL ctx_change, struct U
 void xhci_enable_slot(struct usb_device *udev, struct USBIORequest *req)
 {
     struct xhci_ctrl *ctrl = udev->controller;
-    xhci_queue_command(ctrl, 0, 0, 0, TRB_ENABLE_SLOT, req, udev);
+    xhci_queue_command(ctrl, 0, 0, 0, TRB_ENABLE_SLOT, 0, req, udev);
 }
 
 void xhci_disable_slot(struct usb_device *udev)
@@ -896,9 +1065,13 @@ void xhci_disable_slot(struct usb_device *udev)
     struct xhci_ctrl *ctrl = udev->controller;
     for (u8 ep_index = 0; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ep_index++)
     {
+        /* those of a switch in flight too: its command may yet install them */
         struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+        struct ep_context *aside = udev->ep_switch.aside[ep_index];
         if (ep_ctx)
-            xhci_ep_set_aborting(ep_ctx);
+            xhci_ep_set_dropping(ep_ctx);
+        if (aside)
+            xhci_ep_set_dropping(aside);
     }
 
     if (udev->slot_state == USB_DEV_SLOT_STATE_DISABLED)
@@ -908,7 +1081,7 @@ void xhci_disable_slot(struct usb_device *udev)
     }
 
     udev->slot_state = USB_DEV_SLOT_STATE_DISABLED;
-    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_DISABLE_SLOT, NULL, udev);
+    xhci_queue_command(ctrl, 0, udev->slot_id, 0, TRB_DISABLE_SLOT, 0, NULL, udev);
 }
 
 static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
@@ -926,17 +1099,42 @@ static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
         return;
     }
 
-    udev->parent = ctrl->pending_parent;
-    udev->parent_port = ctrl->pending_parent_port;
-    udev->speed = ctrl->pending_parent_speed;
+    struct USBSetupPacket *setup = req ? &req->setup : NULL;
+    const BOOL is_set_address = setup && setup->bRequest == USB_REQ_SET_ADDRESS &&
+                                (setup->bmRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD;
+    u32 trb_flags = 0;
 
-    /*
-     * This is the first Set Address since device plug-in
-     * so setting up the slot context.
-     */
-    xhci_setup_addressable_virt_dev(udev);
+    if (udev->slot_state == USB_DEV_SLOT_STATE_DEFAULT)
+    {
+        /* The SET_ADDRESS that follows the requests the device answered at
+         * address 0: the controller sends it now. */
+        xhci_setup_default_virt_dev(udev);
+    }
+    else
+    {
+        udev->parent = ctrl->pending_parent;
+        udev->parent_port = ctrl->pending_parent_port;
+        udev->speed = ctrl->pending_parent_speed;
 
-    KprintfT("queue ADDR_DEV cmd, in_ctx->bytes=%lx addr=%lu slot=%lu parent_addr=%lu parent_port=%lu route=0x%lx, depth=%lu\n",
+        /*
+         * This is the first Set Address since device plug-in
+         * so setting up the slot context.
+         */
+        xhci_setup_addressable_virt_dev(udev);
+
+        /* Neptune reads the device descriptor at address 0 before it sends
+         * SET_ADDRESS, and waits out the device's recovery interval after it
+         * (USB 2.0 9.2.6.3).  The slot of a USB 2 device asked something
+         * else first goes to the Default state, and its SET_ADDRESS goes out
+         * when Neptune sends it (xhci_setup_default_virt_dev()).  A USB 3
+         * device is addressed at once, as Linux does: some fail requests in
+         * the Default state. */
+        if (!is_set_address && udev->speed != USB_SPEED_SUPER && udev->speed != USB_SPEED_SUPER_PLUS)
+            trb_flags = TRB_BSR;
+    }
+
+    KprintfT("queue ADDR_DEV cmd, bsr=%lu in_ctx->bytes=%lx addr=%lu slot=%lu parent_addr=%lu parent_port=%lu route=0x%lx, depth=%lu\n",
+             (ULONG)((trb_flags & TRB_BSR) != 0),
              (ULONG)udev->in_ctx->bytes,
              (ULONG)udev->virtual_address,
              (ULONG)slot_id,
@@ -951,7 +1149,7 @@ static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
         xhci_dump_slot_ctx("[xhci-commands] ADDR_DEV parent hub:", udev->parent, FALSE);
 #endif
 
-    xhci_queue_command(ctrl, (dma_addr_t)udev->in_ctx->bytes, slot_id, 0, TRB_ADDR_DEV, req, udev);
+    xhci_queue_command(ctrl, (dma_addr_t)udev->in_ctx->bytes, slot_id, 0, TRB_ADDR_DEV, trb_flags, req, udev);
 }
 
 void xhci_address_device(struct usb_device *udev, struct USBIORequest *req)
@@ -962,7 +1160,7 @@ void xhci_address_device(struct usb_device *udev, struct USBIORequest *req)
      * slot for a fresh address attempt until DISABLE_SLOT completes and frees
      * the device context.
      */
-    if (udev->slot_id != 0 && udev->slot_state == USB_DEV_SLOT_STATE_DISABLED)
+    if (xhci_udev_going_away(udev))
     {
         Kprintf("Refusing Address Device while slot teardown is pending: slot=%lu addr=%lu\n",
                 (ULONG)udev->slot_id,

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(emu68-xhci-driver VERSION 5.10)
+project(emu68-xhci-driver VERSION 5.11)
 
 string(TIMESTAMP CURRENT_DATE "(%d.%m.%Y)")
 if(EMU68_BUILD_STAMP)   # local-build marker from the stack's build.sh; empty in releases
@@ -8,7 +8,7 @@ endif()
 set(VERSTRING "$VER: ${PROJECT_NAME} ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR} ${CURRENT_DATE}")
 
 find_package(Emu68Common 2.7 REQUIRED) # 2.7: reset_guard_remove() refuses during a reset; 2.6: reset_guard_set_defer(); 2.1: DT_OpenSymbol
-find_package(Emu68PCIe 2.0 REQUIRED) # 2.0: the multi-vector interrupt API
+find_package(Emu68PCIe 3.0 REQUIRED) # 3.0: pcie.library (bcmpcie.library before), proto/pcie.h
 
 # Set default install prefix to ./install subdirectory
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

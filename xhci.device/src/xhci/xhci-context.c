@@ -21,6 +21,8 @@
 #include <proto/exec.h>
 #endif
 
+#include <exec/errors.h>
+
 #include <debug.h>
 
 #include <iomem.h>
@@ -150,6 +152,21 @@ u32 xhci_get_hardware_address(struct usb_device *udev)
     return le32(slot_ctx->dev_state) & DEV_ADDR_MASK;
 }
 
+/**
+ * xhci_get_hardware_slot_state() - The Slot State the controller reports
+ * @udev: the device
+ *
+ * Return: SLOT_STATE_DISABLED (Enabled reads the same), SLOT_STATE_DEFAULT,
+ * SLOT_STATE_ADDRESSED or SLOT_STATE_CONFIGURED, from the output Slot Context.
+ */
+u32 xhci_get_hardware_slot_state(struct usb_device *udev)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_slot_ctx *slot_ctx = xhci_get_slot_ctx(udev->controller, udev->out_ctx);
+    xhci_inval_cache(slot_ctx, sizeof(struct xhci_slot_ctx));
+    return GET_SLOT_STATE(le32(slot_ctx->dev_state));
+}
+
 u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
 {
     struct ExecBase *SysBase = udev->sysBase;
@@ -267,7 +284,7 @@ u32 xhci_find_root_port(struct usb_device *udev)
 /* TRUE if hub is a HS multi-TT hub with its multi-TT interface selected:
  * bDeviceProtocol == 2 (capability) and the active altsetting of the hub
  * interface has bInterfaceProtocol == 2. */
-static BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
+BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
 {
     if (!hub->is_hub || hub->speed != USB_SPEED_HIGH || hub->device_protocol != 2)
         return FALSE;
@@ -283,6 +300,32 @@ static BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub)
             return alt->desc.bInterfaceProtocol == 2;
     }
     return FALSE;
+}
+
+/* The hub whose transaction translator serves a low or full speed device: the
+ * nearest high-speed hub up the tree.  *tt_port is the port of that hub the
+ * device hangs off, directly or through full-speed hubs.  NULL = none (a
+ * device of another speed, or one that sits on a root port or under a
+ * full-speed hub that does; the root hub, emulated, has no slot and no
+ * translator). */
+struct usb_device *xhci_tt_hub(struct usb_device *udev, u8 *tt_port)
+{
+    if (udev->speed != USB_SPEED_LOW && udev->speed != USB_SPEED_FULL)
+        return NULL;
+
+    u8 port = udev->parent_port;
+
+    for (struct usb_device *hub = udev->parent; hub; hub = hub->parent)
+    {
+        if (hub->is_hub && hub->slot_id != 0 && hub->speed >= USB_SPEED_HIGH)
+        {
+            *tt_port = port;
+            return hub;
+        }
+        port = hub->parent_port;
+    }
+
+    return NULL;
 }
 
 /**
@@ -350,34 +393,27 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     u32 tt_info = 0;
     if (udev->speed == USB_SPEED_LOW || udev->speed == USB_SPEED_FULL)
     {
-        struct usb_device *tt_hub = udev->parent;
-        u8 parent_port = udev->parent_port;
+        u8 tt_port;
+        struct usb_device *tt_hub = xhci_tt_hub(udev, &tt_port);
 
-        while (tt_hub)
+        if (tt_hub)
         {
-            if (tt_hub->is_hub && tt_hub->speed >= USB_SPEED_HIGH)
+            tt_info = TT_SLOT(tt_hub->slot_id) | TT_PORT(tt_port);
+
+            /* xHCI 6.2.2: a LS/FS device behind a multi-TT hub mirrors
+             * the hub's enabled MTT mode.  Safe at address time: the hub
+             * class selects the TT mode before powering ports. */
+            if (xhci_hub_multi_tt_enabled(tt_hub))
             {
-                tt_info = TT_SLOT(tt_hub->slot_id) | TT_PORT(parent_port);
-
-                /* xHCI 6.2.2: a LS/FS device behind a multi-TT hub mirrors
-                 * the hub's enabled MTT mode.  Safe at address time: the hub
-                 * class selects the TT mode before powering ports. */
-                if (xhci_hub_multi_tt_enabled(tt_hub))
-                {
-                    dev_info |= DEV_MTT;
-                    slot_ctx->dev_info = le32(dev_info);
-                }
-
-                KprintfT("xhci_setup_addressable_virt_dev: tt_slot=%lu tt_port=%lu tt_info=%08lx mtt=%ld\n",
-                         (ULONG)tt_hub->slot_id, (ULONG)parent_port, (ULONG)tt_info,
-                         (LONG)((dev_info & DEV_MTT) != 0));
-                break;
+                dev_info |= DEV_MTT;
+                slot_ctx->dev_info = le32(dev_info);
             }
-            parent_port = tt_hub->parent_port;
-            tt_hub = tt_hub->parent;
-        }
 
-        if (!tt_hub)
+            KprintfT("xhci_setup_addressable_virt_dev: tt_slot=%lu tt_port=%lu tt_info=%08lx mtt=%ld\n",
+                     (ULONG)tt_hub->slot_id, (ULONG)tt_port, (ULONG)tt_info,
+                     (LONG)((dev_info & DEV_MTT) != 0));
+        }
+        else
             Kprintf("Low or full speed device addr %lu not behind a high-speed hub???\n", (ULONG)udev->virtual_address);
     }
 
@@ -449,6 +485,46 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctrl_ctx->drop_flags = 0;
 
     xhci_flush_cache(ctrl_ctx, sizeof(struct xhci_input_control_ctx), 0);
+}
+
+/**
+ * xhci_setup_default_virt_dev() - Ready the input context of a slot in the
+ *                                 Default state for its SET_ADDRESS
+ * @udev: the device, its slot in the Default state (an Address Device with
+ *        TRB_BSR has completed)
+ *
+ * The second Address Device copies the Input Slot and Endpoint 0 Contexts to
+ * the output context again (xHCI 4.6.5).  The slot context still holds what
+ * xhci_setup_addressable_virt_dev() wrote.  EP0's is written anew, as that
+ * function does, with two values brought up to date: the TR Dequeue Pointer,
+ * to where the EP0 ring stands after the requests sent at address 0 (Linux's
+ * xhci_copy_ep0_dequeue_into_input_ctx()), and the packet size the input
+ * context carries last.  That is bMaxPacketSize0 once xhci_update_maxpacket()
+ * has run, and an Evaluate Context for it may still be queued: it reads the
+ * same packet size from this context.
+ */
+void xhci_setup_default_virt_dev(struct usb_device *udev)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_ctrl *ctrl = udev->controller;
+    struct xhci_ep_ctx *ep0_ctx = xhci_get_ep_ctx(ctrl, udev->in_ctx, 0);
+    struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, 0));
+    const u32 max_packet_size = MAX_PACKET_DECODED(le32(ep0_ctx->ep_info2));
+
+    ep0_ctx->ep_info = 0;
+    ep0_ctx->ep_info2 = le32(EP_TYPE(CTRL_EP) | MAX_PACKET(max_packet_size) |
+                             MAX_BURST(0) | ERROR_COUNT(3));
+    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(ring));
+    ep0_ctx->tx_info = le32(EP_AVG_TRB_LENGTH(8));
+    xhci_flush_cache(ep0_ctx, sizeof(struct xhci_ep_ctx), 0);
+
+    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
+    ctrl_ctx->add_flags = le32(SLOT_FLAG | EP0_FLAG);
+    ctrl_ctx->drop_flags = 0;
+    xhci_flush_cache(ctrl_ctx, sizeof(struct xhci_input_control_ctx), 0);
+
+    KprintfT("xhci_setup_default_virt_dev: slot=%lu ep0 deq=%lx mps=%lu\n",
+             (ULONG)udev->slot_id, (ULONG)le64(ep0_ctx->deq), (ULONG)max_packet_size);
 }
 
 static void xhci_update_hub_tt(struct usb_device *udev, struct xhci_container_ctx *in_ctx)
@@ -732,86 +808,480 @@ static void xhci_compute_and_apply_mel(struct usb_device *udev)
         xhci_update_mel_in_input_ctx(udev);
 }
 
-/**
- * Configure the endpoint, programming the device contexts.
+/*
+ * Switching endpoints (SET_INTERFACE, SET_CONFIGURATION)
  *
- * @param udev	pointer to the USB device structure
- * Return: returns the status of the xhci_configure_endpoints
+ * The controller switches first: a Configure Endpoint command drops the
+ * endpoints of the settings the device leaves and adds those of the new ones,
+ * and the request goes to the device once the command has completed.  For an
+ * interface, the endpoints of its setting change; for a configuration, every
+ * endpoint of the device goes and those of the configuration's default
+ * settings come (none for configuration 0).  udev->ep_switch follows the
+ * request until the device has answered it:
+ *
+ * CONFIGURING: the command is in flight.  The device's settings are the new
+ *   ones already, and the old ones are kept in ep_switch.prev.  The device
+ *   keeps the contexts of the endpoints dropped, stopped
+ *   (xhci_ep_request_drop()), and those made for the new ones wait in
+ *   ep_switch.aside.  If the command succeeds, the new ones take their places
+ *   and the old are freed; if it fails, the new are freed, the old settings
+ *   come back and the old endpoints go on (xhci_ep_drop_failed()).
+ * SENT: the device has the request.  If it rejects it (a STALL, a timeout, an
+ *   abort), the controller switches back to the settings the device kept
+ *   (REVERTING), and the request is answered with the device's error once that
+ *   command has completed.  If the switch back fails too, the controller keeps
+ *   the new settings.
+ *
+ * Link power management depends on the device's periodic endpoints (USB 3.2
+ * 9.4.9), so it is off from the command (xhci_lpm_off()) to the end of the
+ * switch, which sets it up for the settings then in effect (xhci_lpm_enable()).
+ *
+ * One switch at a time per device, and none during an LPM enable, whose
+ * Evaluate Context shares udev->in_ctx: a second request waits on EP0's queue
+ * (xhci_udev_switch_waits()) until EP0 restarts it.
  */
-s8 xhci_set_configuration(struct usb_device *udev, u32 config_value)
-{
-    struct ExecBase *SysBase = udev->sysBase;
-    KprintfT("xhci_set_configuration: config_val=%lu\n", (ULONG)config_value);
 
-    struct usb_config *cfg = xhci_find_config(udev, (int)config_value);
-    if (!cfg)
+/**
+ * xhci_present_ep_mask() - The endpoints the device has contexts for.
+ * @udev: the device
+ *
+ * Return: EP_FLAG() of each endpoint but EP0 with a context.
+ */
+static u32 xhci_present_ep_mask(struct usb_device *udev)
+{
+    u32 mask = 0;
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
     {
-        Kprintf("xhci_set_configuration: config_val=%lu not found!\n", (ULONG)config_value);
-        return ERR_BAD_PARAMETERS;
+        if (udev->ep_context[i])
+            mask |= EP_FLAG(i);
     }
+    return mask;
+}
+
+/**
+ * xhci_settings_save() - Note the device's settings.
+ * @udev: the device
+ * @settings: filled in
+ */
+static void xhci_settings_save(const struct usb_device *udev, struct usb_settings *settings)
+{
+    struct usb_config *cfg = udev->active_config;
+
+    settings->config = cfg;
+    for (u8 i = 0; cfg && i < cfg->no_of_if; ++i)
+        settings->alt[i] = cfg->if_desc[i].active_altsetting;
+}
+
+/**
+ * xhci_settings_load() - Put the device at settings noted before.
+ * @udev: the device
+ * @settings: from xhci_settings_save()
+ */
+static void xhci_settings_load(struct usb_device *udev, const struct usb_settings *settings)
+{
+    struct usb_config *cfg = settings->config;
 
     udev->active_config = cfg;
-    for (u8 i = 0; i < cfg->no_of_if; ++i)
-        xhci_select_active_alt(&cfg->if_desc[i]);
+    for (u8 i = 0; cfg && i < cfg->no_of_if; ++i)
+        cfg->if_desc[i].active_altsetting = settings->alt[i];
+}
 
-#ifdef TRACE
-    /* Dump entire cfg using kprintf (all fields and all interfaces and endpoints) */
-    xhci_dump_config("[xhci] xhci_set_configuration:", cfg, udev->virtual_address);
-#endif
+/**
+ * xhci_ep_switch_exchange() - Swap the device's settings with those before
+ * the switch.
+ * @udev: the device
+ *
+ * For a switch back: the settings the device kept are the current ones again,
+ * and those it rejected are kept, for the controller keeps them if the switch
+ * back fails.
+ */
+static void xhci_ep_switch_exchange(struct usb_device *udev)
+{
+    struct ep_switch *sw = &udev->ep_switch;
+    struct usb_settings rejected;
 
-    struct xhci_ctrl *ctrl = udev->controller;
-    u8 max_ifnum = cfg->no_of_if;
-    u32 max_ep_flag = 0;
+    xhci_settings_save(udev, &rejected);
+    xhci_settings_load(udev, &sw->prev);
+    sw->prev = rejected;
+}
 
-    struct xhci_container_ctx *out_ctx = udev->out_ctx;
-    struct xhci_container_ctx *in_ctx = udev->in_ctx;
+/**
+ * xhci_ep_switch_drop_mask() - The endpoints a switch takes away.
+ * @udev: the device, at the settings it leaves
+ * @iface: the interface switched, or NULL for the configuration
+ *
+ * Return: EP_FLAG() of each endpoint of @iface's setting, or of each endpoint
+ * the device has.
+ */
+static u32 xhci_ep_switch_drop_mask(struct usb_device *udev, struct usb_interface *iface)
+{
+    if (iface)
+        return xhci_collect_ep_mask(iface->active_altsetting, NULL);
+    return xhci_present_ep_mask(udev);
+}
 
-    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(in_ctx);
-    u32 add_flags = SLOT_FLAG;
-    u32 mask = xhci_collect_config_masks(cfg, max_ifnum, &max_ep_flag);
-    add_flags |= mask;
-    ctrl_ctx->add_flags = le32(add_flags);
-    ctrl_ctx->drop_flags = 0;
+/**
+ * xhci_ep_switch_exchange_contexts() - Exchange the device's endpoint contexts
+ * with those set aside.
+ * @udev: the device
+ *
+ * Of the endpoints in udev->ep_switch.ep_mask.  The first exchange of a switch
+ * empties the device's places for the new contexts, the second puts the old
+ * ones back until the controller has decided, and a third installs the new
+ * ones it has taken.
+ */
+static void xhci_ep_switch_exchange_contexts(struct usb_device *udev)
+{
+    struct ep_switch *sw = &udev->ep_switch;
 
-    xhci_inval_cache(out_ctx->bytes, out_ctx->size);
-
-    /* slot context */
-    xhci_slot_copy(ctrl, in_ctx, out_ctx);
-    xhci_compute_and_apply_mel(udev);
-    xhci_update_slot_last_ctx(ctrl, udev, max_ep_flag);
-
-    xhci_endpoint_copy(ctrl, in_ctx, out_ctx, 0);
-
-    /* update slot context hub stuff */
-    xhci_update_hub_tt(udev, in_ctx);
-
-    /* filling up ep contexts */
-    for (u8 ifnum = 0; ifnum < max_ifnum; ++ifnum)
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
     {
-        struct usb_interface *ifdesc = &cfg->if_desc[ifnum];
-        s8 err = xhci_init_ep_contexts_if(udev, ifdesc);
+        if (!(sw->ep_mask & EP_FLAG(i)))
+            continue;
+
+        struct ep_context *aside = sw->aside[i];
+        sw->aside[i] = udev->ep_context[i];
+        udev->ep_context[i] = aside;
+    }
+}
+
+/**
+ * xhci_ep_switch_release() - Free the contexts set aside.
+ * @udev: the device; the controller uses none of them
+ *
+ * A request still on one of them is answered with IOERR_ABORTED.
+ */
+static void xhci_ep_switch_release(struct usb_device *udev)
+{
+    struct ep_switch *sw = &udev->ep_switch;
+
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
+    {
+        struct ep_context *ep_ctx = sw->aside[i];
+        sw->aside[i] = NULL;
+        if (ep_ctx)
+            xhci_ep_free_context(ep_ctx, IOERR_ABORTED);
+    }
+    sw->ep_mask = 0;
+}
+
+/**
+ * xhci_ep_switch_restore() - Undo the switch on the driver's side.
+ * @udev: the device; the controller kept the endpoints it had, and so did the
+ *        device
+ *
+ * Frees the contexts made for the switch, puts back the settings before it,
+ * and lets the endpoints that were to be dropped go on.
+ */
+static void xhci_ep_switch_restore(struct usb_device *udev)
+{
+    xhci_ep_switch_release(udev);
+    xhci_settings_load(udev, &udev->ep_switch.prev);
+
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
+    {
+        if (udev->ep_context[i])
+            xhci_ep_drop_failed(udev->ep_context[i]);
+    }
+}
+
+/**
+ * xhci_ep_switch_end() - End the switch.
+ * @udev: the device
+ *
+ * Link power management is set up again for the settings now in effect (not on
+ * a device that went away, whose link is given up already), and a
+ * SET_INTERFACE or SET_CONFIGURATION waiting on an idle EP0 goes next.
+ */
+static void xhci_ep_switch_end(struct usb_device *udev)
+{
+    udev->ep_switch.phase = EP_SWITCH_NONE;
+    udev->ep_switch.req = NULL;
+
+    if (udev->active_config && !xhci_udev_going_away(udev))
+        xhci_lpm_enable(udev);
+    xhci_udev_restart_ep0(udev);
+}
+
+/**
+ * xhci_ep_switch_init_contexts() - Make the contexts of the endpoints a switch
+ * adds.
+ * @udev: the device, at its new settings
+ * @iface: the interface switched, or NULL for each interface of the
+ *         configuration
+ *
+ * Return: ERR_NO_ERROR, or the first error of xhci_init_ep_contexts_if().
+ */
+static s8 xhci_ep_switch_init_contexts(struct usb_device *udev, struct usb_interface *iface)
+{
+    if (iface)
+        return xhci_init_ep_contexts_if(udev, iface);
+
+    struct usb_config *cfg = udev->active_config;
+    for (u8 i = 0; cfg && i < cfg->no_of_if; ++i)
+    {
+        s8 err = xhci_init_ep_contexts_if(udev, &cfg->if_desc[i]);
         if (err != ERR_NO_ERROR)
-        {
             return err;
-        }
     }
     return ERR_NO_ERROR;
 }
 
-s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
+/**
+ * xhci_ep_switch_start() - Switch the controller to the device's settings.
+ * @udev: the device; its settings are the new ones, udev->ep_switch.prev the
+ *        old
+ * @iface: the interface switched, or NULL for the configuration
+ * @drop_mask: the endpoints the old settings had (xhci_ep_switch_drop_mask())
+ * @req: the request the Configure Endpoint command carries
+ * @phase: EP_SWITCH_CONFIGURING, or EP_SWITCH_REVERTING with
+ *         udev->ep_switch.revert_err set
+ *
+ * Return: ERR_NO_ERROR when @req is the switch's; a command that cannot be
+ * queued has answered it already (xhci_ep_switch_answer()).  Otherwise the new
+ * endpoint contexts could not be made (logged): the settings are the old ones
+ * again, and nothing changed.
+ */
+static s8 xhci_ep_switch_start(struct usb_device *udev, struct usb_interface *iface, u32 drop_mask,
+                               struct USBIORequest *req, enum ep_switch_phase phase)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_ctrl *ctrl = udev->controller;
+    struct ep_switch *sw = &udev->ep_switch;
+    struct usb_config *cfg = udev->active_config;
+    u32 add_mask = iface ? xhci_collect_ep_mask(iface->active_altsetting, NULL)
+                         : xhci_collect_config_masks(cfg, NULL);
+
+    sw->req = req;
+    sw->iface = iface;
+    /* adding an endpoint the controller has enabled, without dropping it, is
+     * undefined (xHCI 4.6.6): one in both masks is dropped and added */
+    sw->ep_mask = drop_mask | add_mask;
+    xhci_ep_switch_exchange_contexts(udev);
+
+    xhci_inval_cache(udev->out_ctx->bytes, udev->out_ctx->size);
+    xhci_slot_copy(ctrl, udev->in_ctx, udev->out_ctx);
+    xhci_compute_and_apply_mel(udev);
+    /* a hub selects its multiple TTs by its setting: refresh the hub fields */
+    xhci_update_hub_tt(udev, udev->in_ctx);
+    xhci_endpoint_copy(ctrl, udev->in_ctx, udev->out_ctx, 0);
+
+    s8 err = xhci_ep_switch_init_contexts(udev, iface);
+    xhci_ep_switch_exchange_contexts(udev);
+    if (err != ERR_NO_ERROR)
+    {
+        Kprintf("addr %lu: no endpoint contexts for the switch (err=%ld)\n",
+                (ULONG)udev->virtual_address, (LONG)err);
+        xhci_ep_switch_restore(udev);
+        sw->req = NULL;
+        return err;
+    }
+
+    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
+    ctrl_ctx->add_flags = le32(SLOT_FLAG | add_mask);
+    ctrl_ctx->drop_flags = le32(drop_mask);
+    xhci_update_slot_last_ctx(ctrl, udev, compute_max_ep_flag(cfg));
+
+    KprintfT("addr %lu iface %ld: drop=0x%lx add=0x%lx\n",
+             (ULONG)udev->virtual_address, iface ? (LONG)iface->interface_number : -1L,
+             (ULONG)drop_mask, (ULONG)add_mask);
+
+    if (phase == EP_SWITCH_CONFIGURING)
+        xhci_lpm_off(udev);
+    sw->phase = phase;
+
+    /* the endpoints dropped are stopped first, by commands right ahead of
+     * the one that drops them */
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
+    {
+        if ((drop_mask & EP_FLAG(i)) && udev->ep_context[i])
+            xhci_ep_request_drop(udev->ep_context[i]);
+    }
+    xhci_configure_endpoints(udev, FALSE, req);
+    return ERR_NO_ERROR;
+}
+
+/**
+ * xhci_ep_switch_back() - Switch the controller back to the settings the
+ * device kept.
+ * @udev: the device; it rejected the switch's request
+ * @io: that request; it rides the Configure Endpoint command
+ * @err: the device's answer, given once the controller is back
+ *
+ * Return: TRUE when the command carries @io.  FALSE when it could not be
+ * issued (logged): the controller keeps the rejected settings.
+ */
+static BOOL xhci_ep_switch_back(struct usb_device *udev, struct USBIORequest *io, s8 err)
+{
+    struct ep_switch *sw = &udev->ep_switch;
+    u32 drop_mask = xhci_ep_switch_drop_mask(udev, sw->iface);
+
+    sw->revert_err = err;
+    xhci_ep_switch_exchange(udev);
+    if (xhci_ep_switch_start(udev, sw->iface, drop_mask, io, EP_SWITCH_REVERTING) == ERR_NO_ERROR)
+        return TRUE;
+
+    Kprintf("addr %lu: %s failed (%ld); the controller keeps the new endpoints\n",
+            (ULONG)udev->virtual_address, sw->iface ? "SET_INTERFACE" : "SET_CONFIGURATION", (LONG)err);
+    return FALSE;
+}
+
+/**
+ * xhci_ep_switch_configured() - A Configure Endpoint carrying @req succeeded.
+ * @udev: the device
+ * @req: the request the command carries
+ *
+ * Return: TRUE when @req goes on to the device.  FALSE when it has been
+ * answered: the command switched the controller back after the device
+ * rejected the request.
+ */
+BOOL xhci_ep_switch_configured(struct usb_device *udev, struct USBIORequest *req)
+{
+    struct ep_switch *sw = &udev->ep_switch;
+    if (sw->req != req)
+        return TRUE;
+
+    xhci_ep_switch_exchange_contexts(udev);
+    xhci_ep_switch_release(udev);
+    if (sw->phase == EP_SWITCH_CONFIGURING)
+    {
+        sw->phase = EP_SWITCH_SENT;
+        return TRUE;
+    }
+
+    /* REVERTING: the controller is back at the settings the device kept */
+    s8 err = sw->revert_err;
+    xhci_ep_switch_end(udev);
+    xhci_udev_io_reply_failed(udev->controller, req, err);
+    return FALSE;
+}
+
+/**
+ * xhci_ep_switch_answer() - A request is about to be answered.
+ * @udev: its device
+ * @io: the request
+ * @err: the answer; when a switch back failed, it becomes the device's
+ *
+ * A switch ends with its request's answer.  If the device rejected the
+ * request, the controller switches back first.
+ *
+ * Return: TRUE when the answer waits: @io now rides the Configure Endpoint that
+ * switches the controller back (xhci_ep_switch_configured() answers it).
+ */
+BOOL xhci_ep_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 *err)
+{
+    struct ep_switch *sw = &udev->ep_switch;
+    if (sw->req != io)
+        return FALSE;
+
+    switch (sw->phase)
+    {
+    case EP_SWITCH_SENT:
+        if (*err != ERR_NO_ERROR && xhci_ep_switch_back(udev, io, *err))
+            return TRUE;
+        break;
+
+    case EP_SWITCH_REVERTING:
+        /* the switch back failed: the controller keeps the rejected settings */
+        Kprintf("addr %lu: %s failed (%ld), and the controller could not switch back\n",
+                (ULONG)udev->virtual_address, sw->iface ? "SET_INTERFACE" : "SET_CONFIGURATION",
+                (LONG)sw->revert_err);
+        *err = sw->revert_err;
+        xhci_ep_switch_restore(udev);
+        break;
+
+    default:
+        /* CONFIGURING: the command failed, and the controller kept the
+         * endpoints it had */
+        xhci_ep_switch_restore(udev);
+        break;
+    }
+
+    xhci_ep_switch_end(udev);
+    return FALSE;
+}
+
+/**
+ * xhci_ep_switch_forget() - Drop the switch of a device that goes away.
+ * @udev: the device
+ *
+ * Frees the contexts made for the switch and forgets it, so that answering its
+ * request switches nothing back.
+ */
+void xhci_ep_switch_forget(struct usb_device *udev)
+{
+    xhci_ep_switch_release(udev);
+    udev->ep_switch.phase = EP_SWITCH_NONE;
+    udev->ep_switch.req = NULL;
+}
+
+/**
+ * xhci_set_configuration() - Switch the device's endpoints on the controller.
+ * @udev: the device; no other switch is in flight on it
+ * @config_value: bConfigurationValue; 0 deconfigures the device
+ * @req: the SET_CONFIGURATION request; it goes to the device once the
+ *       Configure Endpoint command has completed (handle_config_ep())
+ *
+ * The command drops every endpoint the device has and adds those of the
+ * configuration, each interface at its default setting (USB 2.0 9.1.1.5,
+ * 9.2.3).  Configuration 0 adds none, and the controller takes the slot back
+ * to the Addressed state (xHCI 4.6.6).
+ *
+ * Return: ERR_NO_ERROR when a Configure Endpoint command now carries @req.
+ * Otherwise nothing changed (logged), and @req is the caller's to answer.
+ */
+s8 xhci_set_configuration(struct usb_device *udev, u8 config_value, struct USBIORequest *req)
+{
+    struct usb_config *cfg = NULL;
+    if (config_value != 0)
+    {
+        cfg = xhci_find_config(udev, (int)config_value);
+        if (!cfg)
+        {
+            Kprintf("addr %lu: no configuration %lu\n",
+                    (ULONG)udev->virtual_address, (ULONG)config_value);
+            return ERR_BAD_PARAMETERS;
+        }
+    }
+
+    u32 drop_mask = xhci_ep_switch_drop_mask(udev, NULL);
+    xhci_settings_save(udev, &udev->ep_switch.prev);
+    udev->active_config = cfg;
+    for (u8 i = 0; cfg && i < cfg->no_of_if; ++i)
+        cfg->if_desc[i].active_altsetting = xhci_default_altsetting(&cfg->if_desc[i]);
+
+#ifdef TRACE
+    xhci_dump_config("[xhci] xhci_set_configuration:", cfg, udev->virtual_address);
+#endif
+
+    return xhci_ep_switch_start(udev, NULL, drop_mask, req, EP_SWITCH_CONFIGURING);
+}
+
+/**
+ * xhci_set_interface() - Switch an interface's endpoints on the controller.
+ * @udev: the device; no other switch is in flight on it
+ * @iface_number: bInterfaceNumber
+ * @alt_setting: bAlternateSetting
+ * @req: the SET_INTERFACE request; it goes to the device once the Configure
+ *       Endpoint command has completed (handle_config_ep())
+ *
+ * Return: TRUE when a Configure Endpoint command now carries @req.  FALSE when
+ * the controller has nothing to change (the interface is already at that
+ * setting) or the switch failed (logged): @req is the caller's to send.
+ */
+BOOL xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting, struct USBIORequest *req)
 {
     if (!udev || !udev->controller)
     {
         Kprintf("xhci_set_interface: invalid usb_device pointer\n");
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
-    struct ExecBase *SysBase = udev->sysBase;
 
     struct usb_config *cfg = udev->active_config;
     if (!cfg)
     {
         Kprintf("xhci_set_interface: no active config for addr %lu\n", (ULONG)udev->virtual_address);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
     struct usb_interface *iface = xhci_find_interface(cfg, iface_number);
@@ -819,7 +1289,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         Kprintf("xhci_set_interface: interface %lu not found in config %lu\n",
                 (ULONG)iface_number, (ULONG)cfg->desc.bConfigurationValue);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
     struct usb_interface_altsetting *current_alt = iface->active_altsetting;
@@ -828,7 +1298,7 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         KprintfT("xhci_set_interface: iface %lu already at alt %lu\n",
                  (ULONG)iface_number, (ULONG)alt_setting);
-        return ERR_NO_ERROR;
+        return FALSE;
     }
 
     struct usb_interface_altsetting *new_alt = xhci_find_altsetting(iface, alt_setting);
@@ -836,56 +1306,13 @@ s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting)
     {
         Kprintf("xhci_set_interface: alt %lu missing for iface %lu\n",
                 (ULONG)alt_setting, (ULONG)iface_number);
-        return ERR_BAD_PARAMETERS;
+        return FALSE;
     }
 
-    struct xhci_ctrl *ctrl = udev->controller;
-
-    /* The stack must guarantee endpoint queues are idle before switching. */
-    u32 drop_mask = xhci_collect_ep_mask(current_alt, NULL);
-
+    u32 drop_mask = xhci_ep_switch_drop_mask(udev, iface);
+    xhci_settings_save(udev, &udev->ep_switch.prev);
     iface->active_altsetting = new_alt;
-
-    u32 add_mask = xhci_collect_ep_mask(new_alt, NULL);
-    xhci_inval_cache(udev->out_ctx->bytes, udev->out_ctx->size);
-    xhci_slot_copy(ctrl, udev->in_ctx, udev->out_ctx);
-    xhci_compute_and_apply_mel(udev);
-    /* Hub TT mode (MTT) is selected via SET_INTERFACE - refresh hub fields */
-    xhci_update_hub_tt(udev, udev->in_ctx);
-    xhci_endpoint_copy(ctrl, udev->in_ctx, udev->out_ctx, 0);
-
-    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
-
-    s8 err = ERR_NO_ERROR;
-    if (new_alt->no_of_ep > 0)
-    {
-        err = xhci_init_ep_contexts_if(udev, iface);
-        if (err != ERR_NO_ERROR)
-        {
-            Kprintf("xhci_set_interface: failed to init ep contexts (err=%ld)\n", (LONG)err);
-            iface->active_altsetting = current_alt;
-            return err;
-        }
-    }
-
-    u32 add_flags = SLOT_FLAG | add_mask;
-    u32 drop_flags = drop_mask;
-    ctrl_ctx->add_flags = le32(add_flags);
-    ctrl_ctx->drop_flags = le32(drop_flags);
-
-    u32 max_ep_flag = compute_max_ep_flag(cfg);
-    xhci_update_slot_last_ctx(ctrl, udev, max_ep_flag);
-
-    KprintfT("xhci_set_interface: updating device context for addr=%lu iface=%lu alt=%lu drop=0x%lx add=0x%lx\n",
-             (ULONG)udev->virtual_address,
-             (ULONG)iface_number,
-             (ULONG)alt_setting,
-             (ULONG)drop_mask,
-             (ULONG)add_mask);
-
-    xhci_configure_endpoints(udev, FALSE, NULL);
-
-    return err;
+    return xhci_ep_switch_start(udev, iface, drop_mask, req, EP_SWITCH_CONFIGURING) == ERR_NO_ERROR;
 }
 
 #ifdef DEBUG /* name helpers below are used only by the context dumps */

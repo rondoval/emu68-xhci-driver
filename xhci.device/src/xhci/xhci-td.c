@@ -537,6 +537,34 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_add
     if (!td)
         return FALSE;
 
+    /* An iso ring retires its TDs in queue order, and every RT ISO TD asks
+     * for an event (TRB_IOC).  An event that names a TD behind the oldest one
+     * says the controller went past the TDs before it without an event for
+     * them: while its event ring is full it reports only the last missed TD of
+     * each ring, and a controller without the Contiguous Frame ID capability
+     * need not report every missed interval (xHCI 4.10.3.2).  Nothing of such
+     * a TD was transferred, and no event will ever name it: left on the list,
+     * it held a STOP for good. */
+    struct xhci_td *oldest = (struct xhci_td *)td_list->list.mlh_Head;
+    if (td->is_rt_iso && td != oldest && oldest->is_rt_iso)
+    {
+        out->rt = TRUE;
+        out->passed = TRUE;
+        out->req = NULL;
+        out->act_len = 0;
+        out->rt_buffer = oldest->u.rt.span.cpu;
+        out->rt_length = oldest->u.rt.span.length;
+        out->rt_frame = oldest->u.rt.frame;
+        out->rt_dir = oldest->u.rt.dir;
+        xhci_dma_span_unmap(td_list->ctrl, &oldest->u.rt.span, FALSE);
+
+        RemoveMinNode((struct MinNode *)oldest);
+        xhci_td_decrease_queued(td_list, oldest);
+        xhci_td_free(td_list, oldest);
+        return TRUE;
+    }
+    out->passed = FALSE;
+
     s32 idx = td_find_trb_index(td, trb_addr); /* >= 0: find_td_by_trb matched */
 
     if (short_packet && (u32)idx + 1 < td->trb_count)
@@ -617,15 +645,20 @@ void xhci_td_fail_all(TransferDescriptorList *td_list, s8 io_Error)
     td_list->queued_tds = 0;
 }
 
-/*
- * Abort the given IOUsbHWReq by removing it from any queues it may be on, and if it's already on the hardware ring, patching its TRBs to NOOP so that it won't complete.
- * The request is completed with IOERR_ABORTED if it was not yet completed, otherwise the abort is silently ignored.
+/**
+ * xhci_td_abort_req() - Abort a request the unit task has not answered yet.
+ * @io: the request
+ *
+ * A request on the transfer ring is stopped there, and one in its endpoint's
+ * queue is taken off it; both are answered with IOERR_ABORTED.  A request that
+ * a command, an operation or a stopping stream holds is only marked: its
+ * holder answers it, with IOERR_ABORTED instead of sending it.  An answered
+ * request is left alone.
  */
 void xhci_td_abort_req(struct USBIORequest *io)
 {
     if (!io || !io->req.io_Unit || io->virtual_address > USB_MAX_ADDRESS)
         return;
-    struct ExecBase *SysBase = ((struct XHCIUnit *)io->req.io_Unit)->sysBase;
 
     if (io->req.io_Flags & IOF_QUICK || io->req.io_Message.mn_Node.ln_Type != NT_MESSAGE)
         return;
@@ -641,14 +674,15 @@ void xhci_td_abort_req(struct USBIORequest *io)
 
     if (io->driver_private_flags & REQ_ON_RING)
         xhci_ep_request_abort(ep_ctx, io);
+    else if (io->req.io_Command == CMD_REQUEST_INTERRUPT && io->virtual_address == xhci_roothub_get_address(ctrl->root_hub))
+        xhci_roothub_abort_int_request(ctrl->root_hub);
+    else if (xhci_ep_dequeue(ep_ctx, io))
+        xhci_udev_io_reply_failed(ctrl, io, IOERR_ABORTED);
     else
     {
-        if (io->req.io_Command == CMD_REQUEST_INTERRUPT && io->virtual_address == xhci_roothub_get_address(ctrl->root_hub))
-            xhci_roothub_abort_int_request(ctrl->root_hub);
-        else
-        {
-            Remove(&io->req.io_Message.mn_Node);
-            xhci_udev_io_reply_failed(ctrl, io, IOERR_ABORTED);
-        }
+        /* A command, an operation or a stopping stream holds it, on no list:
+         * that answers it when it lets go, and it goes to the device no more
+         * (enqueue_td_internal()). */
+        io->driver_private_flags |= REQ_ABORTED;
     }
 }

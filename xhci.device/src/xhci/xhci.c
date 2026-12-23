@@ -253,7 +253,6 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 	xhci_scratchpad_free(ctrl);
 	dma_free(ctrl->dmaPool, ctrl->erst.entries);
 	dma_free(ctrl->dmaPool, ctrl->dcbaa);
-	memset(ctrl, 0, sizeof(struct xhci_ctrl));
 }
 
 /**
@@ -576,9 +575,10 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	return 0;
 }
 
-static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
+/* Return: xhci_reset()'s status, -EBUSY when the controller still runs */
+static s32 xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 {
-	xhci_reset(ctrl->hcor);
+	s32 ret = xhci_reset(ctrl->hcor);
 
 	KprintfT("// Disabling event ring interrupts\n");
 	u32 temp = mmio_read32(&ctrl->hcor->or_usbsts);
@@ -588,6 +588,7 @@ static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 
 	xhci_roothub_destroy(ctrl->root_hub);
 	ctrl->root_hub = NULL;
+	return ret;
 }
 
 s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor)
@@ -656,7 +657,14 @@ err:
 void xhci_deregister(struct xhci_ctrl *ctrl)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	xhci_lowlevel_stop(ctrl);
+	if (xhci_lowlevel_stop(ctrl) == -EBUSY)
+	{
+		/* The controller still reads its rings and contexts and writes events:
+		 * they must stay as they are, so this memory is given up. */
+		Kprintf("controller still running, its memory is not freed\n");
+		memset(ctrl, 0, sizeof(struct xhci_ctrl));
+		return;
+	}
 	xhci_cleanup(ctrl);
 
 	slab_cache_destroy(&ctrl->bounce_large);
@@ -676,4 +684,7 @@ void xhci_deregister(struct xhci_ctrl *ctrl)
 		DeletePool(ctrl->metaPool);
 		ctrl->metaPool = NULL;
 	}
+
+	/* Last: the slabs and pools above are found through the controller */
+	memset(ctrl, 0, sizeof(struct xhci_ctrl));
 }

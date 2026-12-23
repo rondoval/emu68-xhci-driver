@@ -157,40 +157,52 @@ BOOL xhci_ep_create_context(struct usb_device *udev, u8 ep_index, u32 max_packet
     return TRUE;
 }
 
+/**
+ * xhci_ep_free_context() - Free one endpoint context and its ring.
+ * @ep_ctx: the context; the controller must no longer use its ring
+ * @reply_code: the answer for requests still queued or in flight on it
+ */
+void xhci_ep_free_context(struct ep_context *ep_ctx, s8 reply_code)
+{
+    struct usb_device *udev = ep_ctx->udev;
+    struct ExecBase *SysBase = udev->sysBase;
+
+    KprintfT("tearing down addr %lu EP %lu context, state %lu\n", (ULONG)udev->virtual_address, (ULONG)ep_ctx->ep_index, (ULONG)ep_ctx->state);
+    struct MinNode *node;
+    while ((node = RemHeadMinList(&ep_ctx->pending_reqs)) != NULL)
+    {
+        struct USBIORequest *req = (struct USBIORequest *)node;
+        xhci_udev_io_reply_failed(udev->controller, req, reply_code);
+    }
+
+    xhci_td_destroy_list(ep_ctx->active_tds, reply_code);
+
+    if (ep_ctx->rt)
+    {
+        if (ep_ctx->rt->stop_pending)
+            xhci_udev_io_reply_failed(udev->controller, ep_ctx->rt->stop_pending, reply_code);
+        xhci_ep_destroy_rt_staging_slab(ep_ctx);
+        pool_free(udev->controller->metaPool, ep_ctx->rt);
+        ep_ctx->rt = NULL;
+    }
+
+    xhci_ep_clear_stop_processing(ep_ctx);
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_IDLE);
+
+    if (ep_ctx->ring)
+        xhci_ring_free(udev->controller, ep_ctx->ring);
+
+    pool_free(udev->controller->metaPool, ep_ctx);
+}
+
 void xhci_ep_destroy_contexts(struct usb_device *udev, s8 reply_code)
 {
-    struct ExecBase *SysBase = udev->sysBase;
     for (int i = 0; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
     {
         struct ep_context *ep_ctx = udev->ep_context[i];
         if (ep_ctx)
         {
-            KprintfT("tearing down addr %lu EP %lu context, state %lu\n", (ULONG)udev->virtual_address, (ULONG)i, (ULONG)ep_ctx->state);
-            struct MinNode *node;
-            while ((node = RemHeadMinList(&ep_ctx->pending_reqs)) != NULL)
-            {
-                struct USBIORequest *req = (struct USBIORequest *)node;
-                xhci_udev_io_reply_failed(udev->controller, req, reply_code);
-            }
-
-            xhci_td_destroy_list(ep_ctx->active_tds, reply_code);
-
-            if (ep_ctx->rt)
-            {
-                if (ep_ctx->rt->stop_pending)
-                    xhci_udev_io_reply_failed(udev->controller, ep_ctx->rt->stop_pending, reply_code);
-                xhci_ep_destroy_rt_staging_slab(ep_ctx);
-                pool_free(ep_ctx->udev->controller->metaPool, ep_ctx->rt);
-                ep_ctx->rt = NULL;
-            }
-
-            xhci_ep_clear_stop_processing(ep_ctx);
-            xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_IDLE);
-
-            if (ep_ctx->ring)
-                xhci_ring_free(udev->controller, ep_ctx->ring);
-
-            pool_free(ep_ctx->udev->controller->metaPool, ep_ctx);
+            xhci_ep_free_context(ep_ctx, reply_code);
             udev->ep_context[i] = NULL;
         }
     }
@@ -245,6 +257,14 @@ void xhci_ep_set_failed(struct ep_context *ep_ctx)
     xhci_ep_clear_stop_processing(ep_ctx);
     xhci_td_fail_all(ep_ctx->active_tds, ERR_HCI_ERROR);
     xhci_ep_flush(ep_ctx, ERR_HCI_ERROR);
+
+    /* an iso stream is dead with the endpoint: nobody else answers its STOP */
+    struct USBIORequest *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
+    if (stop_req)
+    {
+        ep_ctx->rt->stop_pending = NULL;
+        xhci_udev_io_reply_failed(ep_ctx->udev->controller, stop_req, ERR_HCI_ERROR);
+    }
 }
 
 void xhci_ep_enqueue(struct ep_context *ep_ctx, struct USBIORequest *io)
@@ -261,6 +281,30 @@ void xhci_ep_enqueue(struct ep_context *ep_ctx, struct USBIORequest *io)
     KprintfT("Ring busy, queued request cmd=%lu ep=%lu\n",
              (ULONG)io->req.io_Command,
              (ULONG)(io->endpoint & 0x0F));
+}
+
+/**
+ * xhci_ep_dequeue() - Take a request off the endpoint's queue.
+ * @ep_ctx: the endpoint, or NULL
+ * @io: the request
+ *
+ * Return: TRUE when @io was on the queue; it is off it now.
+ */
+BOOL xhci_ep_dequeue(struct ep_context *ep_ctx, struct USBIORequest *io)
+{
+    if (!ep_ctx)
+        return FALSE;
+    struct ExecBase *SysBase = ep_ctx->sysBase;
+
+    for (struct MinNode *node = ep_ctx->pending_reqs.mlh_Head; node->mln_Succ; node = node->mln_Succ)
+    {
+        if (node == (struct MinNode *)io)
+        {
+            Remove(&io->req.io_Message.mn_Node);
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static void xhci_ep_schedule_next(struct ep_context *ep_ctx)
@@ -355,6 +399,17 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
 
     xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_RUNNING);
     return TRUE;
+}
+
+/**
+ * xhci_ep_set_settling() - Hold new requests on EP0 of a device just addressed.
+ * @ep_ctx: EP0
+ *
+ * They wait on its queue until xhci_ep_set_idle() (xhci_udev_settle_poll()).
+ */
+void xhci_ep_set_settling(struct ep_context *ep_ctx)
+{
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_SETTLING);
 }
 
 void xhci_ep_set_resetting(struct ep_context *ep_ctx)
@@ -454,7 +509,8 @@ void xhci_ep_request_stop(struct ep_context *ep_ctx)
         return;
 
     if (state != USB_DEV_EP_STATE_RECEIVING &&
-        state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
+        state != USB_DEV_EP_STATE_RT_ISO_RUNNING &&
+        state != USB_DEV_EP_STATE_RT_ISO_STOPPING)
         return;
 
     KprintfT("EP %lu state %lu -> ABORTING (stop requested)\n", (ULONG)ep_ctx->ep_index, (ULONG)state);
@@ -501,6 +557,79 @@ void xhci_ep_resume(struct ep_context *ep_ctx)
     }
 
     xhci_ep_schedule_next(ep_ctx);
+}
+
+/**
+ * xhci_ep_set_dropping() - The controller is about to lose the endpoint.
+ * @ep_ctx: the endpoint
+ *
+ * A Configure Endpoint that drops it, or the Disable Slot of a device that
+ * went away, is in flight or queued next.  New requests wait on the endpoint's
+ * queue, what is on its ring stays there, and its own commands lead to no
+ * further one: it would reach the controller behind the command that takes the
+ * endpoint away, and after a Disable Slot its completion would find the device
+ * freed.
+ */
+void xhci_ep_set_dropping(struct ep_context *ep_ctx)
+{
+    xhci_ep_clear_stop_processing(ep_ctx);
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_DROPPING);
+}
+
+/**
+ * xhci_ep_request_drop() - Get the endpoint stopped for the command that drops it.
+ * @ep_ctx: the endpoint
+ *
+ * A Configure Endpoint may only drop an endpoint that is Stopped, or Running
+ * with nothing to do (xHCI 4.6.6).  The caller queues it right after this
+ * call: the controller executes commands in ring order (xHCI 3.3), so a
+ * command queued here, or in flight already, has stopped the endpoint by then
+ * and nobody waits for it.
+ */
+void xhci_ep_request_drop(struct ep_context *ep_ctx)
+{
+    const enum ep_state state = ep_ctx->state;
+
+    /* stopped for a port suspend: it stays so until the port resumes */
+    if (state == USB_DEV_EP_STATE_SUSPENDED)
+        return;
+
+    const u32 hw_state = xhci_read_hw_ep_state(ep_ctx->udev, ep_ctx->ep_index);
+    if (state == USB_DEV_EP_STATE_FAILED && (hw_state == EP_STATE_HALTED || hw_state == EP_STATE_ERROR))
+        xhci_reset_ep(ep_ctx->udev, ep_ctx->ep_index); /* no Stop Endpoint gets it out of these */
+    else if (state != USB_DEV_EP_STATE_ABORTING && state != USB_DEV_EP_STATE_RESETTING)
+        xhci_stop_ring(ep_ctx->udev, ep_ctx->ep_index);
+
+    xhci_ep_set_dropping(ep_ctx);
+}
+
+/**
+ * xhci_ep_drop_failed() - The command that was to drop the endpoint failed.
+ * @ep_ctx: the endpoint; one that was not being dropped is left alone
+ *
+ * The controller still has the endpoint, stopped.  What was in flight is
+ * answered with IOERR_ABORTED: some of it may have completed meanwhile
+ * without anybody looking.  The endpoint goes on with its queue once its ring
+ * has been moved past that (handle_set_deq()).  On a device that went away
+ * meanwhile nothing goes on: its Disable Slot is queued.
+ */
+void xhci_ep_drop_failed(struct ep_context *ep_ctx)
+{
+    struct usb_device *udev = ep_ctx->udev;
+    if (ep_ctx->state != USB_DEV_EP_STATE_DROPPING || xhci_udev_going_away(udev))
+        return;
+
+    const u8 ep_index = ep_ctx->ep_index;
+
+    xhci_ep_set_aborting(ep_ctx);
+    xhci_td_fail_all(ep_ctx->active_tds, IOERR_ABORTED);
+
+    /* it halted before the stop reached it: Set TR Dequeue is refused until a
+     * Reset Endpoint has been there */
+    if (xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_HALTED)
+        xhci_reset_ep(udev, ep_index);
+    else
+        xhci_set_deq_pointer(udev, ep_index, xhci_ring_get_new_dequeue_ptr(ep_ctx->ring));
 }
 
 void xhci_ep_process_stop(struct ep_context *ep_ctx, dma_addr_t *deq_ptr)
@@ -728,28 +857,40 @@ s8 xhci_ep_rt_iso_rem_handler(struct ep_context *ep_ctx, struct USBIORequest *re
         return ERR_BAD_PARAMETERS;
     }
 
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_STOPPED)
-    {
-        Kprintf("EP not in RT_ISO_STOPPED/IDLE state. Current state: %lu\n", (ULONG)ep_ctx->state);
-        return ERR_HCI_ERROR;
-    }
-
     if (!ep_ctx->rt || req->data_buffer != ep_ctx->rt->hooks)
     {
         Kprintf("Mismatched RT ISO handler removal request\n");
         return ERR_BAD_PARAMETERS;
     }
 
+    /* Refused only while a TD or a STOP may still need the hooks: the client
+     * frees them after this call whatever the answer.  So an endpoint that
+     * failed, or is about to be dropped, lets go of them too. */
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_RUNNING || ep_ctx->rt->stop_pending ||
+        !xhci_td_is_empty(ep_ctx->active_tds))
+    {
+        Kprintf("RT ISO stream not stopped. Current state: %lu\n", (ULONG)ep_ctx->state);
+        return ERR_HCI_ERROR;
+    }
+
     xhci_ep_destroy_rt_staging_slab(ep_ctx);
     pool_free(ep_ctx->udev->controller->metaPool, ep_ctx->rt);
     ep_ctx->rt = NULL;
-    xhci_ep_set_idle(ep_ctx);
-    KprintfT("Successfully removed ISO handler (state reset to IDLE)\n");
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_STOPPED)
+        xhci_ep_set_idle(ep_ctx);
+    KprintfT("Successfully removed ISO handler\n");
     return ERR_NO_ERROR;
 }
 
 void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 act_len, u16 rt_frame)
 {
+    /* An interval that brought nothing gives the class nothing */
+    if (act_len == 0)
+    {
+        xhci_ep_rt_iso_update_counters(ep_ctx, length);
+        return;
+    }
+
     /* Pull a destination buffer from the class, copy staged DMA into it, then signal completion. */
     struct USBBufferRequest rt_buffer_req;
     rt_buffer_req.frame = rt_frame;
@@ -787,6 +928,31 @@ void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 
     }
 
     xhci_ep_rt_iso_update_counters(ep_ctx, length);
+}
+
+/**
+ * rt_queue_empty_out() - Send an interval the class had nothing for.
+ * @ep_ctx: the OUT stream's endpoint.
+ * @frame: the interval's frame.
+ *
+ * A request hook that gives no span gives an empty interval: it goes out as
+ * a zero-length packet, as other hosts send it (AROS's pcixhci, denebusb),
+ * so the stream keeps its timing and the done hook hears of the interval.
+ * The pass ends with it: asking again at once would get the same answer.
+ * Its completion asks the class again, as every TD's does: with nothing else
+ * in flight nothing else would, and the stream stayed silent until the next
+ * START.  A class that keeps answering empty costs an interrupt an interval.
+ */
+static void rt_queue_empty_out(struct ep_context *ep_ctx, u16 frame)
+{
+    s8 ret = xhci_ring_enqueue_rt_td(ep_ctx->udev, ep_ctx->ep_index, NULL, 0, frame, DIRECTION_OUT, FALSE,
+                                     TRUE /* RT ISO defers doorbell to per-run giveback */);
+    if (ret != ERR_NO_ERROR)
+    {
+        Kprintf("RT ISO empty TD failed %ld\n", (LONG)ret);
+        return;
+    }
+    ep_ctx->rt->next_uframe = (u16)(((u32)ep_ctx->rt->next_uframe + ep_ctx->rt_uframes_per_esit) & RT_ISO_UF_MASK);
 }
 
 static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
@@ -827,6 +993,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         if (!rt_buffer_req.data || rt_buffer_req.length == 0)
         {
             KprintfT("RT ISO hook provided no buffer/length\n");
+            rt_queue_empty_out(ep_ctx, frame);
             break;
         }
 
@@ -921,21 +1088,71 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
     xhci_ring_giveback(ep_ctx->udev, ep_ctx);
 }
 
-static void xhci_ep_notify_rt_iso_stopped(struct ep_context *ep_ctx)
+/**
+ * xhci_ep_rt_iso_stopped() - A stream with nothing left in flight has stopped.
+ * @ep_ctx: the stream's endpoint.
+ *
+ * Nothing of the run is kept for the next START: the IN staging slab goes (a
+ * START builds its own, and one built over it would leak it), and so do the
+ * OUT pipeline's byte count and the span a class was filling, which TDs
+ * dropped on the way out would leave behind.  Then the client's STOP is
+ * answered.
+ */
+static void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
 {
-    if (!ep_ctx || !ep_ctx->rt)
-        return;
     struct ExecBase *SysBase = ep_ctx->sysBase;
+    struct USBIORequest *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
 
-    struct USBIORequest *stop_req = ep_ctx->rt->stop_pending;
-
+    xhci_ep_set_rt_stopped(ep_ctx);
     if (!stop_req)
         return;
 
-    ep_ctx->rt->stop_pending = NULL;
-
     stop_req->req.io_Error = ERR_NO_ERROR;
     ReplyMsg((struct Message *)stop_req);
+}
+
+/**
+ * xhci_ep_rt_iso_ring_empty() - A stopping stream's ring ran empty.
+ * @ep_ctx: the stream's endpoint, in RT_ISO_STOPPING.
+ *
+ * The controller reports the ring empty (Ring Underrun or Overrun, xHCI
+ * 4.10.3.1).  With nothing left on the list the stop is done.  A TD that is
+ * left owes an event, and it is one of two kinds: queued after the ring ran
+ * empty, with this event already on its way, so the controller serves it now;
+ * or missed without an event (xHCI 4.10.3.2), so nothing will ever name it.
+ * The event does not tell them apart: a controller older than xHCI 1.1 names
+ * no TRB in it.  Giving back a TD the controller still serves would free its
+ * IN buffer while the controller writes into it.  So the endpoint is stopped
+ * first (xhci_ep_request_stop()); its Stop Endpoint completion gives up what
+ * is left (xhci_ep_rt_iso_give_up()), and the Set TR Dequeue after it ends
+ * the stop (xhci_ep_rt_iso_ring_moved()).
+ */
+void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx)
+{
+    if (xhci_td_is_empty(ep_ctx->active_tds))
+        xhci_ep_rt_iso_stopped(ep_ctx);
+    else
+        xhci_ep_request_stop(ep_ctx);
+}
+
+BOOL xhci_ep_has_rt_iso(struct ep_context *ep_ctx)
+{
+    return ep_ctx->rt != NULL;
+}
+
+BOOL xhci_ep_rt_iso_stop_pending(struct ep_context *ep_ctx)
+{
+    return ep_ctx->rt && ep_ctx->rt->stop_pending;
+}
+
+void xhci_ep_rt_iso_give_up(struct ep_context *ep_ctx)
+{
+    xhci_td_fail_all(ep_ctx->active_tds, IOERR_ABORTED);
+}
+
+void xhci_ep_rt_iso_ring_moved(struct ep_context *ep_ctx)
+{
+    xhci_ep_rt_iso_stopped(ep_ctx);
 }
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
@@ -943,10 +1160,7 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
     if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
     {
         if (xhci_td_is_empty(ep_ctx->active_tds))
-        {
-            xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-            xhci_ep_notify_rt_iso_stopped(ep_ctx);
-        }
+            xhci_ep_rt_iso_stopped(ep_ctx);
         return;
     }
 
@@ -1014,7 +1228,11 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
 
 s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIORequest *req)
 {
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
+    /* stopped already for the command that drops the endpoint, but not ended:
+     * the answer to that command ends the stream, and this STOP with it */
+    const BOOL dropping = ep_ctx->state == USB_DEV_EP_STATE_DROPPING && !xhci_td_is_empty(ep_ctx->active_tds);
+
+    if (!ep_ctx->rt || (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING && !dropping))
     {
         Kprintf("EP not in RT_ISO_RUNNING\n");
         return ERR_HCI_ERROR;
@@ -1033,12 +1251,11 @@ s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIORequest *req)
     }
 
     ep_ctx->rt->stop_pending = req;
+    if (dropping)
+        return ERR_NO_ERROR;
 
     if (xhci_td_is_empty(ep_ctx->active_tds))
-    {
-        xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-        xhci_ep_notify_rt_iso_stopped(ep_ctx);
-    }
+        xhci_ep_rt_iso_stopped(ep_ctx);
     else
     {
         KprintfT("RT ISO stopping addr=%lu ep=%lu inflight_tds=%lu inflight_bytes=%lu\n",

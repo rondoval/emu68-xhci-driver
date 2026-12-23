@@ -31,6 +31,7 @@ struct xhci_td_completion
 	u16 rt_frame;
 	u16 rt_dir;               /* DIRECTION_IN / DIRECTION_OUT */
 	u32 act_len;
+	BOOL passed;              /* rt: a TD no event named, which the controller went past */
 };
 
 void xhci_td_slab_init(struct xhci_ctrl *ctrl);
@@ -66,7 +67,9 @@ BOOL xhci_td_add_rt(TransferDescriptorList *td_list,
 
 /* Complete the TD containing trb_addr with an exact transferred length, or -
  * for a short packet on a non-final TRB - record the length and keep the TD
- * until its final-TRB event (*deferred = TRUE, returns FALSE). */
+ * until its final-TRB event (*deferred = TRUE, returns FALSE).  On an RT ISO
+ * list the TDs ahead of the named one come out first, one a call, with
+ * out->passed set: the caller calls again until it has the named TD. */
 BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_addr,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);

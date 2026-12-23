@@ -62,6 +62,8 @@ struct xhci_slot_ctx
 #define LAST_CTX_TO_EP_NUM(p) (((p) >> 27) - 1)
 #define SLOT_FLAG BIT(0)
 #define EP0_FLAG BIT(1)
+/* Add or drop flag of the endpoint context at @ep_index (its DCI is index + 1) */
+#define EP_FLAG(ep_index) BIT((ep_index) + 1)
 
 /* dev_info2 bitmasks */
 /* Max Exit Latency (µs) - worst case time to wake up all links in dev path */
@@ -222,10 +224,14 @@ struct xhci_container_ctx *xhci_alloc_container_ctx(struct xhci_ctrl *ctrl, u32 
 void xhci_free_container_ctx(struct xhci_ctrl *ctrl, struct xhci_container_ctx *ctx);
 
 u32 xhci_get_hardware_address(struct usb_device *udev);
+u32 xhci_get_hardware_slot_state(struct usb_device *udev);
 u32 xhci_read_hw_ep_state(struct usb_device *udev, u8 ep_index);
 u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
 
+struct usb_device *xhci_tt_hub(struct usb_device *udev, u8 *tt_port);
+BOOL xhci_hub_multi_tt_enabled(struct usb_device *hub);
 void xhci_setup_addressable_virt_dev(struct usb_device *udev);
+void xhci_setup_default_virt_dev(struct usb_device *udev);
 
 /* Walk the device tree to the root-hub port this device hangs off. */
 u32 xhci_find_root_port(struct usb_device *udev);
@@ -236,8 +242,13 @@ void xhci_evaluate_mel(struct usb_device *udev);
 
 void xhci_update_maxpacket(struct usb_device *udev, u16 max_packet_size);
 void xhci_ep0_commit_max_packet(struct usb_device *udev);
-s8 xhci_set_configuration(struct usb_device *udev, u32 config_value);
-s8 xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting);
+s8 xhci_set_configuration(struct usb_device *udev, u8 config_value, struct USBIORequest *req);
+BOOL xhci_set_interface(struct usb_device *udev, u8 iface_number, u8 alt_setting, struct USBIORequest *req);
+/* The endpoint switch in flight (udev->ep_switch): its Configure
+ * Endpoint succeeded, the request is being answered, the device goes away. */
+BOOL xhci_ep_switch_configured(struct usb_device *udev, struct USBIORequest *req);
+BOOL xhci_ep_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 *err);
+void xhci_ep_switch_forget(struct usb_device *udev);
 
 /* Context dumps are debug-only; compiled out (calls included) without DEBUG. */
 #ifdef DEBUG

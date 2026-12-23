@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **5.11 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **5.6 renames the driver to `xhci-legacy.device`.**  The 6.x line keeps
   `xhci.device`, so the two can be installed side by side.  To use 5.6 with
   Poseidon 4.x, select `xhci-legacy.device` in Trident and save; the old
@@ -22,6 +25,76 @@ Configuration-relevant changes across all releases, newest first:
   is now the onboard OTG port; unit 1 is now the VL805.  Update your USB
   stack configuration accordingly.
 
+
+# Release notes — xhci-legacy.device 5.11
+
+Changes since v5.10.
+
+---
+
+## Bug fixes
+
+- **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the
+  Amiga was restarted. It happened now and then when the device was pulled while in use: the
+  hub's translator for slow devices locked up, and the controller waited for it forever. The
+  driver now resets the translator; the other devices may pause for a second or so.
+- **After a device did not answer when it was plugged in, the next attempts could fail too.** When
+  the driver gave up on one command it could lose the one after it, and then waited 5 seconds for
+  that. A controller that does not confirm the giving up no longer blocks USB for good either.
+- **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
+  error.** The request that clears a failed transfer out of the hub went out late, and on hubs
+  with a single translator it could name the wrong port.
+- **Recording from a USB audio device no longer loses memory each time it starts again.** A
+  program that stopped recording and started it again without closing its audio lost the
+  buffers of the take before: about 42 KB of Fast RAM each time on a UMC204HD, until the Amiga
+  was restarted.
+- **Opening a USB audio or video stream again lost memory each time**: about 14 KB for each
+  recording started on a UMC204HD, until the Amiga was restarted or the driver closed. When a
+  program switched a device to another setting, the driver kept the endpoints of the setting it
+  left.
+- **A USB device lost memory each time the USB stack switched it to another configuration**, as
+  it does when it starts some network adapters, until the Amiga was restarted or the driver
+  closed. The driver kept the endpoints of the configuration the device left, and told the
+  controller to add the new ones without removing the old.
+- **Each USB device lost about 63 KB of memory for each of its configurations every time it was
+  plugged in**, until the Amiga was restarted or the driver closed. The USB stack reads the
+  first bytes of a configuration's description before the whole of it, and the driver set aside
+  room for all of it before it looked at how much had come.
+- **A USB 3 device that starts streaming no longer keeps power-saving settings that do not suit
+  the stream.** The driver set up a USB 3 device's link power saving once, for its first
+  configuration. When a program then switched the device to a setting that streams audio or
+  video, its link could still enter power-saving states that take longer to leave than the
+  stream allows between packets, which USB 3 does not permit.
+- **USB could stop until the Amiga was restarted.** When the driver looked for the
+  controller's news and found none yet, the controller sent no further interrupt, and nothing
+  else made the driver look again.
+- **A program recording from a USB audio device could hang for good when it stopped.** When
+  a program switched the device to another rate or format, the driver confirmed the switch
+  before the controller had taken it, and a recording started at once never ran: its stop
+  then waited forever. Seen with a UMC204HD, recording while playing.
+- **Stopping a USB audio stream could wait forever on a busy Amiga.** The controller may skip
+  part of a stream without reporting it when the driver falls behind, and the stop waited for
+  news of that part that never came.
+- **A USB recording could hang when it stopped, depending on where its buffers landed in
+  memory.** When a buffer for incoming audio or video crossed a 64 KB boundary and the device
+  sent less than it held, the controller reported nothing for that transfer: it never completed,
+  the packet was lost, and stopping the recording waited for it forever.
+- **The Behringer UMC204HD behind a hub was not recognised once the driver had been closed
+  and opened again**, a replug included ("packet crc error" in the USB log). The driver gave a
+  new device its address and asked it something at once, before the device was ready. It now
+  asks first and gives the address after, in the order Neptune uses, which leaves the device
+  its settling time.
+- **Closing the driver gave back none of its memory.** Each close, such as switching to
+  another USB driver, left the controller's memory allocated until the Amiga was restarted.
+
+---
+
+## Requirements
+
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
+  driver archive. With an older `bcmpcie.library` alone the driver does not start.
+
+---
 
 # Release notes — xhci-legacy.device 5.10
 
