@@ -195,8 +195,13 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
         xhci_ring_consume_event(ctrl);
     }
 
-    if (activity)
-        xhci_ring_ack_events(ctrl);
+    /* Written after every pass, whether it found events or not.  The
+     * interrupt that started it set Event Handler Busy, the controller raises
+     * no other while that is set, and only this write clears it (xHCI 4.17.2,
+     * 5.5.2.3.3).  A pass can find nothing - an event the controller has just
+     * posted may not be visible yet - and EHB then stayed set until the next
+     * tick found events: up to 100 ms without interrupts. */
+    xhci_ring_ack_events(ctrl);
 
     return activity;
 }
@@ -364,9 +369,12 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * any other.  Two things differ.  The endpoint's state is not this
      * handler's to change then.  And the "stopped" event of the Stop Endpoint
      * itself names a TD that is still queued: what becomes of that one is
-     * for the recovery to decide. */
+     * for the recovery to decide.  So is what an iso ring that ran empty
+     * left behind: the TRB such an event names (xHCI 4.10.3.1) can be the
+     * first of a TD the controller went on to serve. */
     const BOOL recovering = xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RECOVERING;
-    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT))
+    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT ||
+                       comp == COMP_UNDERRUN || comp == COMP_OVERRUN))
         return;
 
 #ifdef DEBUG_CONTEXT

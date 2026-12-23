@@ -219,23 +219,28 @@ s8 xhci_ep_rt_iso_rem_handler(struct ep_context *ep_ctx, struct USBIsoHooks *hoo
     }
     struct ExecBase *SysBase = ep_ctx->sysBase;
 
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_STOPPED)
-    {
-        Kprintf("EP not in RT_ISO_STOPPED/IDLE state. Current state: %lu\n", (ULONG)ep_ctx->state);
-        return UHIOERR_HOSTERROR;
-    }
-
     if (!ep_ctx->rt || hooks != ep_ctx->rt->hooks)
     {
         Kprintf("Mismatched RT ISO handler removal request\n");
         return UHIOERR_BADPARAMS;
     }
 
+    /* Refused only while a TD or a STOP may still need the hooks: the client
+     * frees them after this call whatever the answer.  So an endpoint that
+     * failed, or is about to be dropped, lets go of them too. */
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_RUNNING || ep_ctx->rt->stop_pending ||
+        !xhci_td_is_empty(ep_default_tds(ep_ctx)))
+    {
+        Kprintf("RT ISO stream not stopped. Current state: %lu\n", (ULONG)ep_ctx->state);
+        return UHIOERR_HOSTERROR;
+    }
+
     xhci_ep_destroy_rt_staging_slab(ep_ctx);
     pool_free(ep_ctx->udev->controller->metaPool, ep_ctx->rt);
     ep_ctx->rt = NULL;
-    xhci_ep_set_idle(ep_ctx);
-    KprintfT("Successfully removed ISO handler (state reset to IDLE)\n");
+    if (ep_ctx->state == USB_DEV_EP_STATE_RT_ISO_STOPPED)
+        xhci_ep_set_idle(ep_ctx);
+    KprintfT("Successfully removed ISO handler\n");
     return UHIOERR_NO_ERROR;
 }
 
@@ -398,6 +403,36 @@ static void rt_advance(struct ep_context *ep_ctx, u32 bytes)
     ep_ctx->rt->inflight_bytes += bytes;
 }
 
+/**
+ * rt_queue_empty_out() - Send an interval the class had nothing for.
+ * @ep_ctx: the OUT stream's endpoint.
+ * @far: the pass is far ahead (rt_pass_is_far()).
+ *
+ * A request hook that gives no span gives an empty interval: it goes out as
+ * a zero-length packet, as other hosts send it (AROS's pcixhci, denebusb),
+ * so the stream keeps its timing and the done hook hears of the interval.
+ * The pass ends with it: asking again at once would get the same answer.
+ * The TD interrupts, so the class is asked again once it has gone: with
+ * nothing else in flight nothing else would ask, and the stream stayed
+ * silent until the next START.  A class that keeps answering empty costs an
+ * interrupt an interval.
+ */
+static void rt_queue_empty_out(struct ep_context *ep_ctx, BOOL far)
+{
+    const struct xhci_rt_td_desc desc = {
+        .frame = rt_pick_frame(ep_ctx, far), /* the hook may have run long */
+        .dir = XHCI_DIR_OUT,
+        .signal = XHCI_RT_INTERRUPT,
+    };
+    s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx, NULL, 0, &desc, far);
+    if (ret != UHIOERR_NO_ERROR)
+    {
+        Kprintf("RT ISO empty TD failed %ld\n", (LONG)ret);
+        return;
+    }
+    rt_advance(ep_ctx, 0);
+}
+
 static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
 {
     struct USBIsoHooks *hooks = ep_ctx->rt->hooks;
@@ -432,6 +467,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
         if (!rt_buffer_req.data || rt_buffer_req.length == 0)
         {
             KprintfT("RT ISO hook provided no buffer/length\n");
+            rt_queue_empty_out(ep_ctx, far);
             break;
         }
 
@@ -549,17 +585,23 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
     xhci_submit_giveback(ep_ctx->udev, ep_ctx);
 }
 
-static void xhci_ep_notify_rt_iso_stopped(struct ep_context *ep_ctx)
+/**
+ * xhci_ep_rt_iso_stopped() - A stream with nothing left in flight has stopped.
+ * @ep_ctx: the stream's endpoint.
+ *
+ * Nothing of the run is kept for the next START: the IN staging slab goes (a
+ * START builds its own, and one built over it would leak it), and so do the
+ * OUT pipeline's byte count and the span a class was filling, which TDs
+ * dropped on the way out would leave behind.  Then the client's STOP is
+ * answered.
+ */
+void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx)
 {
-    if (!ep_ctx || !ep_ctx->rt)
-        return;
+    struct xhci_xfer *stop_req = ep_ctx->rt ? ep_ctx->rt->stop_pending : NULL;
 
-    struct xhci_xfer *stop_req = ep_ctx->rt->stop_pending;
-
+    xhci_ep_set_rt_stopped(ep_ctx);
     if (!stop_req)
         return;
-
-    ep_ctx->rt->stop_pending = NULL;
 
     stop_req->error = UHIOERR_NO_ERROR;
     xhci_xfer_reply(stop_req); /* the STOP_STREAM shadow copies back to its client */
@@ -570,16 +612,27 @@ BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completi
     return xhci_td_take_sent_rt(ep_default_tds(ep_ctx), out);
 }
 
-/* The controller reports the ring empty while the stream is being stopped,
- * and the silent TDs it sent have been delivered (xhci_ep_rt_iso_take_sent).
- * A stop waits for the TDs in flight to complete - but a TD the controller
- * missed without an event only leaves the list when a later TD's event names
- * it, and after the last one there is no later TD.  Whatever is still
- * tracked now will never complete: drop it, which lets the stop finish. */
+/**
+ * xhci_ep_rt_iso_ring_empty() - A stopping stream's ring ran empty.
+ * @ep_ctx: the stream's endpoint, in RT_ISO_STOPPING.
+ *
+ * The silent TDs the controller sent before the ring ran empty have been
+ * delivered (xhci_ep_rt_iso_take_sent()).  With nothing left on the list the
+ * stop is done.  A TD that is left owes an event, and it is one of two kinds:
+ * queued after the ring ran empty, with this event already on its way, so the
+ * controller is serving it now; or missed without an event, so nothing will
+ * ever name it.  The event does not tell them apart: a controller older than
+ * xHCI 1.1 names no TRB in it (xHCI 4.10.3.1).  Dropping a TD the controller
+ * still serves would give its IN buffer back while the controller writes into
+ * it.  So the endpoint is stopped first (xhci_ep_request_stop()), and the
+ * recovery that follows retires what is left and ends the stop (ep_service()).
+ */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx)
 {
-    xhci_td_fail_all(ep_default_tds(ep_ctx), IOERR_ABORTED);
-    xhci_ep_schedule_rt_iso(ep_ctx); /* not running and nothing in flight: stopped */
+    if (xhci_td_is_empty(ep_default_tds(ep_ctx)))
+        xhci_ep_rt_iso_stopped(ep_ctx);
+    else
+        xhci_ep_request_stop(ep_ctx);
 }
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
@@ -587,10 +640,7 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
     if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
     {
         if (xhci_td_is_empty(ep_default_tds(ep_ctx)))
-        {
-            xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-            xhci_ep_notify_rt_iso_stopped(ep_ctx);
-        }
+            xhci_ep_rt_iso_stopped(ep_ctx);
         return;
     }
 
@@ -634,6 +684,7 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
     ep_ctx->rt->inflight_tds_target = (target_uframes + uframes_per_esit - 1U) / uframes_per_esit;
 
     ep_ctx->rt->in_irq_period = rt_irq_period(ep_ctx, ep_ctx->rt->inflight_tds_target * uframes_per_esit);
+    ep_ctx->rt->release_fired = FALSE;
     ep_ctx->rt->skipped_uframes = 0;
     ep_ctx->rt->late_refills = 0;
     Kprintf("RT ISO start slot %lu ep %lu: IST %lu uframes\n",
@@ -671,7 +722,12 @@ s8 xhci_ep_rt_iso_start(struct ep_context *ep_ctx)
 
 s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIsoHooks *hooks, struct xhci_xfer *stop_token)
 {
-    if (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING)
+    /* being stopped already, for a flush or for the command that drops the
+     * endpoint: what ends the stream then answers this STOP too */
+    const BOOL ending = (ep_ctx->want_flush || (ep_ctx->hold & EP_HOLD_DROP)) &&
+                        !xhci_td_is_empty(ep_default_tds(ep_ctx));
+
+    if (!ep_ctx->rt || (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING && !ending))
     {
         Kprintf("EP not in RT_ISO_RUNNING\n");
         return UHIOERR_HOSTERROR;
@@ -693,12 +749,11 @@ s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIsoHooks *hooks, str
     Kprintf("RT ISO stop slot %lu ep %lu: %lu microframes skipped in %lu late refills\n",
             (ULONG)ep_ctx->udev->slot_id, (ULONG)ep_ctx->ep_index,
             (ULONG)ep_ctx->rt->skipped_uframes, (ULONG)ep_ctx->rt->late_refills);
+    if (ending)
+        return UHIOERR_NO_ERROR;
 
     if (xhci_td_is_empty(ep_default_tds(ep_ctx)))
-    {
-        xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RT_ISO_STOPPED);
-        xhci_ep_notify_rt_iso_stopped(ep_ctx);
-    }
+        xhci_ep_rt_iso_stopped(ep_ctx);
     else
     {
         KprintfT("RT ISO stopping slot=%lu ep=%lu inflight_tds=%lu inflight_bytes=%lu\n",

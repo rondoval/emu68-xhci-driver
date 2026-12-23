@@ -48,6 +48,8 @@ struct pending_command
     trb_type type;            /* command type */
     BOOL deadline_active;
     u32 deadline_us;
+    BOOL tt_reset_tried;      /* a Stop Endpoint: see xhci_unblock_stop_endpoint() */
+    u32 tt_reset_us;          /* while !tt_reset_tried: when the translator is reset */
 };
 
 static const command_handler command_handlers[];
@@ -116,8 +118,10 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
         return;
 
     struct pending_command *cmd = (struct pending_command *)head;
-    cmd->deadline_us = get_time() + CMD_TIMEOUT_MS * 1000UL;
+    const u32 now = get_time();
+    cmd->deadline_us = now + CMD_TIMEOUT_MS * 1000UL;
     cmd->deadline_active = TRUE;
+    cmd->tt_reset_us = now + STOP_EP_TT_RESET_MS * 1000UL;
 }
 
 static void xhci_fail_timed_out_command(struct pending_command *cmd)
@@ -588,6 +592,28 @@ static void xhci_cmd_ring_stopped(struct xhci_ctrl *ctrl)
     }
 }
 
+/**
+ * xhci_unblock_stop_endpoint() - Help a Stop Endpoint that does not complete.
+ * @cmd: the command the controller is executing
+ * @now: get_time() of this tick
+ *
+ * The controller answers a Stop Endpoint only once the transaction in progress
+ * has ended, and works on no other command meanwhile.  For a low or full speed
+ * device the hub's transaction translator has to end it; one that has locked
+ * up (seen when a keyboard was pulled off its hub in use) never does, and the
+ * command ring stands still for every device on the controller, Command Abort
+ * included.  Resetting the translator ends the transaction, and the stop
+ * completes.  Once per command: if it does not help, the command times out.
+ */
+static void xhci_unblock_stop_endpoint(struct pending_command *cmd, u32 now)
+{
+    if (cmd->type != TRB_STOP_RING || cmd->tt_reset_tried || !time_deadline_passed(now, cmd->tt_reset_us))
+        return;
+
+    cmd->tt_reset_tried = TRUE;
+    xhci_udev_reset_tt(cmd->udev);
+}
+
 /* Command ring timeout handler
  * Called every UNIT_TASK_POLL_DELAY_MS ticks.
  *
@@ -628,8 +654,12 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     if (!cmd->deadline_active)
         return; /* abort already fired */
 
-    if (!time_deadline_passed(get_time(), cmd->deadline_us))
+    const u32 now = get_time();
+    if (!time_deadline_passed(now, cmd->deadline_us))
+    {
+        xhci_unblock_stop_endpoint(cmd, now);
         return; /* not timed out yet */
+    }
 
     Kprintf("Command timeout: type=%s trb_dma=%lx slot=%ld — asserting Command Abort (CA)\n",
             xhci_command_type_name(cmd->type),
@@ -664,12 +694,15 @@ void xhci_dispatch_command_event(struct xhci_ctrl *ctrl, union xhci_trb *event)
     /* COMP_CMD_STOP means the command ring has stopped after a CA abort.
      * The aborted command is handled by COMP_CMD_ABORT below; here the abort
      * ends and the ring restarts for the queued commands.  One that comes
-     * after the abort timed out finds the ring restarted already. */
+     * after the abort timed out needs the restart just the same: the attempt
+     * made at the timeout came to nothing if the controller was still at the
+     * command then, for CRCR takes no pointer while the ring runs.  Only if
+     * that attempt did succeed is the ring running now. */
     if (comp == COMP_CMD_STOP)
     {
-        if (!ctrl->cmd_abort_pending)
+        if (!ctrl->cmd_abort_pending && (xhci_readq(&ctrl->hcor->or_crcr) & CMD_RING_RUNNING))
         {
-            Kprintf("Command Ring Stopped after the abort timed out; ignored\n");
+            Kprintf("Command Ring Stopped after the abort timed out; running again already\n");
             return;
         }
         Kprintf("Command Ring Stopped; restarting\n");

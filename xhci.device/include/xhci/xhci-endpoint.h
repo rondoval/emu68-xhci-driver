@@ -16,11 +16,12 @@
  *
  * IDLE and RECEIVING: the controller may work on the rings (nothing queued /
  * TDs queued).  RECOVERING and PARKED: it does not - a command that stops,
- * resets or re-arms the endpoint is in flight, or the rings are stopped and
- * something holds the endpoint (EP_HOLD_*: its port is suspended, or after a
- * halt the device's endpoint or the hub's TT buffer is not cleared yet).  In
- * both, new transfers wait in the pending queue and the TDs on the rings stay
- * where they are.
+ * resets or re-arms the endpoint is in flight, or the rings are stopped or
+ * empty and something holds the endpoint (EP_HOLD_*: its port is suspended,
+ * after a halt the device's endpoint or the hub's TT buffer is not cleared
+ * yet, or a command that drops the endpoint is in flight).  In both, new
+ * transfers wait in the pending queue and the TDs on the rings stay where they
+ * are.
  */
 enum ep_state
 {
@@ -159,8 +160,9 @@ void xhci_ep_abort_cookie(struct ep_context *ep_ctx, APTR cookie);
  * their NAK deadline, and let an endpoint run on that has waited too long for
  * a halt to be cleared. */
 void xhci_ep_check_timeouts(struct ep_context *ep_ctx);
-/* CMD_FLUSH: give up every TD on the rings (IOERR_ABORTED).  The pending
- * queue is the caller's: xhci_ep_flush(). */
+/* CMD_FLUSH, and a stopping RT ISO stream with a TD left: stop the endpoint
+ * and give up every TD on the rings (IOERR_ABORTED).  The pending queue is the
+ * caller's: xhci_ep_flush(). */
 void xhci_ep_request_stop(struct ep_context *ep_ctx);
 /* The device is being torn down: nothing new reaches the rings from here on;
  * what is on them is answered when the context goes. */
@@ -170,6 +172,11 @@ void xhci_ep_quiesce(struct ep_context *ep_ctx);
  * The TDs stay on the rings and run on after xhci_ep_resume(). */
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
+/* A Configure Endpoint that drops the endpoint: request_drop goes right before
+ * it on the command ring, drop_done once it is answered - unless it succeeded
+ * and the context is destroyed. */
+void xhci_ep_request_drop(struct ep_context *ep_ctx);
+void xhci_ep_drop_done(struct ep_context *ep_ctx, BOOL timed_out);
 /* A successful EP0 transfer: if it was a CLEAR_FEATURE(ENDPOINT_HALT), release
  * what a halted target endpoint kept, or make the xHC's data toggle for a
  * healthy one follow the device's.  TRUE = req was handed to a Configure
@@ -222,7 +229,8 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
  * oldest TD if the controller sent it without an event, one a call (see
  * xhci_td_take_sent_rt()).  FALSE when there is none left to take. */
 BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completion *out);
-/* A ring underrun / overrun event arrived for a stream that is being stopped. */
+/* A ring underrun / overrun event arrived for a stream that is being stopped:
+ * the stop ends, or the endpoint is stopped first when a TD is left. */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
 
 /* Free a staging IN buffer back to the endpoint's per-endpoint slab. */

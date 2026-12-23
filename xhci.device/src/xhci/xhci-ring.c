@@ -126,6 +126,7 @@ static void xhci_initialize_ring_info(struct xhci_ring *ring)
 	ring->enq_seg = ring->first_seg;
 	ring->dequeue = ring->enqueue;
 	ring->deq_seg = ring->first_seg;
+	ring->deq_erst_index = 0;
 
 	/*
 	 * The ring is initialized to 0. The producer must write 1 to the
@@ -419,6 +420,11 @@ inline static void inc_deq(struct xhci_ring *ring)
 				last_trb_on_last_seg(ring, ring->deq_seg, ring->dequeue))
 			{
 				ring->cycle_state = (ring->cycle_state ? 0 : 1);
+				ring->deq_erst_index = 0;
+			}
+			else if (ring->is_event_ring)
+			{
+				ring->deq_erst_index++;
 			}
 			ring->deq_seg = ring->deq_seg->next;
 			ring->dequeue = ring->deq_seg->trbs;
@@ -463,11 +469,22 @@ void xhci_ring_consume_event(struct xhci_ctrl *ctrl)
 	inc_deq(ctrl->event_ring);
 }
 
-/* Write ERDP (+EHB clear) once for a whole drain — one MMIO pair instead of
- * one per event. */
+/**
+ * xhci_ring_ack_events() - Tell the controller how far the event ring is read.
+ * @ctrl: host controller.
+ *
+ * Writes ERDP, which clears Event Handler Busy, once for a whole drain: one
+ * MMIO pair instead of one per event.  Its DESI field names the ERST entry
+ * the dequeue pointer is in, as software must write it: a controller may
+ * leave out its check for a full event ring while it posts into another
+ * segment than that one (xHCI 5.5.2.3.3).
+ */
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 {
-	xhci_intr_ack_events(ctrl->ir_set, (dma_addr_t)ctrl->event_ring->dequeue);
+	const struct xhci_ring *ring = ctrl->event_ring;
+
+	xhci_intr_ack_events(ctrl->ir_set,
+						 (dma_addr_t)ring->dequeue | (ring->deq_erst_index & ERST_DESI_MASK));
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the

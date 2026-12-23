@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **6.9 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **6.x requires [Neptune](https://github.com/rondoval/neptune-usb-stack) 6.x**, whose
   context HCD interface is the only one this line implements.  Neptune is an
   incompatible fork of the Poseidon USB stack; its 6.0–6.2 releases were
@@ -20,6 +23,42 @@ Configuration-relevant changes across all releases, newest first:
   is now the onboard OTG port; unit 1 is now the VL805.  Update your USB
   stack configuration accordingly.
 
+
+# Release notes — xhci.device 6.9
+
+Changes since v6.8.
+
+---
+
+## Bug fixes
+
+- **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the
+  Amiga was restarted. It happened now and then when the device was pulled while in use: the
+  hub's translator for slow devices locked up, and the controller waited for it forever. The
+  driver now resets the translator; the other devices may pause for a second or so.
+- **After a USB controller has been stuck, the other devices go on sooner.** If it answered
+  after the driver had given up on a command, USB could stand still for another 5 seconds.
+- **Recording from a USB audio device no longer loses memory each time it starts again.** A
+  program that stopped recording and started it again without closing its audio lost the
+  buffers of the take before: about 44 KB of Fast RAM each time on a UMC204HD, until the Amiga
+  was restarted.
+- **USB no longer stands still for up to a tenth of a second now and then.** When the driver
+  looked for the controller's news and found none yet, the controller sent no further
+  interrupt until the driver's next periodic look.
+- **A USB device switched to another of its configurations no longer keeps the endpoints of
+  the one before** (with Neptune 6.6). Neptune USB switches a device to its next
+  configuration when no class takes the first. The controller kept the old configuration's
+  endpoints, and the USB bandwidth set aside for them, which other devices on the same
+  controller then could not use.
+
+---
+
+## Requirements
+
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
+  driver archive. With an older `bcmpcie.library` alone the driver does not start.
+
+---
 
 # Release notes — xhci.device 6.8
 

@@ -257,12 +257,13 @@ void xhci_evaluate_mel(struct usb_device *udev, struct xhci_xfer *req);
 BOOL xhci_update_maxpacket(struct usb_device *udev, u16 max_packet_size, struct xhci_xfer *req);
 
 /* Context-ABI (NSCMD_USB_*) entry points — input contexts built from the
- * stack-supplied endpoint list, no descriptor model involved. */
+ * stack-supplied endpoint list, no descriptor model involved.  With replace
+ * (UHCD_CEF_REPLACE) every endpoint the device has is dropped as well. */
 struct UhcdEndpointDesc;
 s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
                                       const struct UhcdEndpointDesc *add, u16 num_add,
                                       const u8 *drop_addresses, u16 num_drop,
-                                      struct xhci_xfer *req);
+                                      BOOL replace, struct xhci_xfer *req);
 void xhci_deconfigure(struct usb_device *udev, struct xhci_xfer *req);
 void xhci_apply_hub_update(struct usb_device *udev, struct xhci_xfer *req);
 

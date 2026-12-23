@@ -39,6 +39,9 @@ struct xhci_ring
 	struct xhci_segment *enq_seg;
 	union xhci_trb *dequeue;
 	struct xhci_segment *deq_seg;
+	/* Event ring only: the ERST entry of deq_seg, ERDP's DESI field.  The
+	 * segments are the ERST's entries, in order. */
+	u8 deq_erst_index;
 	/*
 	 * Write the cycle state into the TRB cycle field to give ownership of
 	 * the TRB to the host controller (if we are the producer), or to check
