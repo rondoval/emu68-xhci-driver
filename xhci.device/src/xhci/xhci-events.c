@@ -73,7 +73,8 @@ static const ep_state_handler ep_state_dispatch[] = {
     [USB_DEV_EP_STATE_RT_ISO_STOPPED] = NULL,
     [USB_DEV_EP_STATE_RT_ISO_RUNNING] = ep_handle_receiving_generic,
     [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic,
-    [USB_DEV_EP_STATE_SETTLING] = NULL};
+    [USB_DEV_EP_STATE_SETTLING] = NULL,
+    [USB_DEV_EP_STATE_DROPPING] = ep_handle_suspended};
 
 /* Endpoint event dispatcher
  * Called when a Transfer Event TRB is received
@@ -423,8 +424,9 @@ static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_com
     xhci_ep_schedule_rt_iso(ep_ctx);
 }
 
-/* Stop Endpoint completions ahead of a port suspend (U3): the TD stays queued
- * on the ring for the resume - drop the event quietly. */
+/* The event of a Stop Endpoint ahead of a port suspend (U3) or of the command
+ * that drops the endpoint: the TD stays queued on the ring for what comes
+ * after - drop the event quietly. */
 static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event)
 {
 #ifndef DEBUG
@@ -436,7 +438,7 @@ static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_c
 
     if (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT)
     {
-        KprintfT("addr %lu EP %lu stopped for suspend (comp=%lu)\n",
+        KprintfT("addr %lu EP %lu stopped, its TDs kept (comp=%lu)\n",
                  (ULONG)udev->virtual_address,
                  (ULONG)xhci_ep_get_ep_index(ep_ctx), (ULONG)comp);
         return;

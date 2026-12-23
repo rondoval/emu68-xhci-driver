@@ -118,6 +118,26 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
     cmd->tt_reset_us = now + TT_RESET_AFTER_MS * 1000UL;
 }
 
+/**
+ * command_endpoint() - The endpoint a finished endpoint command goes on with.
+ * @cmd: a Stop Endpoint, Reset Endpoint or Set TR Dequeue
+ *
+ * Return: the endpoint.  NULL when the command has no next step: its endpoint
+ * is gone (logged), or the controller is about to lose it
+ * (xhci_ep_set_dropping()).
+ */
+static struct ep_context *command_endpoint(const struct pending_command *cmd)
+{
+    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, cmd->ep_index);
+    if (!ep_ctx)
+    {
+        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)cmd->ep_index);
+        return NULL;
+    }
+
+    return (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_DROPPING) ? NULL : ep_ctx;
+}
+
 static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_command *cmd)
 {
     if (!cmd)
@@ -150,7 +170,7 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
     case TRB_SET_DEQ:
         if (cmd->udev)
         {
-            struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, cmd->ep_index);
+            struct ep_context *ep_ctx = command_endpoint(cmd);
             if (ep_ctx)
                 xhci_ep_set_failed(ep_ctx);
         }
@@ -182,6 +202,15 @@ static void xhci_fail_timed_out_command(struct xhci_ctrl *ctrl, struct pending_c
 static void xhci_queue_command(struct xhci_ctrl *ctrl, dma_addr_t addr, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags, struct USBIORequest *req, struct usb_device *udev)
 {
     struct ExecBase *SysBase = ctrl->sysBase;
+
+    /* It would complete after the Disable Slot, which frees the device. */
+    if (udev && cmd != TRB_DISABLE_SLOT && xhci_udev_going_away(udev))
+    {
+        KprintfT("addr %lu is going away: no %s\n", (ULONG)udev->virtual_address, xhci_command_type_name(cmd));
+        if (req)
+            xhci_udev_io_reply_failed(ctrl, req, ERR_HCI_ERROR);
+        return;
+    }
 
     /* The pending entry before the TRB: a command on the ring without one
      * would complete with no handler.  A command that cannot be queued
@@ -242,12 +271,9 @@ static void handle_reset_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd,
     const u32 slot_id = cmd->udev->slot_id;
     const u8 ep_index = cmd->ep_index;
 
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (TRB_TO_SLOT_ID(flags) != slot_id)
     {
@@ -281,12 +307,9 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
     u32 slot_id = cmd->udev->slot_id;
     u8 ep_index = cmd->ep_index;
     xhci_comp_code comp = GET_COMP_CODE(le32(event->event_cmd.status));
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (TRB_TO_SLOT_ID(flags) != slot_id || comp != COMP_SUCCESS)
     {
@@ -326,8 +349,8 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
         }
     }
 
-    /* the ring of a stream being stopped is empty again: the stop is done */
-    if (xhci_ep_rt_iso_stop_pending(ep_ctx))
+    /* the ring of a stream is empty again: the stream has stopped */
+    if (xhci_ep_has_rt_iso(ep_ctx))
     {
         xhci_ep_rt_iso_ring_moved(ep_ctx);
         return;
@@ -352,12 +375,9 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
     xhci_comp_code comp = GET_COMP_CODE(le32(event->event_cmd.status));
     u32 slot_id = cmd->udev->slot_id;
     u8 ep_index = cmd->ep_index;
-    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(cmd->udev, ep_index);
+    struct ep_context *ep_ctx = command_endpoint(cmd);
     if (!ep_ctx)
-    {
-        Kprintf("No ep context for addr %lu ep %lu\n", (ULONG)cmd->udev->virtual_address, (ULONG)ep_index);
         return;
-    }
 
     if (type != TRB_COMPLETION || TRB_TO_SLOT_ID(flags) != slot_id)
     {
@@ -490,8 +510,9 @@ static void handle_config_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd
     /* Configure Endpoint takes the slot to Configured, or back to Addressed
      * when it leaves no endpoint but EP0 (xHCI 4.6.6); Evaluate Context leaves
      * the slot state as it was (xHCI 4.6.7): an EP0 packet size evaluated
-     * while the slot is in the Default state still awaits its SET_ADDRESS. */
-    if (cmd->type == TRB_CONFIG_EP)
+     * while the slot is in the Default state still awaits its SET_ADDRESS.
+     * A device that went away meanwhile stays marked so. */
+    if (cmd->type == TRB_CONFIG_EP && !xhci_udev_going_away(cmd->udev))
         cmd->udev->slot_state = (xhci_get_hardware_slot_state(cmd->udev) == SLOT_STATE_ADDRESSED)
                                     ? USB_DEV_SLOT_STATE_ADDRESSED
                                     : USB_DEV_SLOT_STATE_CONFIGURED;
@@ -625,15 +646,13 @@ static void handle_address_device(struct xhci_ctrl *ctrl, struct pending_command
     }
 
     /* With TRB_BSR the slot is now in the Default state, the device still at
-     * address 0; without, it is Addressed (xHCI 4.6.5). */
-    if (xhci_get_hardware_slot_state(cmd->udev) == SLOT_STATE_DEFAULT)
-        cmd->udev->slot_state = USB_DEV_SLOT_STATE_DEFAULT;
-    else
-    {
-        cmd->udev->slot_state = USB_DEV_SLOT_STATE_ADDRESSED;
-        /* the EP0 packet size the command carried is the controller's now */
-        xhci_ep0_commit_max_packet(cmd->udev);
-    }
+     * address 0; without, it is Addressed (xHCI 4.6.5).  A device that went
+     * away meanwhile stays marked so. */
+    const BOOL addressed = xhci_get_hardware_slot_state(cmd->udev) != SLOT_STATE_DEFAULT;
+    if (!xhci_udev_going_away(cmd->udev))
+        cmd->udev->slot_state = addressed ? USB_DEV_SLOT_STATE_ADDRESSED : USB_DEV_SLOT_STATE_DEFAULT;
+    if (addressed)
+        xhci_ep0_commit_max_packet(cmd->udev); /* the size the command carried is the controller's now */
     cmd->udev->xhci_address = xhci_get_hardware_address(cmd->udev) & 0xffU;
     KprintfT("Slot %lu state %lu, xHCI address %lu (Virtual address %lu)\n",
              (ULONG)cmd->udev->slot_id, (ULONG)cmd->udev->slot_state, (ULONG)cmd->udev->xhci_address,
@@ -944,6 +963,10 @@ void xhci_reset_ep(struct usb_device *udev, u8 ep_index)
         return;
     }
 
+    /* about to be dropped, and its halt goes with it */
+    if (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_DROPPING)
+        return;
+
     xhci_ep_set_resetting(ep_ctx);
 
     if (xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_ERROR)
@@ -1042,9 +1065,13 @@ void xhci_disable_slot(struct usb_device *udev)
     struct xhci_ctrl *ctrl = udev->controller;
     for (u8 ep_index = 0; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ep_index++)
     {
+        /* those of a switch in flight too: its command may yet install them */
         struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+        struct ep_context *aside = udev->ep_switch.aside[ep_index];
         if (ep_ctx)
-            xhci_ep_set_aborting(ep_ctx);
+            xhci_ep_set_dropping(ep_ctx);
+        if (aside)
+            xhci_ep_set_dropping(aside);
     }
 
     if (udev->slot_state == USB_DEV_SLOT_STATE_DISABLED)
@@ -1133,7 +1160,7 @@ void xhci_address_device(struct usb_device *udev, struct USBIORequest *req)
      * slot for a fresh address attempt until DISABLE_SLOT completes and frees
      * the device context.
      */
-    if (udev->slot_id != 0 && udev->slot_state == USB_DEV_SLOT_STATE_DISABLED)
+    if (xhci_udev_going_away(udev))
     {
         Kprintf("Refusing Address Device while slot teardown is pending: slot=%lu addr=%lu\n",
                 (ULONG)udev->slot_id,

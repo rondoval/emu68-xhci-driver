@@ -820,10 +820,12 @@ static void xhci_compute_and_apply_mel(struct usb_device *udev)
  * request until the device has answered it:
  *
  * CONFIGURING: the command is in flight.  The device's settings are the new
- *   ones already, the old ones are kept in ep_switch.prev, and the contexts of
- *   the endpoints switched are set aside, not freed: if the command fails, the
- *   controller still uses them, and they come back with the old settings.
- *   Once it succeeds they are freed.
+ *   ones already, and the old ones are kept in ep_switch.prev.  The device
+ *   keeps the contexts of the endpoints dropped, stopped
+ *   (xhci_ep_request_drop()), and those made for the new ones wait in
+ *   ep_switch.aside.  If the command succeeds, the new ones take their places
+ *   and the old are freed; if it fails, the new are freed, the old settings
+ *   come back and the old endpoints go on (xhci_ep_drop_failed()).
  * SENT: the device has the request.  If it rejects it (a STALL, a timeout, an
  *   abort), the controller switches back to the settings the device kept
  *   (REVERTING), and the request is answered with the device's error once that
@@ -919,35 +921,16 @@ static u32 xhci_ep_switch_drop_mask(struct usb_device *udev, struct usb_interfac
 }
 
 /**
- * xhci_ep_switch_set_aside() - Take endpoint contexts out of the device.
+ * xhci_ep_switch_exchange_contexts() - Exchange the device's endpoint contexts
+ * with those set aside.
  * @udev: the device
- * @ep_mask: the endpoints the switch changes, as EP_FLAG()s
  *
- * The contexts wait in udev->ep_switch until the controller has decided.
+ * Of the endpoints in udev->ep_switch.ep_mask.  The first exchange of a switch
+ * empties the device's places for the new contexts, the second puts the old
+ * ones back until the controller has decided, and a third installs the new
+ * ones it has taken.
  */
-static void xhci_ep_switch_set_aside(struct usb_device *udev, u32 ep_mask)
-{
-    struct ep_switch *sw = &udev->ep_switch;
-
-    sw->ep_mask = ep_mask;
-    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
-    {
-        if (ep_mask & EP_FLAG(i))
-        {
-            sw->replaced[i] = udev->ep_context[i];
-            udev->ep_context[i] = NULL;
-        }
-    }
-}
-
-/**
- * xhci_ep_switch_restore() - Undo the switch on the driver's side.
- * @udev: the device; the controller kept the endpoints it had
- *
- * Frees the contexts made for the switch (IOERR_ABORTED for requests on them)
- * and puts back those set aside and the settings before the switch.
- */
-static void xhci_ep_switch_restore(struct usb_device *udev)
+static void xhci_ep_switch_exchange_contexts(struct usb_device *udev)
 {
     struct ep_switch *sw = &udev->ep_switch;
 
@@ -956,19 +939,15 @@ static void xhci_ep_switch_restore(struct usb_device *udev)
         if (!(sw->ep_mask & EP_FLAG(i)))
             continue;
 
-        struct ep_context *made = udev->ep_context[i];
-        udev->ep_context[i] = sw->replaced[i];
-        sw->replaced[i] = NULL;
-        if (made)
-            xhci_ep_free_context(made, IOERR_ABORTED);
+        struct ep_context *aside = sw->aside[i];
+        sw->aside[i] = udev->ep_context[i];
+        udev->ep_context[i] = aside;
     }
-    sw->ep_mask = 0;
-    xhci_settings_load(udev, &sw->prev);
 }
 
 /**
- * xhci_ep_switch_release() - Free the contexts the switch set aside.
- * @udev: the device; the controller has the new endpoints
+ * xhci_ep_switch_release() - Free the contexts set aside.
+ * @udev: the device; the controller uses none of them
  *
  * A request still on one of them is answered with IOERR_ABORTED.
  */
@@ -978,19 +957,40 @@ static void xhci_ep_switch_release(struct usb_device *udev)
 
     for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
     {
-        struct ep_context *old = sw->replaced[i];
-        sw->replaced[i] = NULL;
-        if (old)
-            xhci_ep_free_context(old, IOERR_ABORTED);
+        struct ep_context *ep_ctx = sw->aside[i];
+        sw->aside[i] = NULL;
+        if (ep_ctx)
+            xhci_ep_free_context(ep_ctx, IOERR_ABORTED);
     }
     sw->ep_mask = 0;
+}
+
+/**
+ * xhci_ep_switch_restore() - Undo the switch on the driver's side.
+ * @udev: the device; the controller kept the endpoints it had, and so did the
+ *        device
+ *
+ * Frees the contexts made for the switch, puts back the settings before it,
+ * and lets the endpoints that were to be dropped go on.
+ */
+static void xhci_ep_switch_restore(struct usb_device *udev)
+{
+    xhci_ep_switch_release(udev);
+    xhci_settings_load(udev, &udev->ep_switch.prev);
+
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
+    {
+        if (udev->ep_context[i])
+            xhci_ep_drop_failed(udev->ep_context[i]);
+    }
 }
 
 /**
  * xhci_ep_switch_end() - End the switch.
  * @udev: the device
  *
- * Link power management is set up again for the settings now in effect, and a
+ * Link power management is set up again for the settings now in effect (not on
+ * a device that went away, whose link is given up already), and a
  * SET_INTERFACE or SET_CONFIGURATION waiting on an idle EP0 goes next.
  */
 static void xhci_ep_switch_end(struct usb_device *udev)
@@ -998,7 +998,7 @@ static void xhci_ep_switch_end(struct usb_device *udev)
     udev->ep_switch.phase = EP_SWITCH_NONE;
     udev->ep_switch.req = NULL;
 
-    if (udev->active_config)
+    if (udev->active_config && !xhci_udev_going_away(udev))
         xhci_lpm_enable(udev);
     xhci_udev_restart_ep0(udev);
 }
@@ -1056,7 +1056,8 @@ static s8 xhci_ep_switch_start(struct usb_device *udev, struct usb_interface *if
     sw->iface = iface;
     /* adding an endpoint the controller has enabled, without dropping it, is
      * undefined (xHCI 4.6.6): one in both masks is dropped and added */
-    xhci_ep_switch_set_aside(udev, drop_mask | add_mask);
+    sw->ep_mask = drop_mask | add_mask;
+    xhci_ep_switch_exchange_contexts(udev);
 
     xhci_inval_cache(udev->out_ctx->bytes, udev->out_ctx->size);
     xhci_slot_copy(ctrl, udev->in_ctx, udev->out_ctx);
@@ -1066,6 +1067,7 @@ static s8 xhci_ep_switch_start(struct usb_device *udev, struct usb_interface *if
     xhci_endpoint_copy(ctrl, udev->in_ctx, udev->out_ctx, 0);
 
     s8 err = xhci_ep_switch_init_contexts(udev, iface);
+    xhci_ep_switch_exchange_contexts(udev);
     if (err != ERR_NO_ERROR)
     {
         Kprintf("addr %lu: no endpoint contexts for the switch (err=%ld)\n",
@@ -1087,6 +1089,14 @@ static s8 xhci_ep_switch_start(struct usb_device *udev, struct usb_interface *if
     if (phase == EP_SWITCH_CONFIGURING)
         xhci_lpm_off(udev);
     sw->phase = phase;
+
+    /* the endpoints dropped are stopped first, by commands right ahead of
+     * the one that drops them */
+    for (u8 i = 1; i < USB_MAX_ENDPOINT_CONTEXTS; ++i)
+    {
+        if ((drop_mask & EP_FLAG(i)) && udev->ep_context[i])
+            xhci_ep_request_drop(udev->ep_context[i]);
+    }
     xhci_configure_endpoints(udev, FALSE, req);
     return ERR_NO_ERROR;
 }
@@ -1131,6 +1141,7 @@ BOOL xhci_ep_switch_configured(struct usb_device *udev, struct USBIORequest *req
     if (sw->req != req)
         return TRUE;
 
+    xhci_ep_switch_exchange_contexts(udev);
     xhci_ep_switch_release(udev);
     if (sw->phase == EP_SWITCH_CONFIGURING)
     {
@@ -1194,8 +1205,8 @@ BOOL xhci_ep_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 
  * xhci_ep_switch_forget() - Drop the switch of a device that goes away.
  * @udev: the device
  *
- * Frees the contexts the switch set aside and forgets it, so that answering
- * its request switches nothing back.
+ * Frees the contexts made for the switch and forgets it, so that answering its
+ * request switches nothing back.
  */
 void xhci_ep_switch_forget(struct usb_device *udev)
 {

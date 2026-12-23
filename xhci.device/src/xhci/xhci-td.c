@@ -650,11 +650,10 @@ void xhci_td_fail_all(TransferDescriptorList *td_list, s8 io_Error)
  * @io: the request
  *
  * A request on the transfer ring is stopped there, and one in its endpoint's
- * queue (or that of the context an endpoint switch set aside) is taken off it;
- * both are answered with IOERR_ABORTED.  A request that a command, an
- * operation or a stopping stream holds is only marked: its holder answers it,
- * with IOERR_ABORTED instead of sending it.  An answered request is left
- * alone.
+ * queue is taken off it; both are answered with IOERR_ABORTED.  A request that
+ * a command, an operation or a stopping stream holds is only marked: its
+ * holder answers it, with IOERR_ABORTED instead of sending it.  An answered
+ * request is left alone.
  */
 void xhci_td_abort_req(struct USBIORequest *io)
 {
@@ -677,7 +676,7 @@ void xhci_td_abort_req(struct USBIORequest *io)
         xhci_ep_request_abort(ep_ctx, io);
     else if (io->req.io_Command == CMD_REQUEST_INTERRUPT && io->virtual_address == xhci_roothub_get_address(ctrl->root_hub))
         xhci_roothub_abort_int_request(ctrl->root_hub);
-    else if (xhci_ep_dequeue(ep_ctx, io) || xhci_ep_dequeue(udev->ep_switch.replaced[ep_index], io))
+    else if (xhci_ep_dequeue(ep_ctx, io))
         xhci_udev_io_reply_failed(ctrl, io, IOERR_ABORTED);
     else
     {

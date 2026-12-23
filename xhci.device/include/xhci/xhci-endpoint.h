@@ -16,7 +16,8 @@ enum ep_state
     USB_DEV_EP_STATE_RT_ISO_STOPPED,
     USB_DEV_EP_STATE_RT_ISO_RUNNING,
     USB_DEV_EP_STATE_RT_ISO_STOPPING,
-    USB_DEV_EP_STATE_SETTLING /* EP0 after the controller's SET_ADDRESS: requests wait (xhci_udev_settle_ep0) */
+    USB_DEV_EP_STATE_SETTLING, /* EP0 after the controller's SET_ADDRESS: requests wait (xhci_udev_settle_ep0) */
+    USB_DEV_EP_STATE_DROPPING /* the command that takes it from the controller is in flight (xhci_ep_set_dropping) */
 };
 
 struct usb_device;
@@ -49,6 +50,9 @@ void xhci_ep_request_stop(struct ep_context *ep_ctx);
 void xhci_ep_process_stop(struct ep_context *ep_ctx, dma_addr_t *deq_ptr);
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
+void xhci_ep_set_dropping(struct ep_context *ep_ctx);
+void xhci_ep_request_drop(struct ep_context *ep_ctx);
+void xhci_ep_drop_failed(struct ep_context *ep_ctx);
 
 /* Stack/driver clear-halt deduplication (see xhci_udev_send_ctrl_first) */
 void xhci_ep_mark_halt_synced(struct ep_context *ep_ctx);
@@ -79,13 +83,15 @@ void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 
 
 void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
+/* Whether the endpoint has RT ISO hooks registered. */
+BOOL xhci_ep_has_rt_iso(struct ep_context *ep_ctx);
 /* Whether a client's RT ISO STOP waits on the endpoint. */
 BOOL xhci_ep_rt_iso_stop_pending(struct ep_context *ep_ctx);
 /* A stopping stream's endpoint has stopped (Stop Endpoint completed): give
  * up the TDs still on its ring. */
 void xhci_ep_rt_iso_give_up(struct ep_context *ep_ctx);
-/* ...and its ring was moved past them (Set TR Dequeue completed): the stream
- * has stopped, and its STOP is answered. */
+/* A stream's ring was moved past what was on it (Set TR Dequeue completed):
+ * the stream has stopped, and a STOP that waits is answered. */
 void xhci_ep_rt_iso_ring_moved(struct ep_context *ep_ctx);
 
 /* Free a staging IN buffer back to the endpoint's per-endpoint slab. */

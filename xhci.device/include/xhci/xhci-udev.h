@@ -199,10 +199,10 @@ struct ep_switch {
 	struct usb_settings prev;     /* the device's settings before the switch */
 	u32 ep_mask;                  /* EP_FLAG() of each endpoint switched */
 	s8 revert_err;                /* REVERTING: the device's answer, given once the controller is back */
-	/* The contexts of those endpoints before the switch, kept until the
-	 * controller has the new ones: if it never takes them, it still uses
-	 * these. */
-	struct ep_context *replaced[USB_MAX_ENDPOINT_CONTEXTS];
+	/* While the Configure Endpoint is in flight: the contexts made for those
+	 * endpoints.  The device keeps the old ones until the controller has
+	 * taken the new: if it never does, it still uses the old. */
+	struct ep_context *aside[USB_MAX_ENDPOINT_CONTEXTS];
 };
 
 /**
@@ -311,6 +311,18 @@ struct xhci_ctrl;
 struct usb_device *xhci_udev_alloc(struct xhci_ctrl *ctrl, u16 virtual_address);
 struct usb_device *xhci_udev_get(struct XHCIUnit *unit, u16 virtual_address);
 void xhci_udev_free(struct usb_device *udev);
+
+/**
+ * xhci_udev_going_away() - The device's Disable Slot is queued.
+ * @udev: the device
+ *
+ * Its completion frees the device: no command may be queued for it any more.
+ * A device that has no slot yet is not going away.
+ */
+static inline BOOL xhci_udev_going_away(const struct usb_device *udev)
+{
+	return udev->slot_id != 0 && udev->slot_state == USB_DEV_SLOT_STATE_DISABLED;
+}
 
 /* Device-tree lifecycle helpers (also used by the SS-hub emulation in xhci-hub.c) */
 struct usb_device *xhci_udev_find_child_on_port(struct usb_device *hub, u32 port);
