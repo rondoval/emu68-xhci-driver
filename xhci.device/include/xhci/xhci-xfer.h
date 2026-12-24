@@ -95,6 +95,7 @@ static inline void xhci_xfer_reply(struct xhci_xfer *xf) { xf->complete(xf); }
 
 /**
  * xhci_xfer_set_timeout - start a transfer's NAK timeout
+ * @timer: the system timer (timing.h)
  * @xf: the transfer, as the driver accepts it
  * @timeout_ms: the timeout; 0 = none
  *
@@ -102,11 +103,11 @@ static inline void xhci_xfer_reply(struct xhci_xfer *xf) { xf->complete(xf); }
  * on: on a ring, or on the endpoint's pending queue behind a full ring, a
  * recovery or a port suspend.
  */
-static inline void xhci_xfer_set_timeout(struct xhci_xfer *xf, u32 timeout_ms)
+static inline void xhci_xfer_set_timeout(const struct system_timer *timer, struct xhci_xfer *xf, u32 timeout_ms)
 {
     if (!timeout_ms)
         return;
-    xf->deadline_us = get_time() + timeout_ms * 1000UL;
+    xf->deadline_us = get_time(timer) + timeout_ms * 1000UL;
     xf->flags |= XHCI_XF_TIMEOUT;
 }
 

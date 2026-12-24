@@ -147,7 +147,7 @@ BOOL xhci_dma_span_prepare(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
 
 	if (reachable && (flags & XHCI_MAP_MAY_SPLIT) && length >= XHCI_SPLIT_MIN)
 	{
-		PERF_T0(split_t0);
+		PERF_T0(&ctrl->perf, split_t0);
 		void *edge = slab_alloc(&ctrl->bounce_small);
 		if (edge)
 		{

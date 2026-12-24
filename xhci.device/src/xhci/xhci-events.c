@@ -164,7 +164,7 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
             if (ctrl->prof_sample)
                 ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
 #endif
-            PERF_T0_IF(event_t0, ctrl->prof_sample);
+            PERF_T0_IF(&ctrl->perf, event_t0, ctrl->prof_sample);
             dispatch_ep_event(udev, event);
             PERF_ADD_IF(&ctrl->perf, XP_XFER_EVENT, event_t0, ctrl->prof_sample);
 #ifdef PROFILE

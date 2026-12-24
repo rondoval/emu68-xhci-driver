@@ -668,7 +668,7 @@ static void ep_restart_queued(struct ep_context *ep_ctx)
 static void ep_hold_wait(struct ep_context *ep_ctx, u8 holds)
 {
     ep_ctx->hold |= holds;
-    ep_ctx->hold_until_us = get_time() + EP_HOLD_WAIT_MS * 1000UL;
+    ep_ctx->hold_until_us = get_time(ep_ctx->udev->controller->timer) + EP_HOLD_WAIT_MS * 1000UL;
 }
 
 /* A reason to hold the endpoint is gone: if it was parked, see whether it can
@@ -728,7 +728,7 @@ static void ep_service(struct ep_context *ep_ctx)
     if (ep_wishes(ep_ctx))
     {
         const BOOL flush = ep_ctx->want_flush;
-        const u32 now_us = get_time();
+        const u32 now_us = get_time(ep_ctx->udev->controller->timer);
 
         /* the stream context array is device-written: one invalidate covers
          * every stopped-dequeue read below */
@@ -991,7 +991,7 @@ static void ep_expire_pending(struct ep_context *ep_ctx, u32 now)
  */
 void xhci_ep_check_timeouts(struct ep_context *ep_ctx)
 {
-    const u32 now = get_time();
+    const u32 now = get_time(ep_ctx->udev->controller->timer);
 
     ep_expire_pending(ep_ctx, now);
 

@@ -148,7 +148,7 @@ static void direct_call_hook(struct xhci_ctrl *ctrl, APTR cookie, u32 actual, s8
 
     if (hook)
     {
-        PERF_T0(hook_t0);
+        PERF_T0(&ctrl->perf, hook_t0);
         CallHookPkt(hook, ctrl->stack_done_obj, &done);
         PERF_ADD(&ctrl->perf, XP_EVT_HOOK, hook_t0);
     }
@@ -307,7 +307,7 @@ static LONG direct_device_submit(struct xhci_ctrl *ctrl, u32 tok,
     io->data = data;
     io->data_length = length;
     io->cookie = cookie;
-    xhci_xfer_set_timeout(io, naktimeout_ms);
+    xhci_xfer_set_timeout(ctrl->timer, io, naktimeout_ms);
 
     if (setup)
     {
@@ -346,7 +346,7 @@ static LONG direct_device_submit(struct xhci_ctrl *ctrl, u32 tok,
     }
 
     lock_prof_release(&ctrl->lockProf, &ctrl->xfer_lock);
-    PERF_T0(map_t0);
+    PERF_T0(&ctrl->perf, map_t0);
     if (length)
         xhci_dma_span_sync(ctrl, &io->data_span);
     PERF_ADD(&ctrl->perf, XP_SUBMIT_MAP, map_t0);

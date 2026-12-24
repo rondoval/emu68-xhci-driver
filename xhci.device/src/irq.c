@@ -121,7 +121,7 @@ ULONG xhci_int_isr(struct ExecBase *SysBase asm("a6"), struct XHCIUnit *unit asm
 #ifdef PROFILE
 	/* XP_IRQ_TO_TASK start: overwritten (not accumulated) on coalesced IRQs,
 	 * so the sample measures the LAST signal-to-pickup gap. */
-	ctrl->irq_t0 = get_time();
+	ctrl->irq_t0 = get_time(ctrl->timer);
 #endif
 	/* UnitClose() stops the unit task before it removes this server, and the
 	 * task clears unit->task as it ends: no task, no signal (the gate stays

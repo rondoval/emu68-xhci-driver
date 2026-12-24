@@ -252,7 +252,7 @@ void xhci_ep_rt_iso_in(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 a
      * business of the class - unless it failed and the class asked to hear of
      * those (UHCD_IHF_IN_ERRORS). */
     struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-    PERF_T0_IF(done_t0, ctrl->prof_sample);
+    PERF_T0_IF(&ctrl->perf, done_t0, ctrl->prof_sample);
     if (act_len > 0 || (ubr_flags && (hooks->uih_Flags & UHCD_IHF_IN_ERRORS)))
     {
         /* Pull a destination buffer from the class, copy staged DMA into it, then signal completion. */
@@ -293,7 +293,7 @@ void xhci_ep_rt_iso_out(struct ep_context *ep_ctx, APTR buffer, u32 length, u32 
         rt_buffer_req.length = act_len;
         rt_buffer_req.flags = ubr_flags; /* done direction carries the wire status */
         struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-        PERF_T0_IF(done_t0, ctrl->prof_sample);
+        PERF_T0_IF(&ctrl->perf, done_t0, ctrl->prof_sample);
         CallHookPkt(hooks->uih_OutDoneHook, RT_HOOK_OBJ(hooks), &rt_buffer_req);
         PERF_ADD_IF(&ctrl->perf, XP_RT_DONE, done_t0, ctrl->prof_sample);
     }
@@ -460,7 +460,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
 
         struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-        PERF_T0_IF(req_t0, ctrl->prof_sample);
+        PERF_T0_IF(&ctrl->perf, req_t0, ctrl->prof_sample);
         CallHookPkt(hooks->uih_OutRequestHook, RT_HOOK_OBJ(hooks), &rt_buffer_req);
         PERF_ADD_HIST_IF(&ctrl->perf, XP_RT_OUT_REQ, req_t0, ctrl->prof_sample, &ctrl->rtReqHist);
 
@@ -494,7 +494,7 @@ static void xhci_ep_schedule_rt_iso_out(struct ep_context *ep_ctx)
             .signal = rt_td_signal(ep_ctx->rt->next_uframe, rt_out_irq_period(ep_ctx, prefetch_bytes, length),
                                    pass_first),
         };
-        PERF_T0_IF(submit_t0, ctrl->prof_sample);
+        PERF_T0_IF(&ctrl->perf, submit_t0, ctrl->prof_sample);
         s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx,
                                    (APTR)((u8 *)rt_buffer_req.data + offset), length, &desc, far);
         PERF_ADD_IF(&ctrl->perf, XP_RT_SUBMIT, submit_t0, ctrl->prof_sample);
@@ -563,7 +563,7 @@ static void xhci_ep_schedule_rt_iso_in(struct ep_context *ep_ctx)
                  (ULONG)xhci_ep_get_active_td_count(ep_ctx));
 
         struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-        PERF_T0_IF(submit_t0, ctrl->prof_sample);
+        PERF_T0_IF(&ctrl->perf, submit_t0, ctrl->prof_sample);
         /* IN TDs go to the controller together, at the pass's end */
         s8 ret = xhci_submit_rt_td(ep_ctx->udev, ep_ctx, staging, td_length, &desc, TRUE);
         PERF_ADD_IF(&ctrl->perf, XP_RT_SUBMIT, submit_t0, ctrl->prof_sample);
@@ -655,7 +655,7 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx)
     }
 
     struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-    PERF_T0_IF(sched_t0, ctrl->prof_sample);
+    PERF_T0_IF(&ctrl->perf, sched_t0, ctrl->prof_sample);
     if (ep_ctx->rt->direction == XHCI_DIR_IN)
         xhci_ep_schedule_rt_iso_in(ep_ctx);
     else

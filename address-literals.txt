@@ -1,0 +1,9 @@
+# Numbers from 0x80000000 on that are no peripheral's address: <file> <value> <reason>.
+# Read by emu68-common/scripts/address-literal-check.py, which the stack's build runs.
+
+xhci.device/include/xhci/xhci-regs.h 0xFFFFFFFE          a mask: all but the pending bit
+xhci.device/include/devices/usbhcd_context.h 0xFFFFFFF0  a device handle: the first reserved one
+xhci.device/include/devices/usbhcd_context.h 0xFFFFFFFD  a device handle: a root hub
+xhci.device/include/devices/usbhcd_context.h 0xFFFFFFFE  a device handle: a root hub
+xhci.device/src/xhci/xhci-direct.c 0x80000000            the valid bit of a device token
+tools/diskbench_util.c 0x80000000                        2 GiB, a limit

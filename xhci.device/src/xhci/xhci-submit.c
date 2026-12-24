@@ -299,7 +299,7 @@ static inline void align_at_link(struct xhci_ring *ep_ring, const struct data_tr
 	if (!unalign)
 		return;
 
-	PERF_T0(link_t0);
+	PERF_T0(&opts->ctrl->perf, link_t0);
 	if (buf->length > unalign)
 	{
 		buf->length -= unalign;
@@ -632,7 +632,7 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 
 	struct xhci_dma_extent extents[XHCI_DMA_EXTENTS_MAX];
 	u32 n_extents = 0;
-	PERF_T0(map_t0);
+	PERF_T0(&ctrl->perf, map_t0);
 	u32 num_trbs = xhci_submit_map(ctrl, io, extents, &n_extents);
 	PERF_ADD(&ctrl->perf, XP_SUBMIT_MAP, map_t0);
 
@@ -647,7 +647,7 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 		return XHCI_SUBMIT_FAILED;
 	}
 
-	PERF_T0(emit_t0);
+	PERF_T0(&ctrl->perf, emit_t0);
 	dma_addr_t *td_trb_addrs;
 	switch (td_reserve_and_prepare(ctrl, ep_ring, num_trbs, &td_trb_addrs))
 	{
