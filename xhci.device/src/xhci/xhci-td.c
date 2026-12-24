@@ -126,7 +126,7 @@ BOOL xhci_td_is_expired(TransferDescriptorList *td_list)
     if (!td_list)
         return FALSE;
 
-    u32 now = get_time(td_list->ctrl->timer);
+    u32 now = get_time(&td_list->ctrl->clock);
 
     struct MinNode *n = td_list->list.mlh_Head;
     while (n && n->mln_Succ)
@@ -203,7 +203,7 @@ BOOL xhci_td_add(TransferDescriptorList *td_list,
     io_req->driver_private_flags |= REQ_ON_RING;
 
     td->deadline_active = (timeout_ms != 0);
-    td->deadline_us = (timeout_ms != 0) ? get_time(td_list->ctrl->timer) + timeout_ms * 1000UL : 0;
+    td->deadline_us = (timeout_ms != 0) ? get_time(&td_list->ctrl->clock) + timeout_ms * 1000UL : 0;
     td->length = io_req->data_buffer_length;
 
     td_append(td_list, td);
@@ -502,7 +502,7 @@ void xhci_td_patch_recovery(TransferDescriptorList *td_list,
     if (!td_list || !ring || !new_deq_ptr || !stopped_deq_ptr)
         return;
 
-    u32 now_us = get_time(td_list->ctrl->timer);
+    u32 now_us = get_time(&td_list->ctrl->clock);
 
     td_resolve_recovery_deq_ptr(td_list, ring,
                                 abort_reqs, now_us,
