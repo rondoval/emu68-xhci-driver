@@ -6,4 +6,5 @@ xhci.device/include/devices/usbhcd_context.h 0xFFFFFFF0  a device handle: the fi
 xhci.device/include/devices/usbhcd_context.h 0xFFFFFFFD  a device handle: a root hub
 xhci.device/include/devices/usbhcd_context.h 0xFFFFFFFE  a device handle: a root hub
 xhci.device/src/xhci/xhci-direct.c 0x80000000            the valid bit of a device token
+xhci.device/src/dwc3.c 0xFFFF0000                        a field of a register
 tools/diskbench_util.c 0x80000000                        2 GiB, a limit

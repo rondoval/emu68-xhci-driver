@@ -39,6 +39,7 @@ struct usb_device;
 struct ep_context;
 struct xhci_dma_span;
 struct xhci_ring;
+struct xhci_trb_list;
 
 /*
  * What the completion of an RT ISO TD produces.  The controller writes a
@@ -101,7 +102,7 @@ u16 xhci_ep_get_max_streams(struct ep_context *ep_ctx);
 BOOL xhci_ep_streams_active(struct ep_context *ep_ctx);
 u16 xhci_ep_streams_count(struct ep_context *ep_ctx);
 u8 xhci_ep_streams_max_pstreams(struct ep_context *ep_ctx);
-dma_addr_t xhci_ep_streams_array_dma(struct ep_context *ep_ctx);
+bus_addr_t xhci_ep_streams_array_bus_addr(struct ep_context *ep_ctx);
 s8 xhci_ep_streams_build(struct ep_context *ep_ctx, u16 num_streams, u8 max_pstreams_cap);
 void xhci_ep_streams_destroy(struct ep_context *ep_ctx, s8 reply_code);
 void xhci_ep_set_max_packet_size(struct ep_context *ep_ctx, u32 max_packet_size);
@@ -114,15 +115,13 @@ u8 xhci_ep_get_hw_type(struct ep_context *ep_ctx);
 
 void xhci_ep_set_failed(struct ep_context *ep_ctx);
 void xhci_ep_set_idle(struct ep_context *ep_ctx);
-/* Both variants: FALSE = the endpoint is FAILED and trb_addrs is already
- * freed — the caller must not touch the ring or the array, and still owns
- * the request's/span's disposal.  The TD lands on ep_ring's own list.
- * trb_count TRBs were emitted into an array allocated for trb_cap. */
+/* Both variants: FALSE = the endpoint is FAILED and trbs is already
+ * freed — the caller must not touch the ring or the list, and still owns
+ * the request's/span's disposal.  The TD lands on ep_ring's own list. */
 BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
-                           struct xhci_xfer *req, dma_addr_t *trb_addrs,
-                           u32 trb_count, u32 trb_cap);
+                           struct xhci_xfer *req, const struct xhci_trb_list *trbs);
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              const struct xhci_rt_td_desc *desc, dma_addr_t *trb_addrs, u32 trb_count);
+                              const struct xhci_rt_td_desc *desc, const struct xhci_trb_list *trbs);
 
 /*
  * Recovery.  Whatever takes TDs off a ring that the controller may be working
@@ -187,8 +186,8 @@ enum ep_state xhci_ep_get_state(struct ep_context *ep_ctx);
 u8 xhci_ep_get_ep_index(struct ep_context *ep_ctx);
 /* Any TD on any of the endpoint's rings? */
 BOOL xhci_ep_tds_in_flight(struct ep_context *ep_ctx);
-/* First TRB of the oldest TD on ring (0: none), for the room check. */
-dma_addr_t xhci_ep_ring_oldest_trb(struct xhci_ring *ring);
+/* First TRB of the oldest TD on ring (NULL: none), for the room check. */
+union xhci_trb *xhci_ep_ring_oldest_trb(struct xhci_ring *ring);
 struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx);
 
 /* Transfer-time ring selection.  No streams: the default ring regardless of
@@ -198,7 +197,7 @@ struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx);
  * (an LSA endpoint has no default ring). */
 struct xhci_ring *xhci_ep_get_ring_for_stream(struct ep_context *ep_ctx, u16 stream_id);
 
-BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
+BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
 

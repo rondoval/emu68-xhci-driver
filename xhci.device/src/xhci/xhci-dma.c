@@ -254,24 +254,24 @@ u32 xhci_dma_span_extents(const struct xhci_dma_span *span, struct xhci_dma_exte
 	{
 		u32 n = 0;
 		if (span->head_len)
-			extents[n++] = (struct xhci_dma_extent){(dma_addr_t)span->bounce_buf, span->head_len};
-		extents[n++] = (struct xhci_dma_extent){(dma_addr_t)span->buffer + span->head_len,
+			extents[n++] = (struct xhci_dma_extent){span->bounce_buf, span->head_len};
+		extents[n++] = (struct xhci_dma_extent){(UBYTE *)span->buffer + span->head_len,
 												split_middle_len(span)};
 		if (span->tail_len)
-			extents[n++] = (struct xhci_dma_extent){(dma_addr_t)span->bounce_buf + XHCI_EDGE_TAIL_OFFSET,
+			extents[n++] = (struct xhci_dma_extent){(UBYTE *)span->bounce_buf + XHCI_EDGE_TAIL_OFFSET,
 													span->tail_len};
 		return n;
 	}
 	case XHCI_DMA_BOUNCE:
-		extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->bounce_buf, span->length};
+		extents[0] = (struct xhci_dma_extent){span->bounce_buf, span->length};
 		return 1;
 	case XHCI_DMA_DIRECT:
-		extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->buffer, span->length};
+		extents[0] = (struct xhci_dma_extent){span->buffer, span->length};
 		return 1;
 	case XHCI_DMA_NONE:
 		break;
 	}
-	extents[0] = (struct xhci_dma_extent){(dma_addr_t)span->buffer, 0};
+	extents[0] = (struct xhci_dma_extent){span->buffer, 0};
 	return 1;
 }
 

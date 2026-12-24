@@ -30,6 +30,15 @@ Changes since v6.8.
 
 ---
 
+## New features
+
+- **The USB ports of the Raspberry Pi 5 work,** at USB 3.0 speed in the blue ones. The Pi 5 has
+  two USB controllers with one USB 3.0 and one USB 2.0 port each: add **both unit 0 and unit 1**
+  in Neptune USB. It needs an Emu68 for the Pi 5 that hands them over to AmigaOS.
+  On a Pi 4 or CM4 the units are the same as before.
+
+---
+
 ## Bug fixes
 
 - **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the

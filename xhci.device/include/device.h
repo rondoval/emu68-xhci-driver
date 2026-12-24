@@ -36,6 +36,14 @@
 
 struct XHCIDevice;
 
+/* Where a unit's controller is */
+enum xhci_controller
+{
+	XHCI_BCM2711, /* on board: the OTG port of a Pi 4 or CM4 */
+	XHCI_RP1,     /* on board: one of the two in the RP1, a Pi 5's I/O chip */
+	XHCI_PCI,     /* on PCI(e): a Pi 4's VL805, a USB card */
+};
+
 struct XHCIUnit
 {
 	struct Unit unit;
@@ -45,6 +53,7 @@ struct XHCIUnit
 
 	/* config */
 	LONG unitNumber;
+	enum xhci_controller controller;
 
 	/* state */
 	struct Task *task;
@@ -61,6 +70,7 @@ struct XHCIUnit
 
 	struct Interrupt irq_isr;
 	u32 irq_line;
+	UBYTE *rp1_irq_config; /* XHCI_RP1: the RP1's register that says how irq_line is sent */
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
 	char vendor_str[5];

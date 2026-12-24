@@ -23,6 +23,8 @@ struct xhci_xfer_node
 
 struct xhci_td_list; /* the TDs on one transfer ring (xhci-td.c) */
 struct xhci_ring;
+union xhci_trb;
+struct xhci_trb_list;
 struct ep_context;
 struct xhci_dma_span;
 struct xhci_rt_td_desc;
@@ -43,28 +45,25 @@ u32 xhci_td_count(struct xhci_td_list *td_list);
  * (struct xhci_xfer_node) and the expired ones, or - all - every TD.  Returns the dequeue pointer to re-arm
  * the ring at; 0 = the controller carries on by itself from where it stopped
  * (nothing retired, or it stopped in a TD that stays).  See xhci-td.c. */
-dma_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
-    dma_addr_t stopped_deq, BOOL all);
+bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
+    const union xhci_trb *stopped_trb, BOOL all);
 
-/* trb_count TRBs at trb_addrs, an array allocated for trb_cap. */
+/* The TD of a request; trbs lists each TRB written for it. */
 BOOL xhci_td_add(struct xhci_td_list *td_list,
     struct xhci_xfer *req,
-    dma_addr_t *trb_addrs,
-    u32 trb_count,
-    u32 trb_cap);
+    const struct xhci_trb_list *trbs);
 
 /* RT ISO TD: the TD itself owns the mapped span; an IN one is a buffer of the
  * endpoint's staging slab (freed by the completion/teardown paths). */
 BOOL xhci_td_add_rt(struct xhci_td_list *td_list,
     const struct xhci_dma_span *span,
     const struct xhci_rt_td_desc *desc,
-    dma_addr_t *trb_addrs,
-    u32 trb_count);
+    const struct xhci_trb_list *trbs);
 
-/* Complete the TD containing trb_addr with an exact transferred length, or -
+/* Complete the TD containing trb with an exact transferred length, or -
  * for a short packet on a non-final TRB - record the length and keep the TD
  * until its final-TRB event (*deferred = TRUE, returns FALSE). */
-BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
+BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
 
@@ -75,10 +74,10 @@ BOOL xhci_td_take_sent_rt(struct xhci_td_list *td_list, struct xhci_td_completio
 /* The dequeue pointer (with its cycle bit) that carries a ring on at the
  * oldest TD still on the list, or at the software enqueue if none is: what a
  * ring is re-armed at when the TD the controller stopped in is gone. */
-dma_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list);
+bus_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list);
 
-/* First TRB of the oldest TD on the list (0 if empty): the room check's bound. */
-dma_addr_t xhci_td_oldest_trb(struct xhci_td_list *td_list);
+/* First TRB of the oldest TD on the list (NULL if empty): the room check's bound. */
+union xhci_trb *xhci_td_oldest_trb(struct xhci_td_list *td_list);
 
 /* End every TD without its event: requests answered with error, RT ISO
  * buffers released. */

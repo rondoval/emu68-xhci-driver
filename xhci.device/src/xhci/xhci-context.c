@@ -148,7 +148,7 @@ u32 xhci_get_hardware_address(struct usb_device *udev)
     return le32(slot_ctx->dev_state) & DEV_ADDR_MASK;
 }
 
-u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
+bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ep_ctx *ep_ctx = xhci_get_ep_ctx(udev->controller, udev->out_ctx, ep_index);
@@ -312,7 +312,7 @@ static void xhci_wire_ep_ctx(struct usb_device *udev, u8 ep_index, struct ep_con
     epc->ep_info = le32(ep_info);
     epc->ep_info2 = le32(EP_TYPE(ep_type) | MAX_PACKET((u32)max_packet_size) |
                          MAX_BURST(max_burst) | ERROR_COUNT(err_count));
-    epc->deq = le64(xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = le64(xhci_ring_get_new_dequeue_ptr(ctrl, xhci_ep_get_ring(ep_ctx)));
     epc->tx_info = le32(tx_info);
 }
 
@@ -1078,8 +1078,8 @@ void xhci_configure_ep_stream_mode(struct usb_device *udev, u8 ep_index, BOOL en
     if (enable)
         info |= EP_MAXPSTREAMS(xhci_ep_streams_max_pstreams(ep_ctx)) | EP_HAS_LSA;
     epc->ep_info = le32(info);
-    epc->deq = enable ? le64((u64)xhci_ep_streams_array_dma(ep_ctx))
-                      : le64((u64)xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = le64(enable ? xhci_ep_streams_array_bus_addr(ep_ctx)
+                           : xhci_ring_get_new_dequeue_ptr(udev->controller, xhci_ep_get_ring(ep_ctx)));
 
     xhci_configure_dropping(udev, req);
 }
@@ -1101,7 +1101,8 @@ void xhci_build_ep_toggle_reset_ctx(struct usb_device *udev, u8 ep_index)
     ctrl_ctx->drop_flags = le32(BIT(ep_index + 1));
 
     struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, ep_index));
-    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq = le64((u64)xhci_ring_get_new_dequeue_ptr(ring));
+    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq =
+        le64(xhci_ring_get_new_dequeue_ptr(udev->controller, ring));
 }
 
 /* Apply hub facts (NSCMD_USB_UPDATE_HUB) that arrive after the slot's first
@@ -1306,7 +1307,7 @@ void xhci_dump_ep_ctx(const char *tag, struct usb_device *udev, u8 ep_index)
 
     u32 ep_info = le32(ep_ctx->ep_info);
     u32 ep_info2 = le32(ep_ctx->ep_info2);
-    u64 deq = le64(ep_ctx->deq);
+    bus_addr_t deq = le64(ep_ctx->deq);
     u32 tx_info = le32(ep_ctx->tx_info);
 
     u32 state = ep_info & EP_STATE_MASK;

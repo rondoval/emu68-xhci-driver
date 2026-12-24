@@ -84,12 +84,13 @@ void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
  * address of the next segment.  The caller needs to set any Link TRB
  * related flags, such as End TRB, Toggle Cycle, and no snoop.
  *
+ * @param ctrl	pointer to the xhci controller
  * @param prev	pointer to the previous segment
  * @param next	pointer to the next segment
  * @param link_trbs	flag to indicate whether to link the trbs or NOT
  * Return: none
  */
-static void xhci_link_segments(struct xhci_segment *prev,
+static void xhci_link_segments(const struct xhci_ctrl *ctrl, struct xhci_segment *prev,
 							   struct xhci_segment *next, BOOL link_trbs)
 {
 	if (!prev || !next)
@@ -98,7 +99,7 @@ static void xhci_link_segments(struct xhci_segment *prev,
 	if (link_trbs)
 	{
 		prev->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-			le64((dma_addr_t)next->trbs);
+			le64(xhci_bus_addr(ctrl, next->trbs));
 
 		/*
 		 * Set the last TRB in the segment to
@@ -221,7 +222,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 		seg->next = NULL;
 		if (prev)
 		{
-			xhci_link_segments(prev, seg, TRUE);
+			xhci_link_segments(ctrl, prev, seg, TRUE);
 			cache_pre_dma(&prev->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 		}
 		else
@@ -258,7 +259,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	struct xhci_segment *old_next = ring->enq_seg->next;
 
 	/* Step 1 */
-	xhci_link_segments(new_last, old_next, TRUE);
+	xhci_link_segments(ctrl, new_last, old_next, TRUE);
 	cache_pre_dma(&new_last->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 2 */
@@ -275,7 +276,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 
 	/* Step 3 */
 	ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-		le64((dma_addr_t)new_first->trbs);
+		le64(xhci_bus_addr(ctrl, new_first->trbs));
 	cache_pre_dma(&ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 4 */
@@ -344,12 +345,12 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 			return NULL;
 		}
 
-		xhci_link_segments(prev, next, link_trbs);
+		xhci_link_segments(ctrl, prev, next, link_trbs);
 
 		prev = next;
 		remaining--;
 	}
-	xhci_link_segments(prev, ring->first_seg, link_trbs);
+	xhci_link_segments(ctrl, prev, ring->first_seg, link_trbs);
 	if (link_trbs)
 	{
 		/* See section 4.9.2.1 and 6.4.4.1 */
@@ -361,9 +362,12 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 	return ring;
 }
 
-void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct xhci_intr_reg *ir_set)
+void xhci_ring_setup_erst(struct xhci_ctrl *ctrl)
 {
-	struct ExecBase *SysBase = ring->sysBase;
+	struct ExecBase *SysBase = ctrl->sysBase;
+	struct xhci_ring *ring = ctrl->event_ring;
+	struct xhci_erst *erst = &ctrl->erst;
+	struct xhci_intr_reg *ir_set = ctrl->ir_set;
 	u32 val;
 	struct xhci_segment *seg;
 	const u32 entry_count = erst->num_entries;
@@ -373,7 +377,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 		 val++)
 	{
 		struct xhci_erst_entry *entry = &erst->entries[val];
-		entry->seg_addr = le64((dma_addr_t)seg->trbs);
+		entry->seg_addr = le64(xhci_bus_addr(ctrl, seg->trbs));
 		entry->seg_size = le32(TRBS_PER_SEGMENT);
 		entry->rsvd = 0;
 		seg = seg->next;
@@ -382,7 +386,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 
 	/* Update HC event ring dequeue pointer */
 	xhci_writeq(&ir_set->erst_dequeue,
-				(u64)(uintptr_t)ring->dequeue & (u64)~ERST_PTR_MASK);
+				xhci_bus_addr(ctrl, ring->dequeue) & ~(bus_addr_t)ERST_PTR_MASK);
 
 	/* set ERST count with the number of entries in the segment table */
 	val = mmio_read32(&ir_set->erst_size);
@@ -390,12 +394,18 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 	val |= entry_count;
 	mmio_write32(val, &ir_set->erst_size);
 
-	/* this is the event ring segment table pointer */
-	u64 val_64 = xhci_readq(&ir_set->erst_base);
-	val_64 &= ERST_PTR_MASK;
-	val_64 |= ((dma_addr_t)erst->entries & ~ERST_PTR_MASK);
-
-	xhci_writeq(&ir_set->erst_base, val_64);
+	/* this is the event ring segment table pointer; the register's low bits are
+	 * reserved, keep them */
+	const u32 reserved = mmio_read32(&ir_set->erst_base) & ERST_PTR_MASK;
+	const bus_addr_t erst_base = (xhci_bus_addr(ctrl, erst->entries) & ~(bus_addr_t)ERST_PTR_MASK) | reserved;
+	/* The RP1 reads the table as soon as the low half is written: high half first */
+	if (ctrl->quirks & XHCI_QUIRK_ERSTBA_HI_FIRST)
+	{
+		mmio_write32(u64_hi32(erst_base), (volatile u32 *)&ir_set->erst_base + 1);
+		mmio_write32(u64_lo32(erst_base), &ir_set->erst_base);
+	}
+	else
+		xhci_writeq(&ir_set->erst_base, erst_base);
 }
 
 /**
@@ -484,10 +494,10 @@ void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 	const struct xhci_ring *ring = ctrl->event_ring;
 
 	xhci_intr_ack_events(ctrl->ir_set,
-						 (dma_addr_t)ring->dequeue | (ring->deq_erst_index & ERST_DESI_MASK));
+						 xhci_bus_addr(ctrl, ring->dequeue) | (ring->deq_erst_index & ERST_DESI_MASK));
 }
 
-/* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the
+/* Dequeue pointer as the controller takes it (DCS in bit 0), taken from the
  * software enqueue state.  Never returns a link TRB: inc_enq() parks the
  * enqueue pointer on the link TRB between TDs, but pointing the hardware
  * dequeue there - while spec-legal - is never useful and the VL805 mis-parses
@@ -495,7 +505,7 @@ void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
  * on VL805 fw < 0x0138C0, not implemented).  The cycle state is software-owned
  * throughout, so the controller's broken DCS write-back
  * (XHCI_EP_CTX_BROKEN_DCS) cannot affect us. */
-u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring)
+bus_addr_t xhci_ring_get_new_dequeue_ptr(const struct xhci_ctrl *ctrl, struct xhci_ring *ring)
 {
 	union xhci_trb *deq = ring->enqueue;
 	struct xhci_segment *seg = ring->enq_seg;
@@ -509,29 +519,28 @@ u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring)
 		deq = seg->trbs;
 	}
 
-	return (u32)deq | cycle;
+	return xhci_bus_addr(ctrl, deq) | cycle;
 }
 
-u32 xhci_ring_get_deq_ptr_for_trb(struct xhci_ring *ring, dma_addr_t trb_addr)
+bus_addr_t xhci_ring_get_deq_ptr_for_trb(const struct xhci_ctrl *ctrl, struct xhci_ring *ring, union xhci_trb *trb)
 {
 	struct ExecBase *SysBase = ring->sysBase;
-	if (!trb_addr)
+	if (!trb)
 		return 0;
 
-	union xhci_trb *trb = (union xhci_trb *)(uintptr_t)trb_addr;
 	cache_post_dma(trb, sizeof(*trb), 0);
-	return trb_addr | (le32(trb->generic.field[3]) & TRB_CYCLE);
+	return xhci_bus_addr(ctrl, trb) | (le32(trb->generic.field[3]) & TRB_CYCLE);
 }
 
-void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index)
+void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, const struct xhci_trb_list *trbs, u32 start_index)
 {
 	struct ExecBase *SysBase = ring->sysBase;
-	if (!trb_addrs || start_index >= trb_count)
+	if (!trbs->trb || start_index >= trbs->count)
 		return;
 
-	for (u32 index = start_index; index < trb_count; ++index)
+	for (u32 index = start_index; index < trbs->count; ++index)
 	{
-		union xhci_trb *trb = (union xhci_trb *)(uintptr_t)trb_addrs[index];
+		union xhci_trb *trb = trbs->trb[index];
 		if (!trb)
 			return;
 
@@ -547,7 +556,7 @@ void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, dma_addr_t *trb_addrs,
 		 * the TD's chain bit (inc_enq), and a No Op TRB may not follow a
 		 * chained TRB (xHCI 4.11.7).  It becomes a Link TD of its own. */
 		union xhci_trb *link = trb + 1;
-		if (index + 1 < trb_count && trb_addrs[index + 1] != (dma_addr_t)(uintptr_t)link)
+		if (index + 1 < trbs->count && trbs->trb[index + 1] != link)
 		{
 			cache_post_dma(link, sizeof(*link), 0);
 			if (TRB_TYPE_LINK_LE32(link->link.control))
@@ -564,8 +573,8 @@ void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size)
 	ring->max_packet_size = max_packet_size;
 }
 
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, trb_type cmd, u32 slot_id, u64 address,
-									 const struct xhci_ep_cmd *ep)
+union xhci_trb *xhci_ring_enqueue_command(struct xhci_ring *ring, trb_type cmd, u32 slot_id, bus_addr_t address,
+										  const struct xhci_ep_cmd *ep)
 {
 	prepare_ring(ring);
 
@@ -588,12 +597,11 @@ dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, trb_type cmd, u32 s
 		}
 	}
 
-	dma_addr_t trb_dma = xhci_ring_enqueue_trb(ring, FALSE,
-											   u64_lo32(address), /* field0 */
-											   u64_hi32(address), /* field1 */
-											   field2,			  /* field2 */
-											   field3);			  /* field3 */
-	return trb_dma;
+	return xhci_ring_enqueue_trb(ring, FALSE,
+								 u64_lo32(address), /* field0 */
+								 u64_hi32(address), /* field1 */
+								 field2,			/* field2 */
+								 field3);			/* field3 */
 }
 
 void xhci_ring_set_stream_id(struct xhci_ring *ring, u16 stream_id)
@@ -612,17 +620,17 @@ struct xhci_td_list *xhci_ring_get_td_list(struct xhci_ring *ring)
 }
 
 /* Does segment seg hold the TRB at trb? */
-static inline BOOL seg_holds(const struct xhci_segment *seg, dma_addr_t trb)
+static inline BOOL seg_holds(const struct xhci_segment *seg, const union xhci_trb *trb)
 {
-	return trb >= (dma_addr_t)seg->trbs && trb < (dma_addr_t)&seg->trbs[TRBS_PER_SEGMENT];
+	return trb >= seg->trbs && trb < &seg->trbs[TRBS_PER_SEGMENT];
 }
 
 /**
  * xhci_ring_td_fits() - Whether a TD can be queued at the enqueue pointer now.
  * @ring: transfer ring.
  * @num_trbs: TRBs the TD may take (an upper bound).
- * @oldest: ring address of the first TRB of the oldest TD still on the ring;
- *	0 if there is none.
+ * @oldest: the first TRB of the oldest TD still on the ring; NULL if there is
+ *	none.
  *
  * Room is decided by position, not by counting free slots.  The TD's TRBs
  * fill the rest of the enqueue's segment, then the segments after it.  They
@@ -642,21 +650,21 @@ static inline BOOL seg_holds(const struct xhci_segment *seg, dma_addr_t trb)
  *
  * Return: TRUE if the TRBs fit; FALSE if the ring has to grow first.
  */
-BOOL xhci_ring_td_fits(struct xhci_ring *ring, u32 num_trbs, dma_addr_t oldest)
+BOOL xhci_ring_td_fits(struct xhci_ring *ring, u32 num_trbs, const union xhci_trb *oldest)
 {
 	const u32 per_seg = TRBS_PER_SEGMENT - 1; /* the last slot holds the Link TRB */
 
 	/* slots before the Link TRB; 0 with the enqueue parked on it */
 	struct xhci_segment *seg = ring->enq_seg;
 	u32 room = (u32)(&seg->trbs[per_seg] - ring->enqueue);
-	if (oldest >= (dma_addr_t)ring->enqueue && seg_holds(seg, oldest))
-		room = (u32)((union xhci_trb *)oldest - ring->enqueue); /* the rule keeps it from being ahead; if it is, stop short */
+	if (oldest >= ring->enqueue && seg_holds(seg, oldest))
+		room = (u32)(oldest - ring->enqueue); /* the rule keeps it from being ahead; if it is, stop short */
 
 	while (num_trbs > room)
 	{
 		num_trbs -= room;
 		seg = seg->next;
-		if (seg == ring->enq_seg || (oldest != 0 && seg_holds(seg, oldest)))
+		if (seg == ring->enq_seg || (oldest && seg_holds(seg, oldest)))
 			return FALSE;
 		room = per_seg;
 	}

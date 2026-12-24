@@ -109,11 +109,11 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 		goto fail_sp;
 	ctrl->scratchpad = scratchpad;
 
-	scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, num_sp * sizeof(u64), XHCI_ALIGNMENT);
+	scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, num_sp * sizeof(__le64), XHCI_ALIGNMENT);
 	if (!scratchpad->sp_array)
 		goto fail_sp2;
 
-	ctrl->dcbaa->dev_context_ptrs[0] = le64(scratchpad->sp_array);
+	ctrl->dcbaa->dev_context_ptrs[0] = le64(xhci_bus_addr(ctrl, scratchpad->sp_array));
 	cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(ctrl->dcbaa->dev_context_ptrs[0]), DMA_ReadFromRAM);
 
 	const u32 page_size = ctrl->page_size;
@@ -127,11 +127,11 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	scratchpad->scratchpad = buf;
 	for (u32 i = 0; i < num_sp; i++)
 	{
-		scratchpad->sp_array[i] = le64(scratchpad->scratchpad + (i * page_size));
+		scratchpad->sp_array[i] = le64(xhci_bus_addr(ctrl, buf));
 		buf += page_size;
 	}
 
-	cache_pre_dma(scratchpad->sp_array, sizeof(u64) * num_sp, DMA_ReadFromRAM);
+	cache_pre_dma(scratchpad->sp_array, sizeof(__le64) * num_sp, DMA_ReadFromRAM);
 	return 0;
 
 fail_sp3:
@@ -188,7 +188,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the pointer in DCBAA register */
-	xhci_writeq(&hcor->or_dcbaap, (dma_addr_t)ctrl->dcbaa);
+	xhci_writeq(&hcor->or_dcbaap, xhci_bus_addr(ctrl, ctrl->dcbaa));
 
 	/* Command ring control pointer register initialization.  This and the
 	 * allocations below leak nothing on failure: xhci_register's err_pool
@@ -201,11 +201,10 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the address in the Command Ring Control register */
-	u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
-	u64 val_64 = xhci_readq(&hcor->or_crcr);
-	val_64 = (val_64 & (u64)(CMD_RING_ADDR_MASK | 1)) |
-			 (trb_64 & (u64) ~(CMD_RING_ADDR_MASK));
-	xhci_writeq(&hcor->or_crcr, val_64);
+	const bus_addr_t cmd_deq = xhci_ring_get_new_dequeue_ptr(ctrl, ctrl->cmd_ring);
+	const u32 crcr = mmio_read32(&hcor->or_crcr);
+	xhci_writeq(&hcor->or_crcr, (cmd_deq & ~(bus_addr_t)CMD_RING_ADDR_MASK) |
+									(crcr & (CMD_RING_ADDR_MASK | 1)));
 
 	/* write the address of db register */
 	val = mmio_read32(&hccr->cr_dboff);
@@ -255,7 +254,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 		return -ENOMEM;
 	}
 
-	xhci_ring_setup_erst(ctrl->event_ring, &ctrl->erst, ctrl->ir_set);
+	xhci_ring_setup_erst(ctrl);
 
 	/* set up the scratchpad buffer array and scratchpad buffers */
 	if (xhci_scratchpad_alloc(ctrl) < 0)
@@ -625,7 +624,7 @@ struct xhci_slab_spec
 
 static const struct xhci_slab_spec xhci_slab_specs[] = {
 	{offsetof(struct xhci_ctrl, xfer_slab), FALSE, sizeof(struct xhci_xfer), DMA_ALIGN_MIN, 64},
-	{offsetof(struct xhci_ctrl, trb_addr_slab), FALSE, XHCI_TD_SMALL_TRBS * sizeof(dma_addr_t), DMA_ALIGN_MIN, 256},
+	{offsetof(struct xhci_ctrl, trb_addr_slab), FALSE, XHCI_TD_SMALL_TRBS * sizeof(union xhci_trb *), DMA_ALIGN_MIN, 256},
 	{offsetof(struct xhci_ctrl, bounce_small), TRUE, XHCI_BOUNCE_SMALL_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_SMALL_CAP},
 	{offsetof(struct xhci_ctrl, bounce_med), TRUE, XHCI_BOUNCE_MED_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_MED_CAP},
 	{offsetof(struct xhci_ctrl, bounce_large), TRUE, XHCI_BOUNCE_LARGE_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_LARGE_CAP},

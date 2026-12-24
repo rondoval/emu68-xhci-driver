@@ -31,6 +31,7 @@
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
 #include <xhci/xhci-direct.h>
+#include <dwc3.h>
 #include <config.h>
 
 static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
@@ -106,6 +107,142 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	return 0;
 }
 
+/*
+ * The Pi 5's I/O chip, the RP1, holds two xHCI controllers.  Emu68 lists them in
+ * this node: "reg" has <68k address, size> for each, "gic-irqs" the GIC
+ * interrupt of each, and "dma-hi" the high half of the addresses at which both
+ * reach the Pi's RAM.
+ */
+#define EMU68_RP1_XHCI_NODE "/emu68/bcm2712-xhci"
+#define EMU68_RP1_XHCI_REG_CELLS 2
+
+/* The span Emu68 maps the RP1's peripherals into, from their start:
+ * <CPU address (two cells)> <68k address> <size> */
+#define EMU68_MMIO_NODE "/emu68/bcm2712-mmio"
+#define EMU68_MMIO_RP1 "rp1"
+#define EMU68_MMIO_CELLS 4
+
+/* The RP1 sends its interrupt n as PCIe message n, which reaches the GIC as
+ * interrupt RP1_GIC_IRQ_BASE + n.  A register for each says how it is sent. */
+#define RP1_IRQ_CONFIG(n) (0x108008UL + 4UL * (n))
+#define RP1_IRQ_BLOCK_END 0x109000UL /* of the registers and their set and clear copies */
+#define RP1_NUM_IRQS 61UL
+#define RP1_GIC_IRQ_BASE 160UL
+
+/**
+ * rp1_xhci_count() - How many of the RP1's controllers there are.
+ *
+ * They are the first units; the PCI controllers follow.
+ *
+ * Return: the count, 0 on a machine without an RP1.
+ */
+static LONG rp1_xhci_count(struct ExecBase *SysBase)
+{
+	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+	if (DeviceTreeBase == NULL)
+		return 0;
+
+	APTR key = DT_OpenKey((CONST_STRPTR)EMU68_RP1_XHCI_NODE);
+	if (key == NULL)
+		return 0;
+
+	APTR reg = DT_FindProperty(key, (CONST_STRPTR) "reg");
+	LONG count = reg ? (LONG)(DT_GetPropLen(reg) / (EMU68_RP1_XHCI_REG_CELLS * sizeof(__be32))) : 0;
+	DT_CloseKey(key);
+	return count;
+}
+
+/**
+ * rp1_xhci_node() - The device tree node of one of the RP1's controllers.
+ * @rp1_irq: the RP1's number of the controller's interrupt, which tells the two apart
+ *
+ * Return: the node, NULL if there is none.
+ */
+static APTR rp1_xhci_node(APTR DeviceTreeBase, u32 rp1_irq)
+{
+	APTR node = NULL;
+	while ((node = DT_FindCompatible(DeviceTreeBase, node, (CONST_STRPTR) "snps,dwc3", DT_STATUS_OKAY)) != NULL)
+	{
+		struct dt_interrupt interrupt;
+		if (DT_ResolveInterrupt(DeviceTreeBase, node, 0, &interrupt) && be32(interrupt.specifier[0]) == rp1_irq)
+			break;
+	}
+	return node;
+}
+
+/**
+ * unit_init_rp1_xhci() - Find and claim one of the RP1's controllers.
+ * @unit:       the unit; gets the claim, the interrupt and its RP1 register
+ * @index:      which controller, below rp1_xhci_count()
+ * @hccr:       gets the capability registers
+ * @hcor:       gets the operational registers
+ * @dma_offset: gets what the controller adds to an address in RAM
+ *
+ * Return: 0, or -1.
+ */
+static s32 unit_init_rp1_xhci(struct XHCIUnit *unit, LONG index,
+							  struct xhci_hccr **hccr,
+							  struct xhci_hcor **hcor,
+							  bus_addr_t *dma_offset)
+{
+	struct ExecBase *SysBase = unit->sysBase;
+	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+	if (DeviceTreeBase == NULL)
+		return -1;
+
+	APTR key = DT_OpenKey((CONST_STRPTR)EMU68_RP1_XHCI_NODE);
+	APTR reg = DT_FindProperty(key, (CONST_STRPTR) "reg");
+	APTR irqs = DT_FindProperty(key, (CONST_STRPTR) "gic-irqs");
+	APTR dma_hi = DT_FindProperty(key, (CONST_STRPTR) "dma-hi");
+	DT_CloseKey(key);
+	APTR mmio = DT_OpenKey((CONST_STRPTR)EMU68_MMIO_NODE);
+	APTR rp1 = mmio ? DT_FindProperty(mmio, (CONST_STRPTR)EMU68_MMIO_RP1) : NULL;
+	if (mmio)
+		DT_CloseKey(mmio);
+
+	if (irqs == NULL || DT_GetPropLen(irqs) < ((ULONG)index + 1) * sizeof(__be32) ||
+		dma_hi == NULL || DT_GetPropLen(dma_hi) != sizeof(__be32) ||
+		rp1 == NULL || DT_GetPropLen(rp1) != EMU68_MMIO_CELLS * sizeof(__be32))
+	{
+		Kprintf("[rp1-xhci] %s: Emu68 gives no interrupt, DMA address or RP1 registers for controller %ld\n", __func__, index);
+		return -1;
+	}
+
+	const u32 irq = be32(((const __be32 *)DT_GetPropValue(irqs))[index]);
+	const __be32 *span = DT_GetPropValue(rp1);
+	const u32 rp1_irq = irq - RP1_GIC_IRQ_BASE;
+	if (irq < RP1_GIC_IRQ_BASE || rp1_irq >= RP1_NUM_IRQS || be32(span[3]) < RP1_IRQ_BLOCK_END)
+	{
+		Kprintf("[rp1-xhci] %s: interrupt %lu is not one of the RP1's\n", __func__, (ULONG)irq);
+		return -1;
+	}
+
+	/* The names the Pi 5 beta's own xhci.device claims them by */
+	CONST_STRPTR name = (CONST_STRPTR)(index == 0 ? "bcm2712-xhci-0" : "bcm2712-xhci-1");
+	if (!hw_claim_take(SysBase, &unit->onboard_claim, name))
+	{
+		Kprintf("[rp1-xhci] %s: %s is in use by another driver\n", __func__, name);
+		return -1;
+	}
+
+	unit->irq_line = irq;
+	*dma_offset = (bus_addr_t)be32(*(const __be32 *)DT_GetPropValue(dma_hi)) << 32;
+	unit->rp1_irq_config = (UBYTE *)be32(span[2]) + RP1_IRQ_CONFIG(rp1_irq);
+	*hccr = (struct xhci_hccr *)be32(((const __be32 *)DT_GetPropValue(reg))[index * EMU68_RP1_XHCI_REG_CELLS]);
+	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
+
+	APTR node = rp1_xhci_node(DeviceTreeBase, rp1_irq);
+	if (node != NULL)
+		dwc3_apply_settings(DeviceTreeBase, node, (UBYTE *)*hccr);
+	else
+		Kprintf("[rp1-xhci] %s: no device tree node for controller %ld, its settings stay as they are\n", __func__, index);
+
+	Kprintf("[rp1-xhci] %s: controller %ld: hccr %lx hcor %lx irq %lu irq_config %lx dma offset %08lx_%08lx\n",
+			__func__, index, *hccr, *hcor, (ULONG)irq, unit->rp1_irq_config,
+			(ULONG)u64_hi32(*dma_offset), (ULONG)u64_lo32(*dma_offset));
+	return 0;
+}
+
 static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *pd)
 {
 #ifndef DEBUG
@@ -140,26 +277,39 @@ static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *
 #define PCI_VENDOR_ID_VIA 0x1106
 #define PCI_DEVICE_ID_VIA_VL805 0x3483
 
-/* Derive controller quirks from the PCI identity (mirrors the VL805 entries in
- * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller:
- * Linux applies only system-PM quirks there, but its USB2 port goes deaf to
- * attach and detach once software disables it (measured on a CM4), so port
- * disables are ignored. */
-static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ctrl, struct pci_dev *pd)
+/**
+ * xhci_detect_quirks() - Set the quirks of a unit's controller.
+ * @unit: the unit; its controller is set already
+ * @ctrl: the controller; its pci_dev is set already
+ */
+static void xhci_detect_quirks(const struct XHCIUnit *unit, struct xhci_ctrl *ctrl)
 {
-	if (!pd)
+	struct Library *pcielibBase = unit->device->pcieBase;
+	struct pci_dev *pd = ctrl->pci_dev;
+
+	switch (unit->controller)
 	{
+	case XHCI_RP1:
+		ctrl->quirks |= XHCI_QUIRK_ERSTBA_HI_FIRST;
+		Kprintf("[xhci] %s: RP1 controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
+		break;
+	case XHCI_BCM2711:
+		/* Linux applies only system-PM quirks here, but the USB2 port goes deaf
+		 * to attach and detach once software disables it (measured on a CM4), so
+		 * port disables are ignored. */
 		ctrl->quirks |= XHCI_QUIRK_BROKEN_PORT_PED;
 		Kprintf("[xhci] %s: onboard controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
-		return;
-	}
-
-	if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
-	{
-		ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
-		ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
-		Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
-				__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		break;
+	case XHCI_PCI:
+		/* By PCI identity, as the VL805 entries in Linux xhci_pci_quirks */
+		if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
+		{
+			ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
+			ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
+			Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
+					__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		}
+		break;
 	}
 }
 
@@ -187,7 +337,8 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	return 0;
 }
 
-static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
+/* @index: which of the PCI xHCI controllers, from 0 */
+static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 							   struct xhci_hccr **ret_hccr,
 							   struct xhci_hcor **ret_hcor,
 							   struct XHCIDevice *device)
@@ -195,16 +346,15 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
-		Kprintf("[xhci] %s: No PCI library available for unit %ld\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: No PCI library available for PCI controller %ld\n", __func__, index);
 		return UHIOERR_BADPARAMS;
 	}
 
 	struct Library *pcielibBase = device->pcieBase;
 
-	/* Find the (unitNumber)th PCIe xHCI controller (unit 0 is always onboard;
-	 * pcie.library handles bus init + VL805 firmware reload on first open). */
+	/* pcie.library handles bus init + VL805 firmware reload on first open */
 	struct pci_dev *pd = NULL;
-	for (LONG i = 0; i < unitNumber; i++)
+	for (LONG i = 0; i <= index; i++)
 	{
 		pd = pci_find_class(0x0C0330, pd);
 		if (!pd)
@@ -212,7 +362,7 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 	}
 	if (!pd)
 	{
-		Kprintf("[xhci] %s: Failed to find XHCI PCI device (unit %ld)\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: Failed to find XHCI PCI device %ld\n", __func__, index);
 		return UHIOERR_BADPARAMS;
 	}
 
@@ -243,7 +393,8 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 }
 
 static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
-							struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+							struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+							bus_addr_t dma_offset)
 {
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
@@ -265,7 +416,8 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	xhci_ctrl->clock = clock;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
-	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
+	xhci_ctrl->dma_offset = dma_offset;
+	xhci_detect_quirks(unit, xhci_ctrl);
 
 	s32 result = xhci_register(xhci_ctrl, hccr, hcor);
 	if (result)
@@ -341,13 +493,31 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber)
 	struct xhci_hccr *hccr;
 	struct xhci_hcor *hcor;
 	struct pci_dev *pci_dev = NULL;
-	s32 result = (unitNumber == 0)
-		? unit_init_onboard_xhci(unit, &hccr, &hcor)
-		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, unit->device);
+	bus_addr_t dma_offset = 0; /* only the RP1's controllers have one */
+	/* The controllers on the board come first: the RP1's two on a Pi 5, else
+	 * the BCM2711's one.  The PCI ones follow. */
+	const LONG rp1_count = rp1_xhci_count(SysBase);
+	const LONG onboard_count = rp1_count > 0 ? rp1_count : 1;
+	s32 result;
+	if (unitNumber < 0 || unitNumber >= onboard_count)
+	{
+		unit->controller = XHCI_PCI;
+		result = unit_init_pcie_xhci(unitNumber - onboard_count, &pci_dev, &hccr, &hcor, unit->device);
+	}
+	else if (rp1_count > 0)
+	{
+		unit->controller = XHCI_RP1;
+		result = unit_init_rp1_xhci(unit, unitNumber, &hccr, &hcor, &dma_offset);
+	}
+	else
+	{
+		unit->controller = XHCI_BCM2711;
+		result = unit_init_onboard_xhci(unit, &hccr, &hcor);
+	}
 	if (result != UHIOERR_NO_ERROR)
 		goto err_release;
 
-	result = unit_attach_xhci(unit, pci_dev, hccr, hcor);
+	result = unit_attach_xhci(unit, pci_dev, hccr, hcor, dma_offset);
 	if (result != UHIOERR_NO_ERROR)
 		goto err_release;
 

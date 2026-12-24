@@ -480,30 +480,24 @@ void xhci_ep_set_idle(struct ep_context *ep_ctx)
         xhci_ep_schedule_next(ep_ctx);
 }
 
-/* FALSE = the endpoint is FAILED and trb_addrs is already freed: the caller
- * must not touch the array or hand the TD to the hardware, and still owns the
+/* FALSE = the endpoint is FAILED and trbs is already freed: the caller
+ * must not touch the list or hand the TD to the hardware, and still owns the
  * request's disposal (same contract as the RT variant below).  The TD lands
  * on ep_ring's own list. */
 BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
-                           struct xhci_xfer *req, dma_addr_t *trb_addrs,
-                           u32 trb_count, u32 trb_cap)
+                           struct xhci_xfer *req, const struct xhci_trb_list *trbs)
 {
-    if (!trb_addrs || trb_count == 0)
+    if (!trbs->trb || trbs->count == 0)
     {
         Kprintf("Invalid TRB list for EP %lu\n", (ULONG)ep_ctx->ep_index);
         xhci_ep_set_failed(ep_ctx);
         return FALSE;
     }
 
-    BOOL result = xhci_td_add(xhci_ring_get_td_list(ep_ring),
-                              req,
-                              trb_addrs,
-                              trb_count,
-                              trb_cap);
-    if (!result)
+    if (!xhci_td_add(xhci_ring_get_td_list(ep_ring), req, trbs))
     {
         Kprintf("Failed to add TD to active list\n");
-        xhci_td_trb_addrs_free(ep_ctx->udev->controller, trb_addrs, trb_cap);
+        xhci_trb_list_free(ep_ctx->udev->controller, trbs);
         xhci_ep_set_failed(ep_ctx);
         return FALSE;
     }
@@ -515,13 +509,12 @@ BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
 /* RT ISO submission: the TD owns the mapped span; the endpoint stays in
  * RT_ISO_RUNNING.  Default ring only — RT-ISO endpoints never have streams. */
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              const struct xhci_rt_td_desc *desc, dma_addr_t *trb_addrs, u32 trb_count)
+                              const struct xhci_rt_td_desc *desc, const struct xhci_trb_list *trbs)
 {
-    if (!xhci_td_add_rt(ep_default_tds(ep_ctx), span, desc, trb_addrs, trb_count))
+    if (!xhci_td_add_rt(ep_default_tds(ep_ctx), span, desc, trbs))
     {
         Kprintf("Failed to add RT TD to active list\n");
-        /* an RT TD's count is its cap (xhci_td_add_rt) */
-        xhci_td_trb_addrs_free(ep_ctx->udev->controller, trb_addrs, trb_count);
+        xhci_trb_list_free(ep_ctx->udev->controller, trbs);
         xhci_ep_set_failed(ep_ctx);
         return FALSE;
     }
@@ -595,7 +588,7 @@ static void ep_suspend_parked(struct ep_context *ep_ctx)
 /* Issue one command of the recovery.  flags are the command's own TRB bits
  * (TRB_SP, TRB_TSP), 0 for most.  FALSE = it could not be queued and the
  * endpoint is FAILED. */
-static BOOL ep_command(struct ep_context *ep_ctx, trb_type cmd, u32 flags, struct xhci_ring *ring, dma_addr_t deq)
+static BOOL ep_command(struct ep_context *ep_ctx, trb_type cmd, u32 flags, struct xhci_ring *ring, bus_addr_t deq)
 {
     if (!xhci_queue_ep_command(ep_ctx->udev, ep_ctx->ep_index, cmd, flags, ring, deq))
     {
@@ -626,7 +619,7 @@ static void ep_want_stop(struct ep_context *ep_ctx)
     }
 }
 
-/* The dequeue pointer the controller saved for one ring when the endpoint
+/* The TRB of the dequeue pointer the controller saved for one ring when the endpoint
  * stopped or halted - only then is it defined (xHCI 6.2.3, 6.2.4.1).  Plain
  * ring: the output endpoint context.  Stream ring: the stream context array,
  * which the controller brings up to date for every stream before the endpoint
@@ -634,13 +627,13 @@ static void ep_want_stop(struct ep_context *ep_ctx)
  * that device-written array.  SCT and DCS are stripped: the DCS write-back is not
  * trusted (VL805 broken-DCS), the TD tracker takes the cycle from the TRB
  * itself. */
-static dma_addr_t ep_ring_stopped_deq(struct ep_context *ep_ctx, u16 slot)
+static const union xhci_trb *ep_ring_stopped_trb(struct ep_context *ep_ctx, u16 slot)
 {
-    if (!ep_ctx->streams)
-        return (dma_addr_t)xhci_get_endpoint_deq_ptr(ep_ctx->udev, ep_ctx->ep_index);
+    const bus_addr_t deq = ep_ctx->streams
+                               ? le64(ep_ctx->streams->ctx_array[slot + 1].stream_ring)
+                               : xhci_get_endpoint_deq_ptr(ep_ctx->udev, ep_ctx->ep_index);
 
-    u64 entry = le64(ep_ctx->streams->ctx_array[slot + 1].stream_ring);
-    return (dma_addr_t)(entry & ~0xFULL);
+    return xhci_ram_ptr(ep_ctx->udev->controller, deq & ~(bus_addr_t)(sizeof(union xhci_trb) - 1));
 }
 
 /* Start a Stopped endpoint on the transfers that stayed queued on it.
@@ -741,8 +734,8 @@ static void ep_service(struct ep_context *ep_ctx)
         for (u16 slot = 0; slot < ep_ring_count(ep_ctx); ++slot)
         {
             struct xhci_ring *ring = ep_ring_by_slot(ep_ctx, slot);
-            const dma_addr_t deq = xhci_td_retire(xhci_ring_get_td_list(ring), &ep_ctx->abort_reqs, now_us,
-                                                  ep_ring_stopped_deq(ep_ctx, slot), flush);
+            const bus_addr_t deq = xhci_td_retire(xhci_ring_get_td_list(ring), &ep_ctx->abort_reqs, now_us,
+                                                  ep_ring_stopped_trb(ep_ctx, slot), flush);
 
             if (deq && !ep_command(ep_ctx, TRB_SET_DEQ, 0, ring, deq))
                 return; /* FAILED */
@@ -1122,7 +1115,7 @@ void xhci_ep_request_drop(struct ep_context *ep_ctx)
         {
             struct xhci_ring *ring = ep_ring_by_slot(ep_ctx, 0);
             xhci_queue_ep_command(ep_ctx->udev, ep_ctx->ep_index, TRB_SET_DEQ, 0, ring,
-                                  xhci_ring_get_new_dequeue_ptr(ring));
+                                  xhci_ring_get_new_dequeue_ptr(ep_ctx->udev->controller, ring));
         }
         return;
     }
@@ -1265,9 +1258,9 @@ u8 xhci_ep_streams_max_pstreams(struct ep_context *ep_ctx)
     return ep_ctx->streams ? ep_ctx->streams->max_pstreams : 0;
 }
 
-dma_addr_t xhci_ep_streams_array_dma(struct ep_context *ep_ctx)
+bus_addr_t xhci_ep_streams_array_bus_addr(struct ep_context *ep_ctx)
 {
-    return ep_ctx->streams ? (dma_addr_t)ep_ctx->streams->ctx_array : 0;
+    return ep_ctx->streams ? xhci_bus_addr(ep_ctx->udev->controller, ep_ctx->streams->ctx_array) : 0;
 }
 
 struct xhci_ring *xhci_ep_get_ring_for_stream(struct ep_context *ep_ctx, u16 stream_id)
@@ -1346,7 +1339,7 @@ s8 xhci_ep_streams_build(struct ep_context *ep_ctx, u16 num_streams, u8 max_pstr
 
         /* deq | DCS from the fresh ring, plus the primary-TR context type */
         st->ctx_array[id].stream_ring =
-            le64((u64)xhci_ring_get_new_dequeue_ptr(ring) | SCT_FOR_CTX(SCT_PRI_TR));
+            le64(xhci_ring_get_new_dequeue_ptr(ctrl, ring) | SCT_FOR_CTX(SCT_PRI_TR));
     }
     /* MUST stay clean+invalidate (flags 0): the xHC WRITES stream contexts
      * (it saves TR Dequeue Pointers into this array on stream switches and
@@ -1370,7 +1363,7 @@ fail:
  * bounded scan of the endpoint's rings (≤63 on a streams endpoint, each with
  * a final-TRB fast pass).  A mid-TD short sets *deferred on the owning list
  * and stops the scan. */
-BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
+BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred)
 {
@@ -1379,7 +1372,7 @@ BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
     for (u16 slot = 0; slot < ep_ring_count(ep_ctx); ++slot)
     {
         struct xhci_td_list *tds = xhci_ring_get_td_list(ep_ring_by_slot(ep_ctx, slot));
-        if (xhci_td_complete_by_trb(tds, trb_addr, residue, short_packet, out, deferred))
+        if (xhci_td_complete_by_trb(tds, trb, residue, short_packet, out, deferred))
         {
             ep_ctx->soft_retries = 0; /* the next transfer has its own */
             return TRUE;
@@ -1396,7 +1389,7 @@ BOOL xhci_ep_tds_in_flight(struct ep_context *ep_ctx)
     return !ep_tds_empty(ep_ctx);
 }
 
-dma_addr_t xhci_ep_ring_oldest_trb(struct xhci_ring *ring)
+union xhci_trb *xhci_ep_ring_oldest_trb(struct xhci_ring *ring)
 {
     return xhci_td_oldest_trb(xhci_ring_get_td_list(ring));
 }

@@ -233,7 +233,7 @@ u32 xhci_get_hardware_address(struct usb_device *udev);
 u32 xhci_read_hw_ep_state(struct usb_device *udev, u8 ep_index);
 u32 xhci_read_hw_ep_type(struct usb_device *udev, u8 ep_index);
 u32 xhci_read_hw_ep_interval(struct usb_device *udev, u8 ep_index);
-u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
+bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
 
 void xhci_setup_addressable_virt_dev(struct usb_device *udev);
 

@@ -86,7 +86,7 @@ void xhci_submit_giveback(struct usb_device *udev, struct ep_context *ep_ctx)
 	}
 }
 
-inline static dma_addr_t xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, struct xhci_xfer *io)
+inline static union xhci_trb *xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, struct xhci_xfer *io)
 {
 	/* Queue setup TRB - see section 6.4.1.2.1 */
 	u32 field3 = TRB_IDT | TRB_TYPE(TRB_SETUP);
@@ -114,7 +114,7 @@ inline static dma_addr_t xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, 
 								 field3);																						 /* field 3 */
 }
 
-inline static dma_addr_t xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring, struct xhci_xfer *io)
+inline static union xhci_trb *xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring, struct xhci_xfer *io)
 {
 	/*
 	 * Queue status TRB -
@@ -177,8 +177,8 @@ inline static u32 xhci_td_remainder(u32 transferred,
 }
 
 /* How xhci_ring_enqueue_data_trbs() shapes a TD's data TRBs.  Every caller
- * names end_bits; of the rest it names only what it needs (0, FALSE, NULL is
- * the plain case). */
+ * names ctrl and end_bits; of the rest it names only what it needs (0, FALSE,
+ * NULL is the plain case). */
 struct data_trb_opts
 {
 	u32 first_type_bits;		 /* TRB type (+ extras) of the first TRB: NORMAL,
@@ -197,9 +197,9 @@ struct data_trb_opts
 	struct xhci_dma_span *align; /* align the TD at Link TRBs; the span is the
 								  * TD's data, and holds any link piece taken
 								  * for it.  NULL: no alignment */
-	struct xhci_ctrl *ctrl;		 /* needed only with align: the controller whose
-								  * bounce_link pool supplies the link-piece
-								  * slot */
+	struct xhci_ctrl *ctrl;		 /* the controller: its bus addresses, and with
+								  * align its bounce_link pool for the
+								  * link-piece slot */
 };
 
 /*
@@ -265,9 +265,9 @@ static inline void extent_cursor_advance(struct extent_cursor *cur, u32 step)
 static inline struct xhci_dma_extent extent_cursor_trb_buf(const struct extent_cursor *cur)
 {
 	const struct xhci_dma_extent *ext = &cur->extents[cur->ext];
-	const dma_addr_t addr = ext->addr + cur->off;
+	UBYTE *const addr = ext->addr + cur->off;
 	const u32 rest = ext->length - cur->off;
-	const u32 to_boundary = TRB_MAX_BUFF_SIZE - (addr & (TRB_MAX_BUFF_SIZE - 1));
+	const u32 to_boundary = TRB_MAX_BUFF_SIZE - ((uintptr_t)addr & (TRB_MAX_BUFF_SIZE - 1));
 	return (struct xhci_dma_extent){addr, (rest < to_boundary) ? rest : to_boundary};
 }
 
@@ -315,7 +315,7 @@ static inline void align_at_link(struct xhci_ring *ep_ring, const struct data_tr
 	const APTR slot = xhci_dma_span_link_piece(opts->ctrl, opts->align, offset, piece_len);
 	if (!slot)
 		return;
-	buf->addr = (dma_addr_t)slot;
+	buf->addr = slot;
 	buf->length = piece_len;
 	PERF_ADD(&opts->ctrl->perf, XP_LINK_PIECE, link_t0);
 }
@@ -354,28 +354,26 @@ static inline u32 data_trb_control(const struct xhci_ring *ep_ring, const struct
  * @ep_ring: transfer ring.
  * @extents: the mapped buffer's DMA extents (xhci_dma_span_extents()).
  * @n_extents: entries in @extents.
- * @td_trb_addrs: receives the ring address of each TRB emitted (finalizing the
- *	first TRB, TD teardown and cancellation use them).
+ * @trbs: gets each TRB emitted (finalizing the first TRB, TD teardown and
+ *	cancellation use them); has room for the count xhci_ring_calc_data_trbs()
+ *	gives, plus one per Link TRB crossed with opts->align.
  * @opts: how to shape them.
  *
  * One TRB per 64 KB address window of each extent; in an opts->align TD the
  * TRB before a Link TRB may be cut or replaced (align_at_link()).  Chain, TD
  * Size and the interrupt bits follow the bytes still to come, not a
  * precomputed count.  A zero-length TD is one TRB.
- *
- * Return: the number of TRBs emitted; with opts->align at most the count
- * xhci_ring_calc_data_trbs() gives plus one per Link TRB crossed.
  */
-inline static u32 xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring,
+inline static void xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring,
 											  const struct xhci_dma_extent *extents, u32 n_extents,
-											  dma_addr_t *td_trb_addrs, const struct data_trb_opts *opts)
+											  struct xhci_trb_list *trbs, const struct data_trb_opts *opts)
 {
 	u32 td_len = 0;
 	for (u32 i = 0; i < n_extents; ++i)
 		td_len += extents[i].length;
 
 	struct extent_cursor cur = {.extents = extents, .n_extents = n_extents};
-	u32 emitted = 0;
+	BOOL first = TRUE;
 	u32 offset = 0;
 	do
 	{
@@ -383,28 +381,26 @@ inline static u32 xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring,
 		align_at_link(ep_ring, opts, offset, td_len, &buf);
 
 		const BOOL more = offset + buf.length < td_len;
-		const u32 control = data_trb_control(ep_ring, opts, emitted == 0, more);
+		const u32 control = data_trb_control(ep_ring, opts, first, more);
 		const u32 remainder = xhci_td_remainder(offset, buf.length, td_len, ep_ring->max_packet_size, more);
-		td_trb_addrs[emitted++] = xhci_ring_enqueue_trb_ns(ep_ring, opts->within_td || more,
-														   buf.addr, /* field 0 (dma_addr_t is 32-bit) */
-														   0,		 /* field 1 */
-														   TRB_LEN(buf.length) | TRB_TD_SIZE(remainder) | TRB_INTR_TARGET(0),
-														   control);
+		const bus_addr_t bus_addr = xhci_bus_addr(opts->ctrl, buf.addr);
+		xhci_trb_list_add(trbs, xhci_ring_enqueue_trb_ns(ep_ring, opts->within_td || more,
+														 u64_lo32(bus_addr), u64_hi32(bus_addr),
+														 TRB_LEN(buf.length) | TRB_TD_SIZE(remainder) | TRB_INTR_TARGET(0),
+														 control));
 
+		first = FALSE;
 		offset += buf.length;
 		extent_cursor_advance(&cur, buf.length);
 	} while (offset < td_len);
-
-	return emitted;
 }
 
-/* Setup, data stage, status: return the TRBs emitted. */
-inline static u32 xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, struct xhci_xfer *io,
+/* Setup, data stage, status. */
+inline static void xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, struct xhci_xfer *io,
 												 const struct xhci_dma_extent *extents, u32 n_extents,
-												 dma_addr_t *td_trb_addrs)
+												 struct xhci_trb_list *trbs)
 {
-	u32 n = 0;
-	td_trb_addrs[n++] = xhci_ring_enqueue_setup_trb(ep_ring, io);
+	xhci_trb_list_add(trbs, xhci_ring_enqueue_setup_trb(ep_ring, io));
 
 	if (io->data_length > 0)
 	{
@@ -414,23 +410,24 @@ inline static u32 xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, stru
 			.isp = td_isp(is_in),
 			.end_bits = td_isp(is_in), /* the status TRB has the IOC */
 			.within_td = TRUE,		   /* between the setup and status TRBs */
+			.ctrl = io->ctrl,
 		};
-		n += xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, &td_trb_addrs[n], &opts);
+		xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, trbs, &opts);
 	}
 
-	td_trb_addrs[n++] = xhci_ring_enqueue_status_trb(ep_ring, io);
-	return n;
+	xhci_trb_list_add(trbs, xhci_ring_enqueue_status_trb(ep_ring, io));
 }
 
-/* A bulk, interrupt or (non-RT) iso TD: return the TRBs emitted. */
-inline static u32 xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, struct xhci_xfer *io,
+/* A bulk, interrupt or (non-RT) iso TD. */
+inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, struct xhci_xfer *io,
 													 const struct xhci_dma_extent *extents, u32 n_extents,
-													 dma_addr_t *td_trb_addrs, u32 iso_extra_bits)
+													 struct xhci_trb_list *trbs, u32 iso_extra_bits)
 {
 	struct data_trb_opts opts = {
 		.first_type_bits = TRB_TYPE(TRB_NORMAL),
 		.isp = td_isp(io->direction == XHCI_DIR_IN),
 		.end_bits = TRB_IOC,
+		.ctrl = io->ctrl,
 	};
 	if (io->type == UHCD_EPTYPE_ISO)
 	{
@@ -443,9 +440,8 @@ inline static u32 xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, 
 	{
 		/* bulk, interrupt: aligned at Link TRBs */
 		opts.align = &io->data_span;
-		opts.ctrl = io->ctrl;
 	}
-	return xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, td_trb_addrs, &opts);
+	xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, trbs, &opts);
 }
 
 inline static void xhci_ring_finalize_first_trb(struct usb_device *udev, struct xhci_ring *ep_ring, struct xhci_generic_trb *start_trb, BOOL defer_doorbell)
@@ -479,7 +475,7 @@ inline static u32 xhci_ring_calc_data_trbs(const struct xhci_dma_extent *extents
 	for (u32 i = 0; i < n_extents; ++i)
 	{
 		if (extents[i].length)
-			num_trbs += DIV_CEIL((extents[i].addr & (TRB_MAX_BUFF_SIZE - 1)) + extents[i].length, TRB_MAX_BUFF_SIZE);
+			num_trbs += DIV_CEIL(((uintptr_t)extents[i].addr & (TRB_MAX_BUFF_SIZE - 1)) + extents[i].length, TRB_MAX_BUFF_SIZE);
 	}
 	return num_trbs ? num_trbs : 1;
 }
@@ -582,17 +578,17 @@ enum td_reserve_status
 	TD_RESERVE_NO_MEM,
 };
 
-/* Ring-room policy and TRB-address bookkeeping shared by the request and
+/* Ring-room policy and TRB-list bookkeeping shared by the request and
  * RT-ISO submit paths: room check by position (xhci_ring_td_fits()) with one
- * grow attempt and recheck, the td_trb_addrs allocation, and ring preparation.
+ * grow attempt and recheck, the allocation of trbs, and ring preparation.
  * Failure *disposition* (queue-for-later vs unmap-and-reject) stays with the
  * caller. */
 inline static enum td_reserve_status td_reserve_and_prepare(struct xhci_ctrl *ctrl,
 															struct xhci_ring *ep_ring,
 															u32 num_trbs,
-															dma_addr_t **td_trb_addrs_out)
+															struct xhci_trb_list *trbs)
 {
-	const dma_addr_t oldest = xhci_ep_ring_oldest_trb(ep_ring);
+	const union xhci_trb *oldest = xhci_ep_ring_oldest_trb(ep_ring);
 	if (!xhci_ring_td_fits(ep_ring, num_trbs, oldest))
 	{
 		KprintfT("Ring full, needed %lu TRBs, attempting grow\n", (ULONG)num_trbs);
@@ -601,8 +597,7 @@ inline static enum td_reserve_status td_reserve_and_prepare(struct xhci_ctrl *ct
 			return TD_RESERVE_NO_ROOM;
 	}
 
-	dma_addr_t *td_trb_addrs = xhci_td_trb_addrs_alloc(ctrl, num_trbs);
-	if (!td_trb_addrs)
+	if (!xhci_trb_list_alloc(ctrl, trbs, num_trbs))
 	{
 		Kprintf("Failed to alloc TD TRB list\n");
 		return TD_RESERVE_NO_MEM;
@@ -611,7 +606,6 @@ inline static enum td_reserve_status td_reserve_and_prepare(struct xhci_ctrl *ct
 	/* Walk the enqueue pointer off any link TRB so TRB emission starts on a
 	 * data slot with the correct cycle state. */
 	prepare_ring(ep_ring);
-	*td_trb_addrs_out = td_trb_addrs;
 	return TD_RESERVE_OK;
 }
 
@@ -648,8 +642,8 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 	}
 
 	PERF_T0(&ctrl->perf, emit_t0);
-	dma_addr_t *td_trb_addrs;
-	switch (td_reserve_and_prepare(ctrl, ep_ring, num_trbs, &td_trb_addrs))
+	struct xhci_trb_list trbs;
+	switch (td_reserve_and_prepare(ctrl, ep_ring, num_trbs, &trbs))
 	{
 	case TD_RESERVE_NO_ROOM:
 		/* The io keeps its mapping (and its already-copied bounce payload)
@@ -664,27 +658,26 @@ enum xhci_submit_status xhci_submit_td(struct usb_device *udev, struct ep_contex
 		break;
 	}
 
-	u32 emitted;
 	if (io->type == UHCD_EPTYPE_CONTROL)
-		emitted = xhci_ring_enqueue_control_trbs(ep_ring, io, extents, n_extents, td_trb_addrs);
+		xhci_ring_enqueue_control_trbs(ep_ring, io, extents, n_extents, &trbs);
 	else
 	{
 		const u32 iso_extra_bits = (io->type == UHCD_EPTYPE_ISO)
 									   ? TRB_SIA | iso_burst_bits(udev, ep_ctx, io->data_length)
 									   : 0;
-		emitted = xhci_ring_enqueue_non_control_trbs(ep_ring, io, extents, n_extents, td_trb_addrs, iso_extra_bits);
+		xhci_ring_enqueue_non_control_trbs(ep_ring, io, extents, n_extents, &trbs, iso_extra_bits);
 	}
 
-	if (!xhci_ep_set_receiving(ep_ctx, ep_ring, io, td_trb_addrs, emitted, num_trbs))
+	if (!xhci_ep_set_receiving(ep_ctx, ep_ring, io, &trbs))
 	{
-		/* The endpoint is FAILED and td_trb_addrs is freed; the emitted TRBs
+		/* The endpoint is FAILED and trbs is freed; the emitted TRBs
 		 * are never handed over (the first TRB's cycle bit stays inverted) and
 		 * the recovery flush re-arms the ring past them. */
 		xhci_dma_span_unmap(ctrl, &io->data_span, 0);
 		*err = io->error = UHIOERR_OUTOFMEMORY;
 		return XHCI_SUBMIT_FAILED;
 	}
-	xhci_ring_finalize_first_trb(udev, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], FALSE);
+	xhci_ring_finalize_first_trb(udev, ep_ring, &trbs.trb[0]->generic, FALSE);
 	PERF_ADD(&ctrl->perf, XP_SUBMIT_EMIT, emit_t0);
 
 	if (io->type == UHCD_EPTYPE_BULK)
@@ -726,8 +719,8 @@ s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
 	const u32 n_extents = xhci_dma_span_extents(&span, extents);
 	const u32 num_trbs = xhci_ring_calc_data_trbs(extents, n_extents);
 
-	dma_addr_t *td_trb_addrs;
-	switch (td_reserve_and_prepare(ctrl, ep_ring, num_trbs, &td_trb_addrs))
+	struct xhci_trb_list trbs;
+	switch (td_reserve_and_prepare(ctrl, ep_ring, num_trbs, &trbs))
 	{
 	case TD_RESERVE_NO_ROOM:
 		xhci_dma_span_unmap(ctrl, &span, 0);
@@ -747,17 +740,18 @@ s8 xhci_submit_rt_td(struct usb_device *udev, struct ep_context *ep_ctx,
 		.first_type_bits = TRB_TYPE(TRB_ISOC) | iso_bits,
 		.isp = td_isp(dir == XHCI_DIR_IN),
 		.end_bits = rt_signal_end_bits(desc->signal),
+		.ctrl = ctrl,
 	};
-	const u32 emitted = xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, td_trb_addrs, &opts);
+	xhci_ring_enqueue_data_trbs(ep_ring, extents, n_extents, &trbs, &opts);
 
-	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, desc, td_trb_addrs, emitted))
+	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, desc, &trbs))
 	{
-		/* the endpoint is FAILED now (set_receiving_rt freed td_trb_addrs);
+		/* the endpoint is FAILED now (set_receiving_rt freed trbs);
 		 * the span is still this function's to release */
 		xhci_dma_span_unmap(ctrl, &span, 0);
 		return UHIOERR_OUTOFMEMORY;
 	}
 
-	xhci_ring_finalize_first_trb(udev, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], defer_doorbell);
+	xhci_ring_finalize_first_trb(udev, ep_ring, &trbs.trb[0]->generic, defer_doorbell);
 	return UHIOERR_NO_ERROR;
 }

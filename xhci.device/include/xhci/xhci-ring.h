@@ -285,6 +285,7 @@ struct xhci_intr_reg;
 struct usb_device;
 struct ep_context;
 struct xhci_td_list;
+struct xhci_trb_list;
 
 struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 							BOOL link_trbs, BOOL is_event_ring, u8 ep_index, u32 max_packet_size);
@@ -303,19 +304,19 @@ void xhci_ring_set_stream_id(struct xhci_ring *ring, u16 stream_id);
 void xhci_ring_set_td_list(struct xhci_ring *ring, struct xhci_td_list *td_list);
 struct xhci_td_list *xhci_ring_get_td_list(struct xhci_ring *ring);
 /* Room by position: can num_trbs be queued at the enqueue without entering the
- * segment where the oldest TD on the ring starts (oldest: its first TRB, 0 if
+ * segment where the oldest TD on the ring starts (oldest: its first TRB, NULL if
  * the ring holds none)?  See xhci-ring.c. */
-BOOL xhci_ring_td_fits(struct xhci_ring *ring, u32 num_trbs, dma_addr_t oldest);
+BOOL xhci_ring_td_fits(struct xhci_ring *ring, u32 num_trbs, const union xhci_trb *oldest);
 
 void xhci_ring_consume_event(struct xhci_ctrl *ctrl);
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl);
 union xhci_trb *xhci_ring_get_event_trb(struct xhci_ring *ring);
 
-u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring);
-u32 xhci_ring_get_deq_ptr_for_trb(struct xhci_ring *ring, dma_addr_t trb_addr);
+bus_addr_t xhci_ring_get_new_dequeue_ptr(const struct xhci_ctrl *ctrl, struct xhci_ring *ring);
+bus_addr_t xhci_ring_get_deq_ptr_for_trb(const struct xhci_ctrl *ctrl, struct xhci_ring *ring, union xhci_trb *trb);
 
 void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size);
-void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index);
+void xhci_ring_patch_trbs_to_noop(struct xhci_ring *ring, const struct xhci_trb_list *trbs, u32 start_index);
 
 /* The endpoint part of a command.  Only Stop Endpoint, Reset Endpoint and Set
  * TR Dequeue have one. */
@@ -330,8 +331,8 @@ struct xhci_ep_cmd
  * (an input context, a new dequeue pointer; 0 if nothing); ep is NULL for a
  * command that addresses no endpoint.  The ring layer adds what addresses a
  * stream's ring. */
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, trb_type cmd, u32 slot_id, u64 address,
-									 const struct xhci_ep_cmd *ep);
-void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct xhci_intr_reg *ir_set);
+union xhci_trb *xhci_ring_enqueue_command(struct xhci_ring *ring, trb_type cmd, u32 slot_id, bus_addr_t address,
+										  const struct xhci_ep_cmd *ep);
+void xhci_ring_setup_erst(struct xhci_ctrl *ctrl);
 
 #endif /* __XHCI_RING_H */

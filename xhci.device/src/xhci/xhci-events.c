@@ -360,7 +360,7 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 
     const u32 flags = le32(event->trans_event.flags);
     const u8 ep_index = TRB_TO_EP_INDEX(flags);
-    const u64 trb_addr = le64(event->trans_event.buffer);
+    const bus_addr_t trb_addr = le64(event->trans_event.buffer);
     const u32 transfer_len = le32(event->trans_event.transfer_len);
     const xhci_comp_code comp = GET_COMP_CODE(transfer_len);
 
@@ -422,7 +422,7 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
     BOOL refill = FALSE;
     do
     {
-        if (!xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
+        if (!xhci_ep_complete_by_trb(ep_ctx, xhci_ram_ptr(udev->controller, trb_addr),
                                      EVENT_TRB_LEN(transfer_len),
                                      comp == COMP_SHORT_TX,
                                      &done, &deferred))

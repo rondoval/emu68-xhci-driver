@@ -188,16 +188,50 @@ static s32 xhci_pci_int_enable(struct XHCIUnit *unit)
 	return 0;
 }
 
+/* Bits of the RP1's register for one interrupt (unit->rp1_irq_config; MSIX_CFG in Linux) */
+#define RP1_IRQ_ENABLE (1UL << 0)
+#define RP1_IRQ_IACK (1UL << 2)    /* the last message was handled */
+#define RP1_IRQ_IACK_EN (1UL << 3) /* send no further message before an IACK */
+/* The register's copies: a 1 written there sets or clears that bit, the others stay.
+ * These offsets hold for the RP1's interrupt block only. */
+#define RP1_IRQ_SET 0x800UL
+#define RP1_IRQ_CLR 0xC00UL
+
+/*
+ * rp1_int_setup - let the RP1 send interrupts without an acknowledge for each.
+ *
+ * Emu68 turns IACK_EN on: after one message the RP1 waits for an IACK, which our
+ * interrupt handler does not send, so no second interrupt would come.  The device
+ * tree calls these interrupts edge-triggered, and those need no IACK: closing the
+ * gate (IMAN.IE) drops the line, and opening it over a pending interrupt raises it
+ * again.  ENABLE and IACK are for a line that is still off, or that a driver before
+ * us left waiting.
+ */
+static void rp1_int_setup(struct XHCIUnit *unit)
+{
+	mmio_write32(RP1_IRQ_IACK_EN, unit->rp1_irq_config + RP1_IRQ_CLR);
+	mmio_write32(RP1_IRQ_ENABLE | RP1_IRQ_IACK, unit->rp1_irq_config + RP1_IRQ_SET);
+}
+
 s32 xhci_int_enable(struct XHCIUnit *unit)
 {
 	xhci_setup_isr(unit);
 
 	s32 result = 0;
 	unit->msi_enabled = FALSE;
-	if (!unit->xhci_ctrl->pci_dev)
+	switch (unit->controller)
+	{
+	case XHCI_RP1:
+		rp1_int_setup(unit);
+		result = AddIntServerEx((ULONG)unit->irq_line, 0, TRUE, &unit->irq_isr);
+		break;
+	case XHCI_BCM2711:
 		result = AddIntServerEx((ULONG)unit->irq_line, 0, FALSE, &unit->irq_isr);
-	else
+		break;
+	case XHCI_PCI:
 		result = xhci_pci_int_enable(unit);
+		break;
+	}
 
 	xhci_irq_start(unit->xhci_ctrl);
 
@@ -213,8 +247,8 @@ void xhci_int_shutdown(struct XHCIUnit *unit)
 
 	xhci_irq_stop(unit->xhci_ctrl);
 
-	if (!unit->xhci_ctrl->pci_dev)
-		RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
-	else
+	if (unit->controller == XHCI_PCI)
 		pci_irq_detach(pcielibBase, unit->xhci_ctrl->pci_dev, &unit->irq_isr);
+	else
+		RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
 }

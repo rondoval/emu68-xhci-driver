@@ -18,7 +18,6 @@
 
 #include <memory.h>
 #include <timing.h>
-#include <xhci/xhci-context.h> /* EP_CTX_CYCLE_MASK */
 #include <xhci/xhci-endpoint.h>
 #include <xhci/xhci-ring.h>
 #include <xhci/xhci-submit.h>
@@ -53,15 +52,13 @@ struct xhci_td
             struct xhci_rt_td_desc desc; /* frame, direction, completion signal */
         } rt;
     } u;
-    dma_addr_t last_trb;   /* trb_addrs[trb_count - 1]: the TRB whose event ends
-                            * it as a rule, the lookup's fast key */
-    u32 length;            /* bytes it carries */
-    u32 trb_count;         /* TRBs written for it */
-    u32 trb_cap;           /* entries trb_addrs was allocated for (its size class) */
-    dma_addr_t *trb_addrs; /* ring address of each of its TRBs, owned by the TD */
-    BOOL short_seen;       /* a short packet ended it before its last TRB, */
-    u32 short_act_len;     /* having moved this many bytes: the length it
-                            * completes with at its last TRB's event */
+    union xhci_trb *last_trb;   /* the last one of trbs: the TRB whose event ends
+                                 * it as a rule, the lookup's fast key */
+    u32 length;                 /* bytes it carries */
+    struct xhci_trb_list trbs;  /* each of its TRBs; the list's array is the TD's */
+    BOOL short_seen;            /* a short packet ended it before its last TRB, */
+    u32 short_act_len;          /* having moved this many bytes: the length it
+                                 * completes with at its last TRB's event */
 };
 
 /* The TDs on one transfer ring. */
@@ -249,15 +246,13 @@ u32 xhci_td_count(struct xhci_td_list *td_list)
 /**
  * td_new() - Put a new TD at the end of a list.
  * @td_list: the ring's TD list.
- * @trb_addrs: ring address of each TRB written for it; the TD takes it over.
- * @trb_count: TRBs written, at least one.
- * @trb_cap: entries @trb_addrs was allocated for.
+ * @trbs: each TRB written for it, at least one; the TD takes its array over.
  *
  * The caller fills in the payload and the length.
  *
- * Return: the TD, NULL when no memory is left (@trb_addrs stays the caller's).
+ * Return: the TD, NULL when no memory is left (@trbs stays the caller's).
  */
-static struct xhci_td *td_new(struct xhci_td_list *td_list, dma_addr_t *trb_addrs, u32 trb_count, u32 trb_cap)
+static struct xhci_td *td_new(struct xhci_td_list *td_list, const struct xhci_trb_list *trbs)
 {
     struct ExecBase *SysBase = td_list->sysBase;
     struct xhci_td *td = slab_zalloc(&td_list->ctrl->td_slab);
@@ -267,10 +262,8 @@ static struct xhci_td *td_new(struct xhci_td_list *td_list, dma_addr_t *trb_addr
         return NULL;
     }
 
-    td->trb_count = trb_count;
-    td->trb_cap = trb_cap;
-    td->trb_addrs = trb_addrs;
-    td->last_trb = trb_addrs[trb_count - 1];
+    td->trbs = *trbs;
+    td->last_trb = trbs->trb[trbs->count - 1];
 
     AddTailMinList(&td_list->list, &td->node);
     td_list->count++;
@@ -281,23 +274,19 @@ static struct xhci_td *td_new(struct xhci_td_list *td_list, dma_addr_t *trb_addr
  * xhci_td_add() - Track the TD of a request.
  * @td_list: the ring's TD list.
  * @req: the request; marked REQ_ON_RING.
- * @trb_addrs: ring address of each TRB written; the TD takes it over.
- * @trb_count: TRBs written.
- * @trb_cap: entries @trb_addrs was allocated for.
+ * @trbs: each TRB written; the TD takes its array over.
  *
- * Return: TRUE if tracked; FALSE (no list, no memory) leaves @trb_addrs the
+ * Return: TRUE if tracked; FALSE (no list, no memory) leaves @trbs the
  * caller's.
  */
 BOOL xhci_td_add(struct xhci_td_list *td_list,
                  struct xhci_xfer *req,
-                 dma_addr_t *trb_addrs,
-                 u32 trb_count,
-                 u32 trb_cap)
+                 const struct xhci_trb_list *trbs)
 {
     if (!td_list)
         return FALSE;
 
-    struct xhci_td *td = td_new(td_list, trb_addrs, trb_count, trb_cap);
+    struct xhci_td *td = td_new(td_list, trbs);
     if (!td)
         return FALSE;
 
@@ -312,24 +301,20 @@ BOOL xhci_td_add(struct xhci_td_list *td_list,
  * @td_list: the ring's TD list.
  * @span: its mapped buffer; the TD takes it over.
  * @desc: its frame, direction and completion signal.
- * @trb_addrs: ring address of each TRB written; the TD takes it over.
- * @trb_count: TRBs written.
+ * @trbs: each TRB written; the TD takes its array over.
  *
  * Return: TRUE if tracked; FALSE (no list, no memory) leaves @span and
- * @trb_addrs the caller's.
+ * @trbs the caller's.
  */
 BOOL xhci_td_add_rt(struct xhci_td_list *td_list,
                     const struct xhci_dma_span *span,
                     const struct xhci_rt_td_desc *desc,
-                    dma_addr_t *trb_addrs,
-                    u32 trb_count)
+                    const struct xhci_trb_list *trbs)
 {
     if (!td_list)
         return FALSE;
 
-    /* never link-aligned: an RT TD writes the TRBs it reserved, so its count
-     * is its cap */
-    struct xhci_td *td = td_new(td_list, trb_addrs, trb_count, trb_count);
+    struct xhci_td *td = td_new(td_list, trbs);
     if (!td)
         return FALSE;
 
@@ -357,8 +342,7 @@ static u32 td_sum_trb_lengths(const struct xhci_td *td, u32 end)
 
     for (u32 i = first; i < end; ++i)
     {
-        const struct xhci_generic_trb *trb = (const struct xhci_generic_trb *)(uintptr_t)td->trb_addrs[i];
-        sum += TRB_LEN(le32(trb->field[2]));
+        sum += TRB_LEN(le32(td->trbs.trb[i]->generic.field[2]));
     }
     return sum;
 }
@@ -384,15 +368,15 @@ static u32 td_bytes_through(const struct xhci_td *td, u32 trb_index, u32 residue
 /**
  * td_trb_index() - Where a TRB is in a TD.
  * @td: the TD.
- * @trb_addr: a TRB's ring address.
+ * @trb: a TRB.
  *
  * Return: the TRB's index in the TD, -1 if it is not one of the TD's.
  */
-static s32 td_trb_index(const struct xhci_td *td, dma_addr_t trb_addr)
+static s32 td_trb_index(const struct xhci_td *td, const union xhci_trb *trb)
 {
-    for (u32 i = 0; i < td->trb_count; ++i)
+    for (u32 i = 0; i < td->trbs.count; ++i)
     {
-        if (td->trb_addrs[i] == trb_addr)
+        if (td->trbs.trb[i] == trb)
             return (s32)i;
     }
     return -1;
@@ -401,7 +385,7 @@ static s32 td_trb_index(const struct xhci_td *td, dma_addr_t trb_addr)
 /**
  * td_find_by_trb() - The TD a TRB belongs to.
  * @td_list: the ring's TD list.
- * @trb_addr: the TRB's ring address.
+ * @trb: the TRB.
  * @trb_index_out: the TRB's index in the TD, when one is found.
  *
  * A fast pass first: the event of a TD's last TRB is the overwhelming case,
@@ -410,20 +394,20 @@ static s32 td_trb_index(const struct xhci_td *td, dma_addr_t trb_addr)
  *
  * Return: the TD, NULL if no TD on the list holds the TRB.
  */
-static struct xhci_td *td_find_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr, u32 *trb_index_out)
+static struct xhci_td *td_find_by_trb(struct xhci_td_list *td_list, const union xhci_trb *trb, u32 *trb_index_out)
 {
     for (struct xhci_td *td = td_oldest(td_list); td; td = td_next(td))
     {
-        if (td->last_trb == trb_addr)
+        if (td->last_trb == trb)
         {
-            *trb_index_out = td->trb_count - 1;
+            *trb_index_out = td->trbs.count - 1;
             return td;
         }
     }
 
     for (struct xhci_td *td = td_oldest(td_list); td; td = td_next(td))
     {
-        const s32 trb_index = td_trb_index(td, trb_addr);
+        const s32 trb_index = td_trb_index(td, trb);
         if (trb_index >= 0)
         {
             *trb_index_out = (u32)trb_index;
@@ -436,7 +420,7 @@ static struct xhci_td *td_find_by_trb(struct xhci_td_list *td_list, dma_addr_t t
 /**
  * td_find_named() - td_find_by_trb(), trying the TD the last event named first.
  * @td_list: the ring's TD list.
- * @trb_addr: the TRB's ring address.
+ * @trb: the TRB.
  * @trb_index_out: the TRB's index in the TD, when one is found.
  *
  * The TDs the controller went past to reach an event's TD come out one a
@@ -444,19 +428,19 @@ static struct xhci_td *td_find_by_trb(struct xhci_td_list *td_list, dma_addr_t t
  *
  * Return: the TD, NULL if no TD on the list holds the TRB.
  */
-static struct xhci_td *td_find_named(struct xhci_td_list *td_list, dma_addr_t trb_addr, u32 *trb_index_out)
+static struct xhci_td *td_find_named(struct xhci_td_list *td_list, const union xhci_trb *trb, u32 *trb_index_out)
 {
     struct xhci_td *named_td = td_list->named_td;
     if (named_td)
     {
-        const s32 trb_index = td_trb_index(named_td, trb_addr);
+        const s32 trb_index = td_trb_index(named_td, trb);
         if (trb_index >= 0)
         {
             *trb_index_out = (u32)trb_index;
             return named_td;
         }
     }
-    return td_find_by_trb(td_list, trb_addr, trb_index_out);
+    return td_find_by_trb(td_list, trb, trb_index_out);
 }
 
 /**
@@ -480,7 +464,7 @@ static void td_unlink(struct xhci_td_list *td_list, struct xhci_td *td)
  */
 static void td_free(struct xhci_td_list *td_list, struct xhci_td *td)
 {
-    xhci_td_trb_addrs_free(td_list->ctrl, td->trb_addrs, td->trb_cap);
+    xhci_trb_list_free(td_list->ctrl, &td->trbs);
     slab_free(&td_list->ctrl->td_slab, td);
 }
 
@@ -593,7 +577,7 @@ static void td_consume_passed(struct xhci_td_list *td_list, struct xhci_td *td,
 /**
  * xhci_td_complete_by_trb() - Complete, or defer, the TD a transfer event names.
  * @td_list: the ring's TD list.
- * @trb_addr: the event's TRB pointer.
+ * @trb: the event's TRB pointer.
  * @residue: the event's length field: bytes that TRB did not move.
  * @short_packet: the event's completion code is Short Packet.
  * @out: the completion of the TD taken off.
@@ -624,9 +608,9 @@ static void td_consume_passed(struct xhci_td_list *td_list, struct xhci_td *td,
  * the caller calls again until it has the event's own TD.
  *
  * Return: TRUE with a TD taken off into @out; FALSE when no TD of the list
- * holds @trb_addr, or (*@deferred) when its TD is kept.
+ * holds @trb, or (*@deferred) when its TD is kept.
  */
-BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
+BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred)
 {
@@ -636,7 +620,7 @@ BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
         return FALSE;
 
     u32 trb_index;
-    struct xhci_td *td = td_find_named(td_list, trb_addr, &trb_index);
+    struct xhci_td *td = td_find_named(td_list, trb, &trb_index);
     if (!td)
         return FALSE;
 
@@ -651,7 +635,7 @@ BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
     u32 act_len;
     if (td->short_seen)
         act_len = td->short_act_len; /* fixed by a short packet on an earlier TRB */
-    else if (trb_index + 1 == td->trb_count)
+    else if (trb_index + 1 == td->trbs.count)
         /* the final TRB's residue is the TD's: td_bytes_through() without
          * reading the ring back, on every completion */
         act_len = (td->length > residue) ? td->length - residue : 0;
@@ -665,7 +649,7 @@ BOOL xhci_td_complete_by_trb(struct xhci_td_list *td_list, dma_addr_t trb_addr,
             td->short_seen = TRUE;
             *deferred = TRUE;
             KprintfT("mid-TD short at TRB %lu/%lu: act_len=%lu\n",
-                     (ULONG)trb_index, (ULONG)td->trb_count, (ULONG)act_len);
+                     (ULONG)trb_index, (ULONG)td->trbs.count, (ULONG)act_len);
             return FALSE;
         }
         /* an error (stall, babble, transaction error) ends the TD here */
@@ -722,13 +706,13 @@ BOOL xhci_td_take_sent_rt(struct xhci_td_list *td_list, struct xhci_td_completio
  *
  * Return: the dequeue pointer, with its cycle bit.
  */
-dma_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list)
+bus_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list)
 {
     const struct xhci_td *oldest = td_oldest(td_list);
     if (oldest)
-        return xhci_ring_get_deq_ptr_for_trb(td_list->ring, oldest->trb_addrs[0]);
+        return xhci_ring_get_deq_ptr_for_trb(td_list->ctrl, td_list->ring, oldest->trbs.trb[0]);
 
-    return xhci_ring_get_new_dequeue_ptr(td_list->ring);
+    return xhci_ring_get_new_dequeue_ptr(td_list->ctrl, td_list->ring);
 }
 
 /**
@@ -739,12 +723,12 @@ dma_addr_t xhci_td_restart_deq(struct xhci_td_list *td_list)
  * controller's work on the ring begins: the room check keeps the enqueue out
  * of its segment (xhci_ring_td_fits()).
  *
- * Return: the TRB's ring address, 0 if the list is empty.
+ * Return: the TRB, NULL if the list is empty.
  */
-dma_addr_t xhci_td_oldest_trb(struct xhci_td_list *td_list)
+union xhci_trb *xhci_td_oldest_trb(struct xhci_td_list *td_list)
 {
     const struct xhci_td *oldest = td_oldest(td_list);
-    return oldest ? oldest->trb_addrs[0] : 0;
+    return oldest ? oldest->trbs.trb[0] : NULL;
 }
 
 /**
@@ -767,7 +751,7 @@ void xhci_td_fail_all(struct xhci_td_list *td_list, s8 error)
  * @td_list: the ring's TD list.
  * @abort_reqs: struct xhci_xfer_node, the requests whose TDs go.
  * @now_us: get_time(); the TDs past their deadline by then go too.
- * @stopped_deq: where the controller stopped on this ring.
+ * @stopped_trb: where the controller stopped on this ring.
  * @all: every TD goes.
  *
  * A victim's TRBs become No-Ops, which the controller steps over, and its
@@ -779,17 +763,16 @@ void xhci_td_fail_all(struct xhci_td_list *td_list, s8 error)
  * not moved.
  *
  * Return: 0 when the controller carries on by itself: nothing was retired,
- * or @stopped_deq is still inside a TD of the list.  Otherwise the TD it
+ * or @stopped_trb is still inside a TD of the list.  Otherwise the TD it
  * stopped in is gone, and the dequeue pointer to re-arm the ring at
  * (xhci_td_restart_deq()).
  */
-dma_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
-                          dma_addr_t stopped_deq, BOOL all)
+bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
+                          const union xhci_trb *stopped_trb, BOOL all)
 {
     if (!td_list)
         return 0;
 
-    const dma_addr_t stopped_trb = stopped_deq & ~(dma_addr_t)EP_CTX_CYCLE_MASK;
     BOOL retired = FALSE;
     BOOL stopped_in_survivor = FALSE;
 
@@ -810,10 +793,10 @@ dma_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_re
 
         /* stopped_index < 0: the controller never reached this TD */
         Kprintf("retiring TD: first TRB %08lx, stopped at %08lx (index %ld), actual %lu, %s\n",
-                (ULONG)td->trb_addrs[0], (ULONG)stopped_trb, (LONG)stopped_index,
+                (ULONG)td->trbs.trb[0], (ULONG)stopped_trb, (LONG)stopped_index,
                 actual, expired ? "expired" : "aborted");
 
-        xhci_ring_patch_trbs_to_noop(td_list->ring, td->trb_addrs, td->trb_count, 0);
+        xhci_ring_patch_trbs_to_noop(td_list->ring, &td->trbs, 0);
         td_cancel(td_list, td, expired ? UHIOERR_NAKTIMEOUT : IOERR_ABORTED, actual);
         retired = TRUE;
     }

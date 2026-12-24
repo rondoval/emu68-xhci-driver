@@ -40,6 +40,8 @@ struct usb_device;
 
 struct pci_dev;
 
+union xhci_trb;
+
 #define XHCI_ALIGNMENT 64
 /* Generic timeout for XHCI events */
 #define XHCI_TIMEOUT 5000
@@ -105,7 +107,7 @@ struct xhci_erst
 struct xhci_scratchpad
 {
 	void *scratchpad;
-	u64 *sp_array;
+	__le64 *sp_array;
 };
 
 /* Poll every 60 seconds */
@@ -125,6 +127,10 @@ struct xhci_scratchpad
  * attach or detach until its power is cycled, so port disables are ignored
  * (Linux XHCI_BROKEN_PORT_PED). */
 #define XHCI_QUIRK_BROKEN_PORT_PED BIT(2)
+/* RP1 (a Synopsys dwc3): writing ERSTBA's low half makes it read the event ring
+ * segment table, so the high half has to be there first (Linux
+ * XHCI_WRITE_64_HI_LO, set for every dwc3) */
+#define XHCI_QUIRK_ERSTBA_HI_FIRST BIT(3)
 
 /* Perf slots (emu68-common <perf.h>), reported as [xhci] every ~2 s from the
  * unit-task tick (XHCI_PROF_REPORT_TICKS).  Order must match
@@ -171,6 +177,7 @@ struct xhci_ctrl
 	u16 hci_version;
 	u16 ctx_size;		  /* CTX_SIZE(HCCPARAMS1) cached at register: 32 or 64 bytes */
 	u32 quirks;			  /* XHCI_QUIRK_* bitmask, set at probe */
+	bus_addr_t dma_offset;	  /* what the controller adds to an address in RAM: xhci_bus_addr() */
 	u32 vl805_fw_version; /* VL805 MCU firmware version (PCI cfg 0x50); 0 for other controllers */
 	BOOL cfc_supported;	  /* HCC_CFC: per-TRB Frame ID is reliable */
 	BOOL cmc_supported;	  /* HCC_CMC: controller enforces MEL on ConfigEP/EvalCtx */
@@ -197,7 +204,7 @@ struct xhci_ctrl
                                                   * misaligned INs bounce whole this big */
 	struct slab_cache td_slab;					 /* one struct xhci_td per slot */
 	struct slab_cache xfer_slab;				 /* one struct xhci_xfer per slot (direct + internal xfers) */
-	struct slab_cache trb_addr_slab;			 /* XHCI_TD_SMALL_TRBS * sizeof(dma_addr_t) per slot */
+	struct slab_cache trb_addr_slab;			 /* XHCI_TD_SMALL_TRBS * sizeof(union xhci_trb *) per slot */
 	struct slab_cache seg_slab;					 /* one ring segment (seg_size bytes, self-aligned) per slot */
 	struct slab_cache bounce_small;				 /* XHCI_BOUNCE_SMALL_SIZE bytes per slot */
 	struct slab_cache bounce_med;				 /* XHCI_BOUNCE_MED_SIZE bytes per slot */
@@ -258,28 +265,79 @@ struct xhci_ctrl
 	struct perf_hist rtReqHist; /* the sampled OUT request hooks' times */
 };
 
+/**
+ * xhci_bus_addr() - Where the controller finds something in RAM.
+ * @ctrl: the controller
+ * @ptr: the 68k's pointer to it
+ *
+ * A controller sees the RAM dma_offset higher than the 68k does: 0x10_00000000 at
+ * the RP1, 0 everywhere else.  The offset is a multiple of 64 KB, so alignment
+ * and the 64 KB limits of TRBs are the same on both sides, and flags can be
+ * ORed into the low bits.
+ */
+static inline bus_addr_t xhci_bus_addr(const struct xhci_ctrl *ctrl, const volatile void *ptr)
+{
+	return ctrl->dma_offset + (uintptr_t)ptr;
+}
+
+/**
+ * xhci_ram_ptr() - The 68k's pointer for an address the controller gave, in an event or a context.
+ * @ctrl: the controller
+ * @bus_addr: the controller's address, without flags
+ */
+static inline void *xhci_ram_ptr(const struct xhci_ctrl *ctrl, bus_addr_t bus_addr)
+{
+	return (void *)(uintptr_t)u64_lo32(bus_addr - ctrl->dma_offset);
+}
+
 /* DMA cache maintenance comes straight from emu68-common's cache_ops.h
  * (cache_pre_dma / cache_post_dma / DMAF_NoSync), included above. */
 
-/* A TD's TRB-address bookkeeping array of trb_cap entries: slab-backed for
- * small TDs (the common case), metaPool otherwise.  Free takes the trb_cap the
- * array was allocated with, not the TRBs written into it: that picks the size
- * class, and a TD can write fewer (xhci_td.trb_cap). */
-static inline dma_addr_t *xhci_td_trb_addrs_alloc(struct xhci_ctrl *ctrl, u32 trb_cap)
+/* The TRBs of one TD, in ring order. */
+struct xhci_trb_list
+{
+	union xhci_trb **trb; /* array of cap entries, the first count of them used */
+	u32 count;			  /* TRBs written */
+	u32 cap;			  /* entries allocated; a TD can write fewer (align_at_link()) */
+};
+
+/**
+ * xhci_trb_list_alloc() - Make an empty TRB list.
+ * @ctrl: the controller
+ * @trbs: the list
+ * @cap: TRBs it has to hold
+ *
+ * The array comes from a slab for small TDs, the common case, and from metaPool
+ * otherwise.
+ *
+ * Return: FALSE when no memory is left.
+ */
+static inline BOOL xhci_trb_list_alloc(struct xhci_ctrl *ctrl, struct xhci_trb_list *trbs, u32 cap)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	if (likely(trb_cap <= XHCI_TD_SMALL_TRBS))
-		return slab_alloc(&ctrl->trb_addr_slab);
-	return pool_alloc(ctrl->metaPool, trb_cap * sizeof(dma_addr_t));
+	trbs->count = 0;
+	trbs->cap = cap;
+	if (likely(cap <= XHCI_TD_SMALL_TRBS))
+		trbs->trb = slab_alloc(&ctrl->trb_addr_slab);
+	else
+		trbs->trb = pool_alloc(ctrl->metaPool, cap * sizeof(union xhci_trb *));
+	return trbs->trb != NULL;
 }
 
-static inline void xhci_td_trb_addrs_free(struct xhci_ctrl *ctrl, dma_addr_t *trb_addrs, u32 trb_cap)
+/* Free a list's array; its cap says where that came from. */
+static inline void xhci_trb_list_free(struct xhci_ctrl *ctrl, const struct xhci_trb_list *trbs)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	if (likely(trb_cap <= XHCI_TD_SMALL_TRBS))
-		slab_free(&ctrl->trb_addr_slab, trb_addrs);
+	if (likely(trbs->cap <= XHCI_TD_SMALL_TRBS))
+		slab_free(&ctrl->trb_addr_slab, trbs->trb);
 	else
-		pool_free(ctrl->metaPool, trb_addrs);
+		pool_free(ctrl->metaPool, trbs->trb);
+}
+
+/* Add the TRB just written to the ring. */
+static inline void xhci_trb_list_add(struct xhci_trb_list *trbs, union xhci_trb *trb)
+{
+	trbs->trb[trbs->count++] = trb;
 }
 
 static inline void *xhci_malloc_page_bounded(struct xhci_ctrl *ctrl, u32 size, u32 align)

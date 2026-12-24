@@ -44,6 +44,7 @@ add_executable(xhci.device
     src/unit.c
     src/unit_task.c
     src/irq.c
+    src/dwc3.c
     src/unit_commands.c
     src/xhci/xhci.c
     src/xhci/xhci-ring.c
