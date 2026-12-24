@@ -38,6 +38,8 @@ Changes since v6.8.
   driver now resets the translator; the other devices may pause for a second or so.
 - **After a USB controller has been stuck, the other devices go on sooner.** If it answered
   after the driver had given up on a command, USB could stand still for another 5 seconds.
+- **After a USB controller has been stuck, it no longer repeats older commands.** When the driver
+  got it going again, the controller could carry out up to three commands a second time.
 - **Recording from a USB audio device no longer loses memory each time it starts again.** A
   program that stopped recording and started it again without closing its audio lost the
   buffers of the take before: about 44 KB of Fast RAM each time on a UMC204HD, until the Amiga
