@@ -121,6 +121,7 @@ struct xhci_scratchpad
 struct xhci_ctrl
 {
 	struct ExecBase *sysBase; /* the unit's, copied at attach */
+	struct system_timer *timer; /* from the device tree at attach: what every wait and deadline reads (timing.h) */
 	/* Bumped by the unit task at every bulk request it takes in and every one
 	 * it replies.  After Ctrl-Amiga-Amiga it halts the controller once this
 	 * stops moving: storage is bulk, while HID polling (interrupt) and audio

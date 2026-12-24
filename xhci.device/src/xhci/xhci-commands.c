@@ -112,7 +112,7 @@ static void xhci_start_head_command_clock(struct xhci_ctrl *ctrl)
         return;
 
     struct pending_command *cmd = (struct pending_command *)head;
-    const u32 now = get_time();
+    const u32 now = get_time(ctrl->timer);
     cmd->deadline_us = now + CMD_TIMEOUT_MS * 1000UL;
     cmd->deadline_active = TRUE;
     cmd->tt_reset_us = now + TT_RESET_AFTER_MS * 1000UL;
@@ -831,7 +831,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
 {
     if (ctrl->cmd_abort_pending)
     {
-        if (!time_deadline_passed(get_time(), ctrl->cmd_abort_deadline_us))
+        if (!time_deadline_passed(get_time(ctrl->timer), ctrl->cmd_abort_deadline_us))
             return; /* still waiting for COMP_CMD_ABORT + COMP_CMD_STOP */
 
         Kprintf("No Command Ring Stopped event %lu ms after the abort (CRCR 0x%lx); taking the ring as stopped\n",
@@ -849,7 +849,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     if (!cmd->deadline_active)
         return; /* abort already fired */
 
-    const u32 now = get_time();
+    const u32 now = get_time(ctrl->timer);
     if (!time_deadline_passed(now, cmd->deadline_us))
     {
         xhci_unblock_command(cmd, now);
@@ -872,7 +872,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl)
     }
 
     ctrl->cmd_abort_pending = TRUE;
-    ctrl->cmd_abort_deadline_us = get_time() + CMD_ABORT_TIMEOUT_MS * 1000UL;
+    ctrl->cmd_abort_deadline_us = get_time(ctrl->timer) + CMD_ABORT_TIMEOUT_MS * 1000UL;
     /* Ring is running — assert CA and wait for hardware events. */
     xhci_writeq(&ctrl->hcor->or_crcr, CMD_RING_ABORT);
 }

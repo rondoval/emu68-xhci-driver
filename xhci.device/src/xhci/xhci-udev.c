@@ -212,7 +212,7 @@ void xhci_udev_settle_ep0(struct usb_device *udev, struct USBIORequest *req)
     xhci_ep_set_settling(ep0);
     xhci_ep_enqueue(ep0, req);
     ctrl->settle_pending = TRUE;
-    ctrl->settle_due_us = get_time() + SET_ADDRESS_SETTLE_MS * 1000U;
+    ctrl->settle_due_us = get_time(ctrl->timer) + SET_ADDRESS_SETTLE_MS * 1000U;
 }
 
 /**
@@ -229,7 +229,7 @@ u32 xhci_udev_settle_poll(struct xhci_ctrl *ctrl)
     if (!ctrl->settle_pending)
         return 0;
 
-    const s32 wait_us = (s32)(ctrl->settle_due_us - get_time());
+    const s32 wait_us = (s32)(ctrl->settle_due_us - get_time(ctrl->timer));
     if (wait_us > 0)
         return (u32)wait_us;
 

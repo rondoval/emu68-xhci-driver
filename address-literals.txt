@@ -1,0 +1,4 @@
+# Numbers from 0x80000000 on that are no peripheral's address: <file> <value> <reason>.
+# Read by emu68-common/scripts/address-literal-check.py, which the stack's build runs.
+
+xhci.device/include/xhci/xhci-regs.h 0xFFFFFFFE  a mask: all but the pending bit

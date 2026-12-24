@@ -246,6 +246,14 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 							struct xhci_hccr *hccr, struct xhci_hcor *hcor)
 {
 	struct ExecBase *SysBase = unit->sysBase;
+	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+	struct system_timer *timer = DeviceTreeBase != NULL ? DT_GetSystemTimer(DeviceTreeBase) : NULL;
+	if (timer == NULL)
+	{
+		Kprintf("[xhci] %s: no system timer\n", __func__);
+		return ERR_HCI_ERROR;
+	}
+
 	struct xhci_ctrl *xhci_ctrl = AllocMem(sizeof(struct xhci_ctrl), MEMF_CLEAR | MEMF_PUBLIC);
 	if (!xhci_ctrl)
 	{
@@ -254,6 +262,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	}
 
 	xhci_ctrl->sysBase = unit->sysBase;
+	xhci_ctrl->timer = timer;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
