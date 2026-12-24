@@ -741,6 +741,38 @@ static u64 xhci_cmd_ring_resume_ptr(struct xhci_ctrl *ctrl)
 }
 
 /*
+ * xhci_cmd_ring_set_deq - point the stopped command ring at a TRB
+ * @ctrl: the controller
+ * @deq: the TRB the ring is to go on at, with its cycle bit
+ *
+ * CRCR takes the pointer in steps of 64 bytes, four TRBs (xHCI 5.4.5), so the
+ * controller goes on at the first TRB of @deq's group of four.  The TRBs in
+ * front of @deq are commands that have run or timed out, and they still carry
+ * the ring's present cycle state: the controller would execute them again.
+ * They become No Op commands here.  The completion of one finds no pending
+ * command and changes nothing.
+ */
+static void xhci_cmd_ring_set_deq(struct xhci_ctrl *ctrl, u64 deq)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    const u64 crcr = deq & ~(u64)CMD_RING_ADDR_MASK; /* the group's first TRB, and the cycle bit */
+    const u32 passed = ((u32)deq & CMD_RING_RSVD_BITS) / sizeof(union xhci_trb);
+    union xhci_trb *trb = (union xhci_trb *)(uintptr_t)(crcr & ~(u64)TRB_CYCLE);
+
+    for (u32 i = 0; i < passed; ++i)
+    {
+        trb[i].generic.field[0] = 0;
+        trb[i].generic.field[1] = 0;
+        trb[i].generic.field[2] = 0;
+        trb[i].generic.field[3] = le32(TRB_TYPE(TRB_CMD_NOOP) | ((u32)deq & TRB_CYCLE));
+    }
+    if (passed)
+        xhci_flush_cache(trb, passed * sizeof(*trb), 0);
+
+    xhci_writeq(&ctrl->hcor->or_crcr, crcr);
+}
+
+/*
  * xhci_cmd_ring_stopped - restart the command ring after a timed-out command
  * @ctrl: the controller
  *
@@ -773,7 +805,7 @@ static void xhci_cmd_ring_stopped(struct xhci_ctrl *ctrl)
     }
 
     /* CRCR takes a new pointer only while the ring is stopped */
-    xhci_writeq(&ctrl->hcor->or_crcr, xhci_cmd_ring_resume_ptr(ctrl) & (u64)~CMD_RING_ADDR_MASK);
+    xhci_cmd_ring_set_deq(ctrl, xhci_cmd_ring_resume_ptr(ctrl));
     ctrl->cmd_abort_pending = FALSE;
 
     if (ctrl->pending_commands.mlh_Head->mln_Succ)

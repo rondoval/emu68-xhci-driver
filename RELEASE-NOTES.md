@@ -41,6 +41,8 @@ Changes since v5.10.
 - **After a device did not answer when it was plugged in, the next attempts could fail too.** When
   the driver gave up on one command it could lose the one after it, and then waited 5 seconds for
   that. A controller that does not confirm the giving up no longer blocks USB for good either.
+- **After a USB controller has been stuck, it no longer repeats older commands.** When the driver
+  got it going again, the controller could carry out up to three commands a second time.
 - **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
   error.** The request that clears a failed transfer out of the hub went out late, and on hubs
   with a single translator it could name the wrong port.
