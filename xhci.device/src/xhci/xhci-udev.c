@@ -284,7 +284,7 @@ static BOOL xhci_udev_send_control_request(struct usb_device *udev,
         slab_free(&ctrl->xfer_slab, io);
         return FALSE;
     }
-    xhci_xfer_set_timeout(ctrl->timer, io, 1000);
+    xhci_xfer_set_timeout(&ctrl->clock, io, 1000);
     io->about_slot = about_slot;
     io->about_ep = about_ep;
 
@@ -344,7 +344,7 @@ void xhci_udev_suspend_cancel(struct usb_device *udev, s8 err)
 /* Tail of the suspend sequence, run when the last Stop Endpoint completes. */
 static void xhci_udev_suspend_finish(struct usb_device *udev)
 {
-    udev->suspend.stopped_us = get_time(udev->controller->timer); /* the last stop is in */
+    udev->suspend.stopped_us = get_time(&udev->controller->clock); /* the last stop is in */
 
     u8 port = udev->suspend.u3_port;
     struct xhci_xfer *req = udev->suspend.stash;
@@ -392,7 +392,7 @@ BOOL xhci_udev_suspend_device(struct usb_device *udev, u8 root_port, struct xhci
 
     /* now if nothing had to be stopped; else xhci_udev_suspend_finish() says
      * when the last stop was in */
-    udev->suspend.stopped_us = get_time(udev->controller->timer);
+    udev->suspend.stopped_us = get_time(&udev->controller->clock);
 
     if (stops == 0)
         return FALSE; /* nothing to wait for; caller acts synchronously */
@@ -428,7 +428,7 @@ BOOL xhci_udev_suspend_port(struct usb_device *hub_udev, u8 port)
 #define SUSPEND_STOPPED_MIN_US 10000U
 void xhci_udev_resume_device(struct usb_device *udev)
 {
-    const u32 stopped_for_us = get_time(udev->controller->timer) - udev->suspend.stopped_us;
+    const u32 stopped_for_us = get_time(&udev->controller->clock) - udev->suspend.stopped_us;
     if (stopped_for_us < SUSPEND_STOPPED_MIN_US)
         xhci_sleep_unlocked(udev->controller, (SUSPEND_STOPPED_MIN_US - stopped_for_us + 999U) / 1000U);
 

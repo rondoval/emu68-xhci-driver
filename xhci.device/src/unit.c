@@ -247,10 +247,10 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 {
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
-	struct system_timer *timer = DeviceTreeBase != NULL ? DT_GetSystemTimer(DeviceTreeBase) : NULL;
-	if (timer == NULL)
+	struct clock clock;
+	if (DeviceTreeBase == NULL || !DT_GetClock(DeviceTreeBase, &clock))
 	{
-		Kprintf("[xhci] %s: no system timer\n", __func__);
+		Kprintf("[xhci] %s: no clock in the device tree\n", __func__);
 		return UHIOERR_HOSTERROR;
 	}
 
@@ -262,7 +262,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	}
 
 	xhci_ctrl->sysBase = unit->sysBase;
-	xhci_ctrl->timer = timer;
+	xhci_ctrl->clock = clock;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);

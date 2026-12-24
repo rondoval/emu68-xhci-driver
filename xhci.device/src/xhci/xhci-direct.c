@@ -307,7 +307,7 @@ static LONG direct_device_submit(struct xhci_ctrl *ctrl, u32 tok,
     io->data = data;
     io->data_length = length;
     io->cookie = cookie;
-    xhci_xfer_set_timeout(ctrl->timer, io, naktimeout_ms);
+    xhci_xfer_set_timeout(&ctrl->clock, io, naktimeout_ms);
 
     if (setup)
     {
