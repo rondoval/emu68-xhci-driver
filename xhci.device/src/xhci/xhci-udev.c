@@ -363,6 +363,26 @@ static BOOL xhci_udev_fetch_bos(struct usb_device *udev)
     return TRUE;
 }
 
+/**
+ * internal_free() - Free an internal request that has ended, and tell the endpoint that waits for it.
+ * @ctrl: the controller
+ * @io: the request; its data buffer is freed already, or was never there
+ */
+static void internal_free(struct xhci_ctrl *ctrl, struct USBIORequest *io)
+{
+    struct ExecBase *SysBase = ctrl->sysBase;
+    struct usb_device *udev = NULL;
+    const u32 waiter = io->reserved3;
+
+    if (io->driver_private_flags & REQ_TT_CLEAR)
+        udev = ctrl->devices_by_slot_id[REQ_WAITER_SLOT(waiter)];
+    pool_free(ctrl->metaPool, io);
+
+    struct ep_context *ep_ctx = udev ? xhci_ep_get_context_for_index(udev, REQ_WAITER_EP(waiter)) : NULL;
+    if (ep_ctx)
+        xhci_ep_tt_cleared(ep_ctx);
+}
+
 /* Hooks for responding to requests for lower layer */
 void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, s8 err)
 {
@@ -419,7 +439,7 @@ void xhci_udev_io_reply_failed(struct xhci_ctrl *ctrl, struct USBIORequest *io, 
             if (ctrl && io->data_buffer)
                 dma_free(ctrl->dmaPool, io->data_buffer);
             if (ctrl)
-                pool_free(ctrl->metaPool, io);
+                internal_free(ctrl, io);
             return;
         }
 
@@ -486,14 +506,27 @@ void xhci_udev_restart_ep0(struct usb_device *udev)
 }
 
 /**
+ * udev_in_ctx_busy() - Whether a command in flight uses the device's input context.
+ * @udev: the device
+ *
+ * An endpoint switch and an LPM enable build theirs in udev->in_ctx, and the
+ * controller reads it only when it runs the command.
+ *
+ * Return: TRUE while one of them is under way.
+ */
+static BOOL udev_in_ctx_busy(const struct usb_device *udev)
+{
+    return udev->ep_switch.phase != EP_SWITCH_NONE || udev->op.op == UDEV_OP_LPM_ENABLE;
+}
+
+/**
  * xhci_udev_switch_waits() - Hold a SET_INTERFACE or SET_CONFIGURATION while
  * the device is busy.
  * @udev: the device
  * @io: the request
  *
- * One endpoint switch at a time, and none during an LPM enable: its Evaluate
- * Context and a switch's Configure Endpoint share udev->in_ctx, which the
- * controller reads only when it runs the command.  @io waits on EP0's queue
+ * One endpoint switch at a time, and none during an LPM enable
+ * (udev_in_ctx_busy()).  @io waits on EP0's queue
  * until xhci_udev_restart_ep0() sends it again.
  *
  * Return: TRUE when @io waits.
@@ -501,7 +534,7 @@ void xhci_udev_restart_ep0(struct usb_device *udev)
 static BOOL xhci_udev_switch_waits(struct usb_device *udev, struct USBIORequest *io)
 {
     struct ep_context *ep0 = xhci_ep_get_context_for_index(udev, 0);
-    if (!ep0 || (udev->ep_switch.phase == EP_SWITCH_NONE && udev->op.op != UDEV_OP_LPM_ENABLE))
+    if (!ep0 || !udev_in_ctx_busy(udev))
         return FALSE;
 
     xhci_ep_enqueue(ep0, io);
@@ -679,7 +712,6 @@ run_set_config:
  */
 static void xhci_udev_complete_internal(struct usb_device *udev, struct USBIORequest *io)
 {
-    struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ctrl *ctrl = udev->controller;
 
     /* Hub descriptor pre-fetch completion: now run the full
@@ -719,22 +751,27 @@ static void xhci_udev_complete_internal(struct usb_device *udev, struct USBIOReq
 #endif
 
     if (ctrl)
-        pool_free(ctrl->metaPool, io);
+        internal_free(ctrl, io);
 }
 
-void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
-                                    u8 bmRequestType, u8 bRequest,
-                                    u16 wValue, u16 wIndex, u16 wLength,
-                                    BOOL enqueue)
+/**
+ * internal_request() - Make a control request of the driver's own, without data.
+ * @udev: the device it is for
+ * @bmRequestType: as in the setup packet, and the next four
+ * @bRequest: as in the setup packet
+ * @wValue: in the CPU's byte order
+ * @wIndex: in the CPU's byte order
+ * @wLength: in the CPU's byte order
+ *
+ * Return: the request; its answer frees it.  NULL without memory.
+ */
+static struct USBIORequest *internal_request(struct usb_device *udev, u8 bmRequestType, u8 bRequest,
+                                             u16 wValue, u16 wIndex, u16 wLength)
 {
-    if (!udev || !udev->controller)
-        return;
     struct ExecBase *SysBase = udev->sysBase;
-
-    struct xhci_ctrl *ctrl = udev->controller;
-    struct USBIORequest *io = pool_zalloc(ctrl->metaPool, sizeof(*io));
+    struct USBIORequest *io = pool_zalloc(udev->controller->metaPool, sizeof(*io));
     if (!io)
-        return;
+        return NULL;
 
     io->req.io_Command = CMD_REQUEST_CONTROL;
     io->req.io_Flags = IOF_QUICK;                           /* no reply port */
@@ -751,23 +788,45 @@ void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
     u8 tt_port;
     io->flags = DRIVER_FLAG_TIMEOUT_DEFINED;
     io->timeout = xhci_tt_hub(udev, &tt_port) ? INTERNAL_REQUEST_TT_TIMEOUT_MS : INTERNAL_REQUEST_TIMEOUT_MS;
+    return io;
+}
+
+/**
+ * internal_send() - Send a request made by internal_request(), at once.
+ * @udev: the device it is for
+ * @io: the request; one that cannot be sent ends here, as one that failed
+ */
+static void internal_send(struct usb_device *udev, struct USBIORequest *io)
+{
+    const s8 err = xhci_udev_send_ctrl(udev, io);
+    if (err != ERR_NO_ERROR)
+        xhci_udev_io_reply_failed(udev->controller, io, err); /* frees the request */
+}
+
+void xhci_udev_send_control_request(struct usb_device *udev, u8 ep_index,
+                                    u8 bmRequestType, u8 bRequest,
+                                    u16 wValue, u16 wIndex, u16 wLength,
+                                    BOOL enqueue)
+{
+    if (!udev || !udev->controller)
+        return;
 
     struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
     if (!ep_ctx)
     {
         Kprintf("No ep context for ep index %ld\n", ep_index);
-        pool_free(ctrl->metaPool, io);
         return;
     }
+
+    struct USBIORequest *io = internal_request(udev, bmRequestType, bRequest, wValue, wIndex, wLength);
+    if (!io)
+        return;
+
     if (enqueue)
         /* defer sending */
         xhci_ep_enqueue(ep_ctx, io);
     else
-    {
-        s8 err = xhci_udev_send_ctrl(udev, io);
-        if (err != ERR_NO_ERROR)
-            xhci_udev_io_reply_failed(ctrl, io, err); /* frees the request */
-    }
+        internal_send(udev, io);
 }
 
 inline static u8 xhci_ep_index_to_address(u8 ep_index)
@@ -1004,48 +1063,55 @@ static struct usb_device *udev_tt_request_target(struct usb_device *udev, u8 *tt
     return hub;
 }
 
-/* Issue an internal CLEAR_TT_BUFFER (USB 2.0 11.24.2.3) to the hub that holds
- * the translator, for control/bulk endpoints behind a TT.  It goes out at once:
- * the hub's own EP0 is idle as a rule, and nothing else would start it. */
-void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type)
+/**
+ * xhci_udev_clear_tt_buffer() - Have the hub forget a failed transfer of a device behind its translator.
+ * @udev: the device
+ * @ep_index: the endpoint the transfer was on, recovered from its halt otherwise
+ * @ep_type: its USB_ENDPOINT_XFER_ type; only control and bulk transfers stay in a translator
+ *
+ * CLEAR_TT_BUFFER (USB 2.0 11.24.2.3) goes out at once: the hub's own EP0 is
+ * idle as a rule, and nothing else would start it.  The endpoint is held until
+ * the hub has answered, or INTERNAL_REQUEST_TIMEOUT_MS have passed
+ * (xhci_ep_set_clearing_tt()).
+ *
+ * Return: TRUE when the endpoint goes on by itself after that, or has done so
+ * already; FALSE when there is no translator to clear.
+ */
+BOOL xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type)
 {
-    /* Only applies to control or bulk endpoints behind a TT. */
     if (ep_type != USB_ENDPOINT_XFER_CONTROL && ep_type != USB_ENDPOINT_XFER_BULK)
-        return;
+        return FALSE;
 
     u8 tt_port;
     struct usb_device *hub = udev_tt_request_target(udev, &tt_port);
-    if (!hub)
-        return;
+    struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+    if (!hub || !ep_ctx)
+        return FALSE;
 
-    u16 epnum = (u16)EP_INDEX_TO_ENDPOINT(ep_index);
-    BOOL out = (ep_index & 0x1) != 0;
-
-    u16 devinfo = epnum;
+    u16 devinfo = (u16)EP_INDEX_TO_ENDPOINT(ep_index);
     devinfo |= (u16)((u16)udev->xhci_address << 4);
     devinfo |= (u16)((u16)ep_type << 11);
-    if (!out)
-        devinfo |= 1U << 15;
+    if ((ep_index & 0x1) == 0)
+        devinfo |= TT_DEVINFO_IN;
 
-    xhci_udev_send_control_request(hub,
-                                   0, /* ep_index 0 */
-                                   USB_DIR_OUT | USB_RT_PORT,
-                                   HUB_CLEAR_TT_BUFFER,
-                                   devinfo,
-                                   tt_port,
-                                   0 /* wLength */,
-                                   FALSE /* enqueue */);
-
-    /* Control endpoints require clearing both directions. */
-    if (ep_type == USB_ENDPOINT_XFER_CONTROL)
-        xhci_udev_send_control_request(hub,
-                                       0, /* ep_index 0 */
-                                       USB_DIR_OUT | USB_RT_PORT,
-                                       HUB_CLEAR_TT_BUFFER,
-                                       devinfo ^ (1 << 15), /* toggle direction bit */
-                                       tt_port,
-                                       0 /* wLength */,
-                                       FALSE /* enqueue */);
+    /* a control endpoint has a buffer for either direction */
+    const u8 requests = (ep_type == USB_ENDPOINT_XFER_CONTROL) ? 2 : 1;
+    xhci_ep_set_clearing_tt(ep_ctx, requests);
+    for (u8 i = 0; i < requests; ++i)
+    {
+        struct USBIORequest *io = internal_request(hub, USB_DIR_OUT | USB_RT_PORT, HUB_CLEAR_TT_BUFFER,
+                                                   devinfo, tt_port, 0);
+        if (io)
+        {
+            io->driver_private_flags |= REQ_TT_CLEAR;
+            io->reserved3 = REQ_WAITER(udev->slot_id, ep_index);
+            internal_send(hub, io);
+        }
+        else
+            xhci_ep_tt_cleared(ep_ctx);
+        devinfo ^= TT_DEVINFO_IN;
+    }
+    return TRUE;
 }
 
 /**
@@ -1490,6 +1556,63 @@ static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORe
                               (u8)(le16(setup->wValue) & 0xFFU), io);
 }
 
+/**
+ * clear_halt_target() - The endpoint whose halt a request clears.
+ * @setup: the request's setup packet
+ *
+ * Return: the endpoint's index; 0 for any other request, and for one that
+ * names EP0, whose halt ends with the next SETUP.
+ */
+static u8 clear_halt_target(const struct USBSetupPacket *setup)
+{
+    if (setup->bmRequestType != (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT) ||
+        setup->bRequest != USB_REQ_CLEAR_FEATURE || le16(setup->wValue) != USB_ENDPOINT_HALT)
+        return 0;
+
+    const u8 ep_addr = (u8)(le16(setup->wIndex) & 0xffU);
+    if ((ep_addr & 0x0fU) == 0)
+        return 0;
+    return xhci_ep_index_from_parts(ep_addr & 0x0fU, (ep_addr & USB_DIR_IN) ? DIRECTION_IN : DIRECTION_OUT);
+}
+
+/**
+ * xhci_udev_clear_halt_follow() - The device has cleared a halt: have the controller follow.
+ * @udev: the device
+ * @io: a control request it has just carried out
+ *
+ * CLEAR_FEATURE(ENDPOINT_HALT) starts the device's data toggle, or sequence
+ * number, anew even when the endpoint was not halted (USB 2.0 9.4.5).  The
+ * controller keeps its own, and when the two differ, the next packet passes for
+ * one that came before and is dropped.  After a halt they agree: the recovery's
+ * Reset Endpoint has started the controller's anew.  This is for the clear of
+ * an endpoint that was fine, as in a mass-storage reset recovery.
+ *
+ * Only an endpoint with nothing to do can be reset without losing something;
+ * a class that clears a halt has nothing on it.
+ *
+ * Return: TRUE when @io is answered once the controller has followed; FALSE
+ * when there is nothing to do, and @io is the caller's to answer.
+ */
+BOOL xhci_udev_clear_halt_follow(struct usb_device *udev, struct USBIORequest *io)
+{
+    /* the driver's own clears belong to a recovery */
+    if (io->req.io_Command != CMD_REQUEST_CONTROL || (io->driver_private_flags & REQ_INTERNAL))
+        return FALSE;
+
+    const u8 ep_index = clear_halt_target(&io->setup);
+    struct ep_context *ep_ctx = (ep_index != 0) ? xhci_ep_get_context_for_index(udev, ep_index) : NULL;
+    if (!ep_ctx || !xhci_ep_is_quiet(ep_ctx) || udev_in_ctx_busy(udev) || xhci_udev_going_away(udev))
+        return FALSE;
+
+    /* the other types have neither toggle nor sequence number */
+    const s32 ep_type = xhci_ep_type_for_index(udev, ep_index);
+    if (ep_type != USB_ENDPOINT_XFER_BULK && ep_type != USB_ENDPOINT_XFER_INT)
+        return FALSE;
+
+    xhci_ep_toggle_reset(udev, ep_index, io);
+    return TRUE;
+}
+
 /* CLEAR_FEATURE(ENDPOINT_HALT) from the stack: keep the controller-side
  * endpoint state in sync with the device (mirror Linux xhci_endpoint_reset).
  * If our own STALL recovery already reset the endpoint and sent the
@@ -1497,22 +1620,12 @@ static BOOL xhci_udev_ctrl_set_interface(struct usb_device *udev, struct USBIORe
  * endpoint is still halted (the stack noticed before our event handling), run
  * our recovery - it ends with the internal clear-halt.  Returns TRUE only when
  * the request was answered here; an unsolicited clear on a healthy endpoint
- * (e.g. mass-storage reset recovery) returns FALSE and is forwarded as-is: the
- * device resets its data toggle/sequence, and a stale xHC sequence recovers
- * through the normal STALL path on the next transfer. */
+ * (e.g. mass-storage reset recovery) returns FALSE and goes to the device, and
+ * the controller follows when it has been there (xhci_udev_clear_halt_follow). */
 static BOOL xhci_udev_ctrl_clear_ep_halt(struct usb_device *udev, struct USBIORequest *io)
 {
     struct ExecBase *SysBase = udev->sysBase;
-    struct USBSetupPacket *setup = &io->setup;
-    if (!(setup->bmRequestType == (USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT) &&
-          setup->bRequest == USB_REQ_CLEAR_FEATURE &&
-          le16(setup->wValue) == USB_ENDPOINT_HALT &&
-          udev->slot_id != 0))
-        return FALSE;
-
-    u8 ep_addr = (u8)(le16(setup->wIndex) & 0xffU);
-    u8 halt_ep_index = xhci_ep_index_from_parts(ep_addr & 0x0fU,
-                                                (ep_addr & USB_DIR_IN) ? DIRECTION_IN : DIRECTION_OUT);
+    const u8 halt_ep_index = (udev->slot_id != 0) ? clear_halt_target(&io->setup) : 0;
     struct ep_context *halt_ep_ctx = (halt_ep_index != 0)
                                          ? xhci_ep_get_context_for_index(udev, halt_ep_index)
                                          : NULL;

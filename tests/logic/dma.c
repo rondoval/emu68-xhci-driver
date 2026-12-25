@@ -27,6 +27,11 @@
  *   abort_behind=<count>,<served>      queue, the last one aborted while the driver has yet to see that so many ended
  *   abort_late=<count>                 the same, the middle one aborted while the driver ends the first abort
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
+ *   clear_halt                         the halt cleared of the bulk endpoint from the device, which has none
+ *   clear_refused                      the same, and the controller refuses the command the driver has for it
+ *   hub                                a high-speed hub, and a full-speed device behind it
+ *   stall_behind_hub=<ms>              a control transfer it refuses, and another one, while the hub answers nothing
+ *                                      for that long
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Stop Endpoint behind it
  *   exhaust|refill                     take what is left of the driver's DMA pool, give it back
@@ -79,6 +84,10 @@
 #define ADDRESS_DEFAULT 0u /* a device's before SET_ADDRESS */
 #define ADDRESS_HUB 1u     /* what the stack gives the root hub */
 #define ADDRESS_DEVICE 2u  /* and the device */
+#define ADDRESS_OUTER 3u   /* and a hub on another root port */
+#define ADDRESS_BEHIND 4u  /* and the device behind that */
+#define SLOT_BEHIND 3u     /* its slot: the third device made */
+#define CONTEXT_CONTROL 1u /* the Device Context Index of the control endpoint */
 #define EP_BULK_IN 0x81u
 #define EP_BULK_OUT 0x02u
 #define EP_POLL 0x83u
@@ -145,6 +154,31 @@ static const UBYTE configuration[CONFIGURATION_BYTES] = {
     ENDPOINT(EP_POLL, USB_ENDPOINT_XFER_INT, PACKET_POLL, INTERVAL_FRAME, PACKET_POLL),
     ENDPOINT(EP_ISO_IN, USB_ENDPOINT_XFER_ISOC, PACKET_ISO, INTERVAL_FRAME, PACKET_ISO),
     ENDPOINT(EP_ISO_OUT, USB_ENDPOINT_XFER_ISOC, PACKET_ISO, INTERVAL_FRAME, PACKET_ISO),
+};
+
+/* The same for a high-speed hub with one translator for all its ports, and a full-speed device behind it. */
+#define HUB_CONFIGURATION_BYTES (USB_DT_CONFIG_SIZE + USB_DT_INTERFACE_SIZE + USB_DT_ENDPOINT_SIZE)
+
+static const UBYTE hubDevice[] = {
+    USB_DT_DEVICE_SIZE, USB_DT_DEVICE, LOW_HIGH(0x0200), USB_CLASS_HUB, 0, 1, 64,
+    LOW_HIGH(1), LOW_HIGH(2), LOW_HIGH(0x0100), 0, 0, 0, 1,
+};
+
+static const UBYTE hubConfiguration[HUB_CONFIGURATION_BYTES] = {
+    USB_DT_CONFIG_SIZE, USB_DT_CONFIG, LOW_HIGH(HUB_CONFIGURATION_BYTES), 1, 1, 0, 0x80, 50,
+    USB_DT_INTERFACE_SIZE, USB_DT_INTERFACE, 0, 0, 1, USB_CLASS_HUB, 0, 0, 0,
+    USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, 0x81, USB_ENDPOINT_XFER_INT, LOW_HIGH(1), 12,
+};
+
+static const UBYTE hubDescriptor[] = {9, USB_DT_HUB, 4, LOW_HIGH(0), 50, 100, 0, 0xff};
+
+static const UBYTE hubPortStatus[] = {
+    LOW_HIGH(USB_PORT_STAT_CONNECTION | USB_PORT_STAT_ENABLE | USB_PORT_STAT_POWER), LOW_HIGH(USB_PORT_STAT_C_RESET),
+};
+
+static const UBYTE fullSpeedDevice[] = {
+    USB_DT_DEVICE_SIZE, USB_DT_DEVICE, LOW_HIGH(0x0110), USB_CLASS_VENDOR_SPEC, 0, 0, 64,
+    LOW_HIGH(1), LOW_HIGH(3), LOW_HIGH(0x0100), 0, 0, 0, 1,
 };
 
 /* A place for buffers. */
@@ -602,13 +636,14 @@ static BOOL plug(UWORD port, ULONG speed)
 /**
  * describe() - Read a new device's descriptor: the driver gives it a slot for that.
  * @io: the request for it.
+ * @descriptor: what the device answers.
  */
-static void describe(struct USBIORequest *io)
+static void describe(struct USBIORequest *io, const UBYTE descriptor[USB_DT_DEVICE_SIZE])
 {
     static const struct USBSetupPacket setup = {USB_DIR_IN, USB_REQ_GET_DESCRIPTOR, le16(USB_DT_DEVICE << 8), 0, 0};
 
-    xhc_answer(deviceDescriptor, sizeof(deviceDescriptor));
-    control(io, ADDRESS_DEFAULT, &setup, test.places[RAM].start, sizeof(deviceDescriptor));
+    xhc_answer(descriptor, USB_DT_DEVICE_SIZE);
+    control(io, ADDRESS_DEFAULT, &setup, test.places[RAM].start, USB_DT_DEVICE_SIZE);
     settle();
     xhc_answer(NULL, 0); /* it was not asked when the driver got no slot */
 }
@@ -640,11 +675,58 @@ static BOOL step_device(void *context, const char *prefix, const char *operands)
     begin();
     if (!plug(XHC_PORT_USB3, XHC_SPEED_SUPER))
         return FALSE;
-    describe(&test.io);
+    describe(&test.io, deviceDescriptor);
     test.error = replied(&test.io) ? test.io.req.io_Error : -1;
     if (test.error == ERR_NO_ERROR)
         configure();
     return operands == NULL;
+}
+
+/**
+ * ask_for() - A control transfer of the stack's own that has to bring something.
+ * @address: the device's address.
+ * @type: bmRequestType.
+ * @request: bRequest.
+ * @value: wValue.
+ * @index: wIndex.
+ * @answer: what the device sends.
+ * @bytes: its size.
+ *
+ * Return: FALSE when it failed: the error is the step's.
+ */
+static BOOL ask_for(UWORD address, UBYTE type, UBYTE request, UWORD value, UWORD index, const UBYTE *answer,
+                    ULONG bytes)
+{
+    xhc_answer(answer, bytes);
+    return ask(address, USB_DIR_IN | type, request, value, index, bytes);
+}
+
+/**
+ * step_hub() - A high-speed hub, and a full-speed device behind it, each with its address.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_hub(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    begin();
+    if (!plug(XHC_PORT_USB2, XHC_SPEED_HIGH))
+        return FALSE;
+    describe(&test.io, hubDevice);
+    if (!ask(ADDRESS_DEFAULT, USB_DIR_OUT, USB_REQ_SET_ADDRESS, ADDRESS_OUTER, 0, 0) ||
+        !ask_for(ADDRESS_OUTER, 0, USB_REQ_GET_DESCRIPTOR, USB_DT_CONFIG << 8, 0, hubConfiguration,
+                 sizeof(hubConfiguration)))
+        return FALSE;
+    xhc_answer(hubDescriptor, sizeof(hubDescriptor)); /* the driver reads it itself */
+    if (!ask(ADDRESS_OUTER, USB_DIR_OUT, USB_REQ_SET_CONFIGURATION, 1, 0, 0) ||
+        !ask_for(ADDRESS_OUTER, USB_RT_PORT, USB_REQ_GET_STATUS, 0, 1, hubPortStatus, sizeof(hubPortStatus)))
+        return FALSE;
+    describe(&test.io, fullSpeedDevice);
+    return ask(ADDRESS_DEFAULT, USB_DIR_OUT, USB_REQ_SET_ADDRESS, ADDRESS_BEHIND, 0, 0) && operands == NULL;
 }
 
 /**
@@ -1352,7 +1434,7 @@ static void hang(void)
 {
     plug(XHC_PORT_USB2, XHC_SPEED_HIGH);
     xhc_hold_commands(TRUE);
-    describe(&test.hanging);
+    describe(&test.hanging, deviceDescriptor);
 }
 
 /**
@@ -1366,6 +1448,97 @@ static LONG hung(void)
         return -1;
     pass_time(CMD_TIMEOUT_MS + 1u);
     return replied(&test.hanging) ? test.hanging.req.io_Error : -1;
+}
+
+/**
+ * clear_halt() - Clear the halt of the bulk endpoint from the device.
+ * @io: the request for it.
+ */
+static void clear_halt(struct USBIORequest *io)
+{
+    static const struct USBSetupPacket setup = {USB_RECIP_ENDPOINT, USB_REQ_CLEAR_FEATURE, le16(USB_ENDPOINT_HALT),
+                                                le16(EP_BULK_IN), 0};
+
+    control(io, ADDRESS_DEVICE, &setup, NULL, 0);
+    take(io);
+}
+
+/**
+ * step_clear_halt() - The halt of an endpoint cleared that has none, as a class does when it starts a device over.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_clear_halt(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    begin();
+    clear_halt(&test.reads[0]);
+    return operands == NULL;
+}
+
+/**
+ * step_clear_refused() - The same, and the controller refuses the command the driver has for it.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_clear_refused(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    begin();
+    xhc_refuse_configuration();
+    clear_halt(&test.reads[0]);
+    return operands == NULL;
+}
+
+/**
+ * step_stall_behind_hub() - A control transfer refused by the device behind the hub, and another one, while the hub
+ * answers nothing.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: for how long, in ms.
+ *
+ * What the refused one left in the hub has to be cleared before the second goes out. The data flag tells that the
+ * second waited for as long as the hub was quiet.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_stall_behind_hub(void *context, const char *prefix, const char *operands)
+{
+    static const struct USBSetupPacket setup = {.bmRequestType = USB_DIR_IN | USB_TYPE_VENDOR,
+                                                .wLength = le16(PACKET_POLL)};
+    ULONG quiet;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &quiet, 1))
+        return FALSE;
+    begin();
+    for (ULONG i = 0; i < 2u; i++)
+        test.reads[i] = (struct USBIORequest){.virtual_address = ADDRESS_BEHIND, .setup = setup,
+                                              .direction = DIRECTION_IN, .data_buffer_length = PACKET_POLL,
+                                              .data_buffer = test.places[RAM].start + i * PACKET_POLL};
+    xhc_stall();
+    send(&test.reads[0], CMD_REQUEST_CONTROL);
+    xhc_run();
+    xhc_hold_devices(TRUE);
+    xhci_process_event_trb(test.ctrl); /* the STALL is answered, and the recovery begins */
+    send(&test.reads[1], CMD_REQUEST_CONTROL);
+    work();
+    pass_time(quiet);
+    test.data = !xhc_rung(SLOT_BEHIND, CONTEXT_CONTROL);
+    xhc_hold_devices(FALSE);
+    work();
+    take(&test.reads[0]);
+    take(&test.reads[1]);
+    return TRUE;
 }
 
 /**
@@ -1385,7 +1558,7 @@ static BOOL step_timeout(void *context, const char *prefix, const char *operands
     const LONG error = hung();
 
     plug(XHC_PORT_USB2, XHC_SPEED_HIGH);
-    describe(&test.io);
+    describe(&test.io, deviceDescriptor);
     const BOOL again = replied(&test.io) && test.io.req.io_Error == ERR_NO_ERROR;
 
     if (plug(XHC_PORT_USB2, 0))
@@ -1544,6 +1717,7 @@ static void print_state(const void *context, const char *prefix)
     logic_print_number(prefix, ".strays", faults->strays);
     logic_print_number(prefix, ".broken", faults->broken);
     logic_print_number(prefix, ".spoiled", faults->spoiled);
+    logic_print_number(prefix, ".repeats", faults->repeats);
     logic_print_number(prefix, ".cache_strays", logic_cache_strays());
     logic_print_number(prefix, ".held", logic_dma_held());
     logic_print_number(prefix, ".taken", test.poolFree - test.pool.mh_Free);
@@ -1577,6 +1751,10 @@ static const struct LogicStep steps[] = {
     {"abort_behind", step_abort_behind},
     {"stall_control", step_stall_control},
     {"stall_bulk", step_stall_bulk},
+    {"clear_halt", step_clear_halt},
+    {"clear_refused", step_clear_refused},
+    {"hub", step_hub},
+    {"stall_behind_hub", step_stall_behind_hub},
     {"timeout", step_timeout},
     {"timeout_queued", step_timeout_queued},
     {"exhaust", step_exhaust},

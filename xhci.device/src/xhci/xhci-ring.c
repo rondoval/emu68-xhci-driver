@@ -1416,7 +1416,8 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 							   (1UL << USB_DEV_EP_STATE_RESETTING) |
 							   (1UL << USB_DEV_EP_STATE_SUSPENDED) |
 							   (1UL << USB_DEV_EP_STATE_SETTLING) |
-							   (1UL << USB_DEV_EP_STATE_DROPPING);
+							   (1UL << USB_DEV_EP_STATE_DROPPING) |
+							   (1UL << USB_DEV_EP_STATE_CLEARING_TT);
 	if ((1UL << cur_state) & holding_states)
 	{
 		KprintfT("Cannot submit transfer, ep in state %ld\n", cur_state);

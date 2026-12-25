@@ -301,24 +301,6 @@ static void handle_reset_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd,
     xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
 }
 
-/**
- * endpoint_goes_on() - A recovery is over: let the endpoint go on, and what waited for it.
- * @udev: the device.
- * @ep_ctx: the endpoint; the controller has it stopped, with nothing left to change on its ring.
- */
-static void endpoint_goes_on(struct usb_device *udev, struct ep_context *ep_ctx)
-{
-    xhci_ep_set_idle(ep_ctx);
-
-    /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
-     * deferring the device's SET_CONFIGURATION until EP0 was recovered.  Both
-     * the STALL (handle_reset_ep) and timeout (handle_stop_ring) recovery paths
-     * end here, so this is the one safe point to resume a deferred
-     * configuration. */
-    if (xhci_ep_get_ep_index(ep_ctx) == 0)
-        xhci_udev_op_advance(udev, UDEV_OP_EVENT_EP0_RECOVERED);
-}
-
 static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
     (void)ctrl;
@@ -358,14 +340,10 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
             xhci_udev_clear_feature_halt(cmd->udev, ep_index);
         }
 
-        /* For control/bulk endpoints behind a TT, clear the TT buffer on the hub. */
-        if (cmd->udev->speed == USB_SPEED_FULL || cmd->udev->speed == USB_SPEED_LOW)
-        {
-            if (ep_type == USB_ENDPOINT_XFER_CONTROL || ep_type == USB_ENDPOINT_XFER_BULK)
-            {
-                xhci_udev_clear_tt_buffer(cmd->udev, ep_index, ep_type);
-            }
-        }
+        /* For control/bulk endpoints behind a TT, clear the TT buffer on the
+         * hub.  The endpoint goes on when that is done (xhci_ep_tt_cleared()). */
+        if (xhci_udev_clear_tt_buffer(cmd->udev, ep_index, ep_type))
+            return;
     }
 
     /* the ring of a stream is empty again: the stream has stopped */
@@ -388,7 +366,7 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
         }
     }
 
-    endpoint_goes_on(cmd->udev, ep_ctx);
+    xhci_ep_go_on(ep_ctx);
 }
 
 static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
@@ -444,7 +422,7 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
         else if (deq_ptr)
             xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
         else
-            endpoint_goes_on(cmd->udev, ep_ctx);
+            xhci_ep_go_on(ep_ctx);
         return;
     }
 

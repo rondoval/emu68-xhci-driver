@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """How a unit finds its controller and the RAM that reaches (UnitOpen() under vamos): the BCM2711's own from the
-device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract-proposal.md, 5.2 and 8.1), one on
+device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract.md, 5.2 and 8.1), one on
 PCIe through a fake pcie.library."""
 from __future__ import annotations
 

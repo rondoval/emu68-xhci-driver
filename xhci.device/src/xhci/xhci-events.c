@@ -74,7 +74,8 @@ static const ep_state_handler ep_state_dispatch[] = {
     [USB_DEV_EP_STATE_RT_ISO_RUNNING] = ep_handle_receiving_generic,
     [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic,
     [USB_DEV_EP_STATE_SETTLING] = NULL,
-    [USB_DEV_EP_STATE_DROPPING] = ep_handle_suspended};
+    [USB_DEV_EP_STATE_DROPPING] = ep_handle_suspended,
+    [USB_DEV_EP_STATE_CLEARING_TT] = NULL};
 
 /* Endpoint event dispatcher
  * Called when a Transfer Event TRB is received
@@ -402,7 +403,10 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
         return;
     }
 
-    xhci_udev_io_reply_data(udev, req, status, act_len);
+    /* the answer to a clear-halt may have to wait until the controller has
+     * followed; EP0 itself goes on either way */
+    if (status != ERR_NO_ERROR || !xhci_udev_clear_halt_follow(udev, req))
+        xhci_udev_io_reply_data(udev, req, status, act_len);
 
     /* one that is being stopped goes on when that is over (handle_stop_ring()) */
     if (xhci_ep_get_state(ep_ctx) != USB_DEV_EP_STATE_ABORTING)

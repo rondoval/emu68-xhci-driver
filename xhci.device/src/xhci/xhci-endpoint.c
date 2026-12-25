@@ -58,6 +58,9 @@ struct ep_context
      * without a wire request (consumed by xhci_ep_consume_halt_synced). */
     BOOL halt_cleared_internally;
 
+    /* CLEARING_TT: the CLEAR_TT_BUFFER requests the hub has yet to answer. */
+    u8 tt_clears;
+
     /* xHCI EP Context Interval decoded to microframes-per-ESIT; set for every
      * endpoint at context creation (needed before RT hooks register). */
     u16 rt_uframes_per_esit;
@@ -432,6 +435,55 @@ void xhci_ep_set_settling(struct ep_context *ep_ctx)
     xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_SETTLING);
 }
 
+/**
+ * xhci_ep_go_on() - A recovery is over: let the endpoint go on, and what waited for it.
+ * @ep_ctx: the endpoint; the controller has it stopped, with nothing left to change on its ring
+ */
+void xhci_ep_go_on(struct ep_context *ep_ctx)
+{
+    xhci_ep_set_idle(ep_ctx);
+
+    /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
+     * deferring the device's SET_CONFIGURATION until EP0 was recovered.  Both
+     * the STALL (handle_reset_ep) and timeout (handle_stop_ring) recovery paths
+     * end here, so this is the one safe point to resume a deferred
+     * configuration. */
+    if (ep_ctx->ep_index == 0)
+        xhci_udev_op_advance(ep_ctx->udev, UDEV_OP_EVENT_EP0_RECOVERED);
+}
+
+/**
+ * xhci_ep_set_clearing_tt() - Hold the endpoint until the hub has forgotten its failed transfer.
+ * @ep_ctx: the endpoint, recovered from a halt otherwise
+ * @requests: how many CLEAR_TT_BUFFER are about to go to the hub
+ *
+ * The transaction translator (TT) of a hub carries the transfers of a low or
+ * full speed device, and keeps one that failed in a buffer.  Nothing may go to
+ * the endpoint before that is cleared (xHCI 4.6.8): the hub would answer it
+ * with what became of the old one.  New requests wait on the endpoint's queue
+ * until each of the hub's answers has been reported (xhci_ep_tt_cleared()).
+ */
+void xhci_ep_set_clearing_tt(struct ep_context *ep_ctx, u8 requests)
+{
+    ep_ctx->tt_clears = requests;
+    xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_CLEARING_TT);
+}
+
+/**
+ * xhci_ep_tt_cleared() - A CLEAR_TT_BUFFER sent for the endpoint has ended.
+ * @ep_ctx: the endpoint; it goes on after the last one
+ *
+ * Whether the hub did it, refused, or did not answer in time makes no
+ * difference: there is nothing else to wait for.
+ */
+void xhci_ep_tt_cleared(struct ep_context *ep_ctx)
+{
+    if (ep_ctx->state != USB_DEV_EP_STATE_CLEARING_TT || --ep_ctx->tt_clears != 0)
+        return;
+
+    xhci_ep_go_on(ep_ctx);
+}
+
 void xhci_ep_set_resetting(struct ep_context *ep_ctx)
 {
     xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RESETTING);
@@ -684,6 +736,19 @@ enum ep_state xhci_ep_get_state(struct ep_context *ep_ctx)
 u8 xhci_ep_get_ep_index(struct ep_context *ep_ctx)
 {
     return ep_ctx->ep_index;
+}
+
+/**
+ * xhci_ep_is_quiet() - Tell whether the endpoint has nothing to do.
+ * @ep_ctx: the endpoint
+ *
+ * Return: TRUE when nothing is on its ring or its queue, and no recovery is
+ * under way.
+ */
+BOOL xhci_ep_is_quiet(struct ep_context *ep_ctx)
+{
+    return ep_ctx->state == USB_DEV_EP_STATE_IDLE && xhci_td_is_empty(ep_ctx->active_tds) &&
+           ep_ctx->pending_reqs.mlh_Head == (struct MinNode *)&ep_ctx->pending_reqs.mlh_Tail;
 }
 
 BOOL xhci_ep_is_expired(struct ep_context *ep_ctx)

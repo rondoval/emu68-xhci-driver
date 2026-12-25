@@ -139,6 +139,13 @@ struct usb_hub_descriptor {
 #define REQ_BOS_FETCH      0x20 /* Internal BOS descriptor fetch (phase 1+2) before CONFIG_EP */
 #define REQ_ABORTED      0x40   /* AbortIO came while it was held off any queue: its holder answers it unsent */
 #define REQ_SET_SEL      0x80   /* Internal SET_SEL OUT transfer for USB3 LPM */
+#define REQ_TT_CLEAR     0x800  /* Internal CLEAR_TT_BUFFER; reserved3 names the endpoint that waits for it (REQ_WAITER) */
+
+/* An endpoint that waits for an internal request, by the numbers: its device
+ * may be gone when the request ends. */
+#define REQ_WAITER(slot_id, ep_index) ((u32)(slot_id) << 8 | (ep_index))
+#define REQ_WAITER_SLOT(waiter) ((waiter) >> 8)
+#define REQ_WAITER_EP(waiter) ((u8)((waiter) & 0xffU))
 
 /* bounce class — which bounce slab the bounce buffer came from (0 = dma_alloc fallback) */
 #define REQ_BOUNCE_CLASS_SHIFT 8
@@ -184,17 +191,20 @@ struct udev_operation {
 /* A SET_INTERFACE or SET_CONFIGURATION in flight, one per device: the
  * controller switches to the new endpoints first, and after a rejected
  * request it switches back (xhci_set_interface(), xhci_set_configuration(),
- * xhci_ep_switch_answer()). */
+ * xhci_ep_switch_answer()).  Resetting one endpoint's data toggle takes the
+ * same place, for it needs the same input context. */
 enum ep_switch_phase {
 	EP_SWITCH_NONE = 0,
 	EP_SWITCH_CONFIGURING, /* Configure Endpoint in flight */
 	EP_SWITCH_SENT,        /* the controller switched; the request is with the device */
 	EP_SWITCH_REVERTING,   /* the device rejected the request; Configure Endpoint switches back */
+	EP_SWITCH_TOGGLE,      /* no switch: a clear-halt waits for the Configure Endpoint that starts one
+	                        * endpoint's data toggle anew (xhci_ep_toggle_reset()) */
 };
 
 struct ep_switch {
 	enum ep_switch_phase phase;   /* where the switch stands */
-	struct USBIORequest *req;     /* the SET_INTERFACE or SET_CONFIGURATION; NULL with EP_SWITCH_NONE */
+	struct USBIORequest *req;     /* the SET_INTERFACE, SET_CONFIGURATION or clear-halt; NULL with EP_SWITCH_NONE */
 	struct usb_interface *iface;  /* the interface switched; NULL for a configuration */
 	struct usb_settings prev;     /* the device's settings before the switch */
 	u32 ep_mask;                  /* EP_FLAG() of each endpoint switched */
@@ -345,7 +355,8 @@ void xhci_udev_run_pending_set_config(struct usb_device *udev);
 
 /* Send commands to device */
 void xhci_udev_clear_feature_halt(struct usb_device *udev, u8 ep_index);
-void xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type);
+BOOL xhci_udev_clear_halt_follow(struct usb_device *udev, struct USBIORequest *io);
+BOOL xhci_udev_clear_tt_buffer(struct usb_device *udev, u8 ep_index, int ep_type);
 void xhci_udev_reset_tt(struct usb_device *udev);
 
 /* Build and submit a fire-and-forget internal control request on EP0 (shared by

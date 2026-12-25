@@ -17,7 +17,8 @@ enum ep_state
     USB_DEV_EP_STATE_RT_ISO_RUNNING,
     USB_DEV_EP_STATE_RT_ISO_STOPPING,
     USB_DEV_EP_STATE_SETTLING, /* EP0 after the controller's SET_ADDRESS: requests wait (xhci_udev_settle_ep0) */
-    USB_DEV_EP_STATE_DROPPING /* the command that takes it from the controller is in flight (xhci_ep_set_dropping) */
+    USB_DEV_EP_STATE_DROPPING, /* the command that takes it from the controller is in flight (xhci_ep_set_dropping) */
+    USB_DEV_EP_STATE_CLEARING_TT /* recovered from a halt; the hub has yet to forget the transfer (xhci_ep_set_clearing_tt) */
 };
 
 struct usb_device;
@@ -43,6 +44,9 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
                               u16 frame, u16 dir, BOOL staging, union xhci_trb **trbs, u32 trb_count);
 void xhci_ep_set_resetting(struct ep_context *ep_ctx);
 void xhci_ep_set_settling(struct ep_context *ep_ctx);
+void xhci_ep_set_clearing_tt(struct ep_context *ep_ctx, u8 requests);
+void xhci_ep_tt_cleared(struct ep_context *ep_ctx);
+void xhci_ep_go_on(struct ep_context *ep_ctx);
 void xhci_ep_set_aborting(struct ep_context *ep_ctx);
 
 void xhci_ep_request_abort(struct ep_context *ep_ctx, struct USBIORequest *abort_req);
@@ -59,6 +63,7 @@ void xhci_ep_drop_failed(struct ep_context *ep_ctx);
 void xhci_ep_mark_halt_synced(struct ep_context *ep_ctx);
 BOOL xhci_ep_consume_halt_synced(struct ep_context *ep_ctx);
 
+BOOL xhci_ep_is_quiet(struct ep_context *ep_ctx);
 BOOL xhci_ep_is_expired(struct ep_context *ep_ctx);
 enum ep_state xhci_ep_get_state(struct ep_context *ep_ctx);
 u8 xhci_ep_get_ep_index(struct ep_context *ep_ctx);

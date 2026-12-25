@@ -45,7 +45,8 @@ Changes since v5.10.
   got it going again, the controller could carry out up to three commands a second time.
 - **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
   error.** The request that clears a failed transfer out of the hub went out late, and on hubs
-  with a single translator it could name the wrong port.
+  with a single translator it could name the wrong port. The driver also sent the device its next
+  request without waiting for that, and the hub could answer it with the old error.
 - **Recording from a USB audio device no longer loses memory each time it starts again.** A
   program that stopped recording and started it again without closing its audio lost the
   buffers of the take before: about 42 KB of Fast RAM each time on a UMC204HD, until the Amiga
@@ -101,6 +102,9 @@ Changes since v5.10.
   cancelled a transfer that waited behind one in progress, the driver had the controller start a
   part of that one again, so data could be missing or sent twice. A transfer that ended at that
   moment was not answered, and sometimes all others to the device ended with an error.
+- **A transfer could lose its first packet, or never end, after the USB stack had started a
+  device over,** as it does with a USB drive after an error. The device starts its packet count
+  anew then, and the driver did not have the controller do the same.
 - **A device could stop answering for good when a program queued several hundred transfers to it
   at once.** The driver made room for more in the middle of those already waiting, and the
   controller never got to the rest.

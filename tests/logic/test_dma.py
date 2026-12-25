@@ -23,7 +23,7 @@ OFFSETS = [
     pytest.param(0x1_00000000 - 0x100000, id="crossing-4-GiB-in-the-pool"),
 ]
 EINVAL, ENOMEM = "-1", "-7"        # errors.h of emu68-common
-ERR_DEVICE_STALL, ERR_TIMEOUT, ERR_ALLOC_ERROR = "4", "6", "12"  # hcd_api.h
+ERR_HCI_ERROR, ERR_DEVICE_STALL, ERR_TIMEOUT, ERR_ALLOC_ERROR = "3", "4", "6", "12"  # hcd_api.h
 
 
 @pytest.fixture
@@ -38,6 +38,7 @@ def run(logic_program, tree_blobs):
         for step in found:
             assert (step["strays"], step["broken"]) == ("0", "0"), "an address led the controller astray"
             assert step["spoiled"] == "0", "a device was sent other data"
+            assert step["repeats"] == "0", "a packet was dropped as one that had come before"
             assert step["cache_strays"] == "0", "a cache operation missed the controller's RAM"
             assert step["locks"] == "0", "a semaphore is still held"
         return found[1:]
@@ -228,6 +229,35 @@ def test_a_control_transfer_after_a_stall(steps):
 def test_a_bulk_transfer_after_a_halt_was_cleared(steps):
     step, after = steps("stall_bulk", "read=ram,0,512")
     assert (step["error"], step["completed"]) == (ERR_DEVICE_STALL, "2")
+    assert moved(after) == ("buffer", 512, 1)
+
+
+def test_a_halt_cleared_that_there_was_not(steps):
+    """The request starts the device's data toggle or sequence number anew all the same (USB 2.0 9.4.5), so the
+    controller's has to start anew with it, before the request is answered."""
+    _, cleared, after = steps("read=ram,0,512", "clear_halt", "read=ram,0,512")
+    assert (cleared["error"], cleared["completed"]) == ("0", "1")
+    assert moved(after) == ("buffer", 512, 1)
+
+
+def test_a_halt_cleared_when_the_controller_does_not_follow(steps):
+    """The request fails, for the two sides are apart, and another one brings them together."""
+    _, refused, cleared, after = steps("read=ram,0,512", "clear_refused", "clear_halt", "read=ram,0,512")
+    assert (refused["error"], refused["completed"]) == (ERR_HCI_ERROR, "1")
+    assert (cleared["error"], cleared["completed"]) == ("0", "1")
+    assert moved(after) == ("buffer", 512, 1)
+
+
+@pytest.mark.parametrize("quiet,waited", [
+    pytest.param(100, "yes", id="that-answers-late"), pytest.param(1500, "no", id="that-does-not-answer"),
+])
+def test_a_control_transfer_after_a_stall_behind_a_hub(steps, quiet, waited):
+    """4.6.8: nothing goes to the endpoint before the hub's translator has let go of the refused transfer. A hub
+    that does not answer holds it up for a second only."""
+    hub, step, after = steps("hub", f"stall_behind_hub={quiet}", "read=ram,0,512")
+    assert (hub["error"], hub["slots"]) == ("0", "3")
+    assert (step["error"], step["completed"], step["actual"]) == (ERR_DEVICE_STALL, "2", "64")
+    assert step["data"] == waited
     assert moved(after) == ("buffer", 512, 1)
 
 

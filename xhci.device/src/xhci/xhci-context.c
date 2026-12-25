@@ -1127,19 +1127,59 @@ static BOOL xhci_ep_switch_back(struct usb_device *udev, struct USBIORequest *io
 }
 
 /**
+ * xhci_ep_toggle_reset() - Start an endpoint's data toggle or sequence number anew on the controller.
+ * @udev: the device; nothing else is using udev->in_ctx
+ * @ep_index: the endpoint, with nothing on its ring
+ * @req: the clear-halt the device has carried out; it is answered when the command has ended
+ *
+ * Reset Endpoint does it for a halted endpoint only (xHCI 4.6.8).  For any other
+ * a Configure Endpoint drops it and adds it again as it was (xHCI 4.6.6).  That
+ * runs as an endpoint switch does, so that neither starts during the other.
+ */
+void xhci_ep_toggle_reset(struct usb_device *udev, u8 ep_index, struct USBIORequest *req)
+{
+    struct ExecBase *SysBase = udev->sysBase;
+    struct xhci_ctrl *ctrl = udev->controller;
+
+    KprintfT("addr %lu EP %lu: starting the data toggle anew\n", (ULONG)udev->virtual_address, (ULONG)ep_index);
+    udev->ep_switch.phase = EP_SWITCH_TOGGLE;
+    udev->ep_switch.req = req;
+
+    xhci_inval_cache(udev->out_ctx->bytes, udev->out_ctx->size);
+    xhci_slot_copy(ctrl, udev->in_ctx, udev->out_ctx);
+    xhci_update_hub_tt(udev, udev->in_ctx);
+    xhci_endpoint_copy(ctrl, udev->in_ctx, udev->out_ctx, ep_index);
+
+    struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, ep_index));
+    xhci_get_ep_ctx(ctrl, udev->in_ctx, ep_index)->deq = le64(xhci_ring_get_new_dequeue_ptr(ctrl, ring));
+
+    struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
+    ctrl_ctx->add_flags = le32(SLOT_FLAG | EP_FLAG(ep_index));
+    ctrl_ctx->drop_flags = le32(EP_FLAG(ep_index));
+
+    xhci_configure_endpoints(udev, FALSE, req);
+}
+
+/**
  * xhci_ep_switch_configured() - A Configure Endpoint carrying @req succeeded.
  * @udev: the device
  * @req: the request the command carries
  *
  * Return: TRUE when @req goes on to the device.  FALSE when it has been
  * answered: the command switched the controller back after the device
- * rejected the request.
+ * rejected the request, or followed a clear-halt the device has carried out.
  */
 BOOL xhci_ep_switch_configured(struct usb_device *udev, struct USBIORequest *req)
 {
     struct ep_switch *sw = &udev->ep_switch;
     if (sw->req != req)
         return TRUE;
+
+    if (sw->phase == EP_SWITCH_TOGGLE)
+    {
+        xhci_udev_io_reply_data(udev, req, ERR_NO_ERROR, 0); /* ends it: xhci_ep_switch_answer() */
+        return FALSE;
+    }
 
     xhci_ep_switch_exchange_contexts(udev);
     xhci_ep_switch_release(udev);
@@ -1176,6 +1216,15 @@ BOOL xhci_ep_switch_answer(struct usb_device *udev, struct USBIORequest *io, s8 
 
     switch (sw->phase)
     {
+    case EP_SWITCH_TOGGLE:
+        if (*err != ERR_NO_ERROR)
+            Kprintf("addr %lu: the controller did not follow a clear-halt (%ld)\n",
+                    (ULONG)udev->virtual_address, (LONG)*err);
+        sw->phase = EP_SWITCH_NONE;
+        sw->req = NULL;
+        xhci_udev_restart_ep0(udev);
+        return FALSE;
+
     case EP_SWITCH_SENT:
         if (*err != ERR_NO_ERROR && xhci_ep_switch_back(udev, io, *err))
             return TRUE;
