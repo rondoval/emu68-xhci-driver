@@ -165,8 +165,6 @@ def test_transfers_that_are_aborted(steps, count):
     assert moved(after) == ("buffer", 512, 1)
 
 
-@pytest.mark.xfail(strict=True, reason="handle_set_deq() does not ring the doorbell for the transfers left on the ring; "
-                                       "the context driver does (ep_restart_queued())")
 def test_the_other_transfers_after_an_abort(steps):
     """4.6.9: a stopped endpoint goes on when software rings its doorbell."""
     (step,) = steps("abort_last=3")

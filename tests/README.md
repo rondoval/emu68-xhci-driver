@@ -47,8 +47,8 @@ addresses there and moves nothing.
 **A step after another shows what is left behind:** `held` is what the driver holds of its DMA pool, and
 goes back to the value before the step; `taken` is RAM the pool itself holds, none after `stop`.
 
-**Two tests are strict expected failures,** each a fault the driver has and the context driver
-(`xhci.device`) does not. Their `reason` says what is missing. Once a fault is fixed its test fails
+**One test is a strict expected failure,** a fault the driver has and the context driver
+(`xhci.device`) does not. Its `reason` says what is missing. Once the fault is fixed the test fails
 until the mark is removed.
 
 `xhc.c`, `xhc.h` and `registers.h` are the same in both xHCI drivers. Change them in both.

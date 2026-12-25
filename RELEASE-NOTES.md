@@ -91,6 +91,9 @@ Changes since v5.10.
 - **When memory ran out, a USB transfer could bring wrong data or overwrite other memory.** Data
   in Chip RAM, for example, is copied for the controller. With no memory left for the copy, the
   controller went to the wrong place. Such a transfer now ends with an error.
+- **After one transfer was cancelled or timed out, others to the same device could be left
+  waiting.** The driver did not tell the controller to go on with them, so they moved only when a
+  program sent the device something new, or timed out as well.
 
 ---
 

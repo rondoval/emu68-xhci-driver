@@ -342,12 +342,23 @@ static void xhci_ep_schedule_next(struct ep_context *ep_ctx)
     }
 }
 
+/**
+ * xhci_ep_set_idle() - A transfer or a recovery has ended: let the endpoint go on.
+ * @ep_ctx: the endpoint
+ *
+ * After an abort or a timeout the controller has the endpoint stopped, and
+ * goes on with the TDs left on the ring only when its doorbell rings
+ * (xHCI 4.6.9).  Then the requests that wait on the endpoint's queue are sent.
+ */
 void xhci_ep_set_idle(struct ep_context *ep_ctx)
 {
     if (xhci_td_is_empty(ep_ctx->active_tds))
         xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_IDLE);
     else if (ep_ctx->state == USB_DEV_EP_STATE_ABORTING)
+    {
         xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RECEIVING);
+        xhci_ring_kick_ep(ep_ctx->udev, ep_ctx->ep_index);
+    }
 
     if (ep_ctx->pending_reqs.mlh_Head != (struct MinNode *)&ep_ctx->pending_reqs.mlh_Tail)
         xhci_ep_schedule_next(ep_ctx);
