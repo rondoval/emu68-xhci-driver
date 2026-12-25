@@ -27,6 +27,7 @@
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Stop Endpoint behind it
  *   exhaust|refill                     take what is left of the driver's DMA pool, give it back
+ *   read_untracked=<buffer>            a bulk read, with no memory left for the driver's record of it
  *
  * A buffer is <place>,<offset>,<bytes>. The places: ram, which the controller
  * reaches; far, addresses it reaches with no memory behind them, for transfers
@@ -1342,6 +1343,44 @@ static BOOL step_refill(void *context, const char *prefix, const char *operands)
     return operands == NULL;
 }
 
+/**
+ * step_read_untracked() - A bulk read whose TD is written before the driver finds no memory for its record of it.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the buffer.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_read_untracked(void *context, const char *prefix, const char *operands)
+{
+    struct slab_cache *records = &test.ctrl->td_slab;
+    struct Buffer buffer;
+    APTR *taken = NULL;
+    APTR *record;
+
+    (void)context;
+    (void)prefix;
+    if (!read_buffer(operands, &buffer))
+        return FALSE;
+    begin();
+    logic_fail_allocations(~0u);
+    while ((record = slab_alloc(records)) != NULL)
+    {
+        *record = taken;
+        taken = record;
+    }
+    submit(&test.reads[0], BULK_IN, &buffer);
+    work();
+    logic_fail_allocations(0);
+    take(&test.reads[0]);
+    while ((record = taken) != NULL)
+    {
+        taken = *record;
+        slab_free(records, record);
+    }
+    return TRUE;
+}
+
 /* ---- State ---- */
 
 /**
@@ -1420,6 +1459,7 @@ static const struct LogicStep steps[] = {
     {"timeout_queued", step_timeout_queued},
     {"exhaust", step_exhaust},
     {"refill", step_refill},
+    {"read_untracked", step_read_untracked},
 };
 
 /**

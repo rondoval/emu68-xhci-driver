@@ -234,6 +234,16 @@ def test_a_transfer_is_refused_when_there_is_no_memory_to_copy_it_through(steps,
     assert moved(after)[0] == "pool"
 
 
+def test_a_transfer_there_is_no_memory_to_track(steps):
+    """It is answered, its bounce buffer comes back, and the controller never sees it. The endpoint is lost until the
+    device is configured again."""
+    before, step, _, _, after = steps("read=slow,0,0x30000", "read_untracked=slow,0,0x30000", "destroy", "device",
+                                      "read=slow,0,0x30000")
+    assert (step["error"], step["completed"], step["transfers"]) == (ERR_ALLOC_ERROR, "1", "0")
+    assert step["held"] == before["held"]
+    assert moved(after)[:2] == ("pool", 0x30000)
+
+
 # ---- What the controller reaches ----
 
 @pytest.mark.parametrize("offset", OFFSETS)
