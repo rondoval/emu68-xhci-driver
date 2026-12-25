@@ -437,16 +437,15 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
              * errors are reported that way, and so is a stall or a transaction
              * error while a stream pipe is being primed: their events name no
              * TRB (xHCI 4.17.4).  A stream endpoint is recovered from it.  Any
-             * other endpoint should never get here, and a halt on top of a
-             * recovery is not sorted out (see below): those are given up,
-             * everything on them is answered, and the next configuration
-             * builds them anew.  (The transfer type does not matter here: the
-             * endpoint context says whether it is halted.) */
+             * other endpoint should never get here: it is given up, everything
+             * on it is answered, and the next configuration builds it anew.
+             * (The transfer type does not matter here: the endpoint context
+             * says whether it is halted.) */
             if (comp_halts_endpoint(comp, UHCD_EPTYPE_BULK) &&
                 xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_HALTED)
             {
                 Kprintf("EP %lu halted (completion code %lu) with no transfer named\n", (ULONG)ep_index, (ULONG)comp);
-                if (xhci_ep_streams_active(ep_ctx) && !recovering)
+                if (xhci_ep_streams_active(ep_ctx))
                     xhci_ep_halted_unnamed(ep_ctx, translate_status(comp));
                 else
                     xhci_ep_set_failed(ep_ctx);
@@ -487,15 +486,6 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * reset.  A controller that carries on instead needs none. */
     const BOOL halted = comp_halts_endpoint(comp, req->type) ||
                         (comp == COMP_TRB_ERR && xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_ERROR);
-    if (halted && recovering)
-    {
-        /* A halt on top of a recovery that is under way is not sorted out -
-         * it would take a reset in the middle of a stop sequence.  The
-         * transfer keeps its error and the endpoint is given up. */
-        xhci_xfer_complete(udev, req, status, act_len);
-        xhci_ep_set_failed(ep_ctx);
-        return;
-    }
     if (halted)
     {
         /* answered by the recovery, once the endpoint is ready for the

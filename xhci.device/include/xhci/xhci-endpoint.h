@@ -139,7 +139,9 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
  * CLEAR_FEATURE(ENDPOINT_HALT) has completed (xhci_ep_clear_halt_follow), a
  * control or bulk endpoint behind a transaction translator nothing until the
  * hub has cleared its buffer (xhci_ep_tt_cleared) - or until 2 seconds have
- * passed without either. */
+ * passed without either.
+ * While a Stop Endpoint is in flight the halt is only noted; the recovery
+ * starts when the controller has refused that command. */
 void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req);
 /* A stream endpoint halted, and the event does not say on which transfer.  It
  * can be any of them, so all that are on the rings are answered with error,

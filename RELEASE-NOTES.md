@@ -62,6 +62,10 @@ Changes since v6.8.
 - **A USB device with very many transfers waiting at once could stop for good.** The driver
   makes the device's queue longer then, and the controller could get stuck in the new part. It
   took several hundred waiting transfers.
+- **A USB device no longer goes dead when it refuses a request that is being cancelled.** When
+  a program cancelled a transfer, or it timed out, at the moment the device answered with an
+  error, the driver gave up that part of the device: every later request to it failed until the
+  device was plugged in again.
 - **USB no longer stands still for up to a tenth of a second now and then.** When the driver
   looked for the controller's news and found none yet, the controller sent no further
   interrupt until the driver's next periodic look.

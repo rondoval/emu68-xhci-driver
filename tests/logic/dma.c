@@ -25,6 +25,12 @@
  *   abort=<count>                      the same, the first and the middle one aborted before
  *   abort_inside=<number>,<bytes>      two reads, that one (0 or 1) aborted when so much of the first has come
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
+ *   stall_abort_control                a control transfer aborted when it has just ended with a STALL, and one behind it
+ *   stall_abort=<number>               two reads, the first ends with a STALL, and that one (0 or 1) is aborted before
+ *                                      the driver knows; then the halt cleared
+ *   stall_refused                      a read that ends with a STALL, a configuration before the driver knows, which the
+ *                                      controller refuses; then the halt cleared
+ *   clear_halt                         the halt cleared of the bulk endpoint from the device, which has none
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Reset Device behind it
  *   exhaust|refill                     take what is left of the DMA pool's RAM, give it back
@@ -1198,6 +1204,113 @@ static BOOL step_stall_bulk(void *context, const char *prefix, const char *opera
 }
 
 /**
+ * step_stall_abort_control() - A control transfer aborted when it has just ended with a STALL, and one behind it.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_stall_abort_control(void *context, const char *prefix, const char *operands)
+{
+    const struct UhcdSetupData setup = {
+        .usd_RequestType = USB_DIR_IN | USB_TYPE_VENDOR,
+        .usd_Length = le16(PACKET_POLL),
+    };
+    UBYTE *start = test.places[RAM].start;
+
+    (void)context;
+    (void)prefix;
+    begin();
+    xhc_stall();
+    for (ULONG i = 0; i < 2u; i++)
+        test.error = xhci_direct_ctrl_submit(&test.unit, test.control, &setup, start + i * PACKET_POLL, PACKET_POLL,
+                                             TRANSFER_TIMEOUT_MS, (APTR)(i + 1u));
+    xhc_run(); /* the STALL is in the event ring, the driver has not read it */
+    xhci_direct_abort(&test.unit, test.control, (APTR)1u);
+    work();
+    return operands == NULL;
+}
+
+/**
+ * step_stall_abort() - Two reads, one of them aborted when the first has just ended with a STALL; the halt cleared.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: which one, 0 or 1.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_stall_abort(void *context, const char *prefix, const char *operands)
+{
+    ULONG which;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &which, 1) || which > 1u)
+        return FALSE;
+    begin();
+    xhc_stall();
+    for (ULONG i = 0; i < 2u; i++)
+    {
+        const struct Buffer buffer = {&test.places[RAM], test.places[RAM].start + i * QUEUE_BYTES, QUEUE_BYTES};
+
+        submit(test.endpoints[BULK_IN].ed_Token, &buffer, 0, i + 1u);
+    }
+    xhc_run(); /* the STALL is in the event ring, the driver has not read it */
+    xhci_direct_abort(&test.unit, test.endpoints[BULK_IN].ed_Token, (APTR)(which + 1u));
+    work();
+    control(USB_RECIP_ENDPOINT, USB_REQ_CLEAR_FEATURE, EP_BULK_IN, NULL, 0);
+    return TRUE;
+}
+
+/**
+ * step_stall_refused() - A configuration when a read has just ended with a STALL. The controller refuses it, so the
+ * endpoints stay; the halt cleared.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_stall_refused(void *context, const char *prefix, const char *operands)
+{
+    const struct Buffer buffer = {&test.places[RAM], test.places[RAM].start, PACKET_BULK};
+    struct UhcdEndpointDesc kept[ENDPOINT_COUNT];
+
+    (void)context;
+    (void)prefix;
+    begin();
+    xhc_stall();
+    submit(test.endpoints[BULK_IN].ed_Token, &buffer, 0, 1);
+    xhc_run(); /* the STALL is in the event ring, the driver has not read it */
+    memcpy(kept, test.endpoints, sizeof(kept));
+    xhc_refuse_configuration();
+    if (configure())
+        return FALSE;
+    memcpy(test.endpoints, kept, sizeof(kept));
+    test.error = 0; /* the configuration's; the read's was answered before it or comes now */
+    control(USB_RECIP_ENDPOINT, USB_REQ_CLEAR_FEATURE, EP_BULK_IN, NULL, 0);
+    return operands == NULL;
+}
+
+/**
+ * step_clear_halt() - The halt of an endpoint cleared that has none, as a class does when it starts a device over.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands.
+ */
+static BOOL step_clear_halt(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    begin();
+    control(USB_RECIP_ENDPOINT, USB_REQ_CLEAR_FEATURE, EP_BULK_IN, NULL, 0);
+    return operands == NULL;
+}
+
+/**
  * hang() - Have the driver make a second device, and the controller not answer.
  * @create: the request's parameters, filled in.
  *
@@ -1361,6 +1474,7 @@ static void print_state(const void *context, const char *prefix)
     logic_print_number(prefix, ".strays", faults->strays);
     logic_print_number(prefix, ".broken", faults->broken);
     logic_print_number(prefix, ".spoiled", faults->spoiled);
+    logic_print_number(prefix, ".repeats", faults->repeats);
     logic_print_number(prefix, ".cache_strays", logic_cache_strays());
     logic_print_number(prefix, ".held", logic_dma_held());
     logic_print_number(prefix, ".taken", test.poolFree - test.pool.mh_Free);
@@ -1394,6 +1508,10 @@ static const struct LogicStep steps[] = {
     {"abort_inside", step_abort_inside},
     {"stall_control", step_stall_control},
     {"stall_bulk", step_stall_bulk},
+    {"stall_abort_control", step_stall_abort_control},
+    {"stall_abort", step_stall_abort},
+    {"stall_refused", step_stall_refused},
+    {"clear_halt", step_clear_halt},
     {"timeout", step_timeout},
     {"timeout_queued", step_timeout_queued},
     {"exhaust", step_exhaust},

@@ -39,6 +39,7 @@ struct XhcFaults
     ULONG strays;  /* addresses that lead to no RAM the controller reaches */
     ULONG broken;  /* structures and buffers over a boundary, or a TD handed over in part */
     ULONG spoiled; /* transfers to a device whose data was not xhc_pattern() */
+    ULONG repeats; /* transfers whose first packet the other side took for one it had: only one side had started anew */
 };
 
 void xhc_create(UBYTE *registers, bus_addr_t offset, BOOL wide);
@@ -56,11 +57,13 @@ void xhc_stall(void);                            /* the next transfer is answere
 void xhc_hold_devices(BOOL held);                /* the devices answer nothing yet */
 void xhc_pause_devices(ULONG bytes);             /* they answer nothing more after so much data */
 void xhc_hold_commands(BOOL held);               /* the next command does not end */
+void xhc_refuse_configuration(void);             /* the next Configure Endpoint fails, there is no bandwidth */
 void xhc_serve(ULONG intervals);                 /* let this many isochronous intervals pass */
 
 const struct XhcMoved *xhc_moved(void);
 void xhc_moved_clear(void);
 const struct XhcFaults *xhc_faults(void);
 ULONG xhc_slots(void); /* slots in use */
+BOOL xhc_rung(ULONG slot, ULONG index); /* an endpoint's doorbell was rung, and it is not done */
 
 #endif /* XHCI_LOGIC_XHC_H */

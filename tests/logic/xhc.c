@@ -73,6 +73,7 @@
 #define TRB_IOC 0x20u
 #define TRB_IMMEDIATE 0x40u
 #define TRB_DECONFIGURE 0x200u       /* of a Configure Endpoint */
+#define TRB_PRESERVE 0x200u         /* of a Reset Endpoint: TSP */
 #define TRB_BLOCK_SET_ADDRESS 0x200u /* of an Address Device: BSR */
 #define TRB_DEVICE_TO_HOST 0x10000u
 #define TRB_TYPE(control) (((control) >> 10) & 0x3fu)
@@ -83,6 +84,7 @@
 enum TrbType : ULONG
 {
     TYPE_NORMAL = 1,
+    TYPE_SETUP = 2,
     TYPE_DATA = 3,
     TYPE_STATUS = 4,
     TYPE_ISOCH = 5,
@@ -101,11 +103,18 @@ enum TrbType : ULONG
     TYPE_COMMAND_EVENT = 33,
 };
 
+/* The requests a device's endpoints notice (USB 2.0 9.4): bmRequestType, and bRequest above it. */
+#define REQUEST_CLEAR_FEATURE 0x0102u /* of an endpoint */
+#define REQUEST_SET_CONFIGURATION 0x0900u
+#define REQUEST_SET_INTERFACE 0x0b01u
+#define FEATURE_ENDPOINT_HALT 0u
+
 enum CompletionCode : ULONG
 {
     CODE_SUCCESS = 1,
     CODE_TRB_ERROR = 5,
     CODE_STALL = 6,
+    CODE_BANDWIDTH = 8,
     CODE_NO_SLOTS = 9,
     CODE_SLOT_NOT_ENABLED = 11,
     CODE_RING_UNDERRUN = 14,
@@ -175,12 +184,15 @@ struct Endpoint
     ULONG rung;         /* a bit for each stream whose doorbell was rung; bit 0 without streams */
     ULONG position;     /* bytes moved of the TD it is in the middle of, 0 between two */
     ULONG inTrb;        /* of them, those of the TRB it is at */
+    BOOL advanced;      /* its data toggle or sequence number is past the start */
 };
 
 struct Slot
 {
     BOOL enabled;
     struct Endpoint endpoints[CONTEXTS]; /* by Device Context Index; 0 is unused */
+    bus_addr_t setup;                    /* the control transfer's setup packet, its first byte in the lowest bits */
+    ULONG advanced;                      /* what the device has past the start, a bit for each Device Context Index */
 };
 
 static struct
@@ -195,6 +207,7 @@ static struct
     struct Ring commands;
     BOOL commandsRunning; /* CRCR.CRR */
     BOOL commandsHeld;    /* the next command does not end */
+    BOOL refuse;          /* the next Configure Endpoint fails */
     BOOL abort;           /* CRCR.CA was set */
     ULONG crcrLow;        /* the low half of the next pointer */
 
@@ -722,6 +735,11 @@ static ULONG configure_endpoint(const struct Trb *trb, ULONG slot)
     }
     if (input == NULL)
         return CODE_TRB_ERROR;
+    if (xhc.refuse)
+    {
+        xhc.refuse = FALSE;
+        return CODE_BANDWIDTH; /* nothing has changed */
+    }
     for (ULONG index = 2; index < CONTEXTS; index++)
     {
         if (le32(input[0]) & 1u << index)
@@ -765,6 +783,8 @@ static ULONG reset_endpoint(const struct Trb *trb, ULONG slot)
 
     if (xhc.slots[slot].endpoints[index].state != ENDPOINT_HALTED)
         return CODE_CONTEXT_STATE;
+    if (!(trb->control & TRB_PRESERVE))
+        xhc.slots[slot].endpoints[index].advanced = FALSE;
     set_endpoint_state(slot, index, ENDPOINT_STOPPED);
     return CODE_SUCCESS;
 }
@@ -848,6 +868,7 @@ static ULONG reset_device(const struct Trb *trb, ULONG slot)
 {
     (void)trb;
     drop_all(slot);
+    xhc.slots[slot].advanced = 0;
     set_slot_state(slot, SLOT_DEFAULT);
     return CODE_SUCCESS;
 }
@@ -1091,19 +1112,72 @@ static BOOL stalls(ULONG slot, ULONG index, const struct Trb *trb)
 }
 
 /**
- * enter_td() - Start a TD, or go on with the one the endpoint is in the middle of.
+ * is_isoch() - Tell an isochronous endpoint.
  * @endpoint: the endpoint.
+ *
+ * Return: TRUE for one.
+ */
+static BOOL is_isoch(const struct Endpoint *endpoint)
+{
+    return endpoint->type == ENDPOINT_ISOCH_IN || endpoint->type == ENDPOINT_ISOCH_OUT;
+}
+
+/**
+ * carry_out() - The device carries out a control transfer's request (USB 2.0 9.4), as far as its endpoints notice.
+ * @slot: the device's slot.
+ */
+static void carry_out(ULONG slot)
+{
+    struct Slot *device = &xhc.slots[slot];
+    const ULONG request = (ULONG)device->setup & 0xffffu;
+    const ULONG value = (ULONG)device->setup >> 16;
+    const ULONG address = (ULONG)(device->setup >> 32) & 0xffffu;
+
+    if (request == REQUEST_SET_CONFIGURATION || request == REQUEST_SET_INTERFACE)
+        device->advanced = 0;
+    else if (request == REQUEST_CLEAR_FEATURE && value == FEATURE_ENDPOINT_HALT)
+        device->advanced &= ~(1u << ((address & 0xfu) * 2u + (address >> 7 & 1u)));
+}
+
+/**
+ * advance() - Move an endpoint's data toggle or sequence number on, on both sides (USB 2.0 8.6).
+ * @slot: the slot.
+ * @index: the endpoint's Device Context Index.
+ *
+ * When only one side has started anew, the first packet passes for one the other has had, and is dropped.
+ */
+static void advance(ULONG slot, ULONG index)
+{
+    struct Slot *device = &xhc.slots[slot];
+    struct Endpoint *endpoint = &device->endpoints[index];
+
+    if (endpoint->type == ENDPOINT_CONTROL || is_isoch(endpoint) || endpoint->streams != 0)
+        return;
+    if (endpoint->advanced != ((device->advanced & 1u << index) != 0))
+        xhc.faults.repeats++;
+    endpoint->advanced = TRUE;
+    device->advanced |= 1u << index;
+}
+
+/**
+ * enter_td() - Start a TD, or go on with the one the endpoint is in the middle of.
+ * @slot: the slot.
+ * @index: the endpoint's Device Context Index.
  * @data: the TD has data.
  *
  * Return: the bytes of it that have moved already.
  */
-static ULONG enter_td(struct Endpoint *endpoint, BOOL data)
+static ULONG enter_td(ULONG slot, ULONG index, BOOL data)
 {
+    struct Endpoint *endpoint = &xhc.slots[slot].endpoints[index];
     const ULONG position = endpoint->position;
 
     endpoint->position = 0;
     if (data && position == 0)
+    {
         xhc.moved.transfers++;
+        advance(slot, index);
+    }
     return position;
 }
 
@@ -1144,9 +1218,15 @@ static BOOL move_trb(struct Endpoint *endpoint, const struct Trb *trb, BOOL inco
  */
 static BOOL run_trb(ULONG slot, ULONG index, const struct Trb *trb, BOOL incoming, ULONG *position)
 {
+    const ULONG type = TRB_TYPE(trb->control);
+
     if (stalls(slot, index, trb))
         return FALSE;
-    return !is_data(TRB_TYPE(trb->control)) || move_trb(&xhc.slots[slot].endpoints[index], trb, incoming, position);
+    if (type == TYPE_SETUP)
+        xhc.slots[slot].setup = trb->pointer;
+    else if (type == TYPE_STATUS)
+        carry_out(slot);
+    return !is_data(type) || move_trb(&xhc.slots[slot].endpoints[index], trb, incoming, position);
 }
 
 /**
@@ -1164,7 +1244,7 @@ static BOOL run_td(ULONG slot, ULONG index, struct Ring *ring, const struct Trb 
     const BOOL incoming = is_incoming(endpoint, first);
     const BOOL data = is_data(TRB_TYPE(first->control));
     struct Trb trb = *first;
-    ULONG position = enter_td(endpoint, data);
+    ULONG position = enter_td(slot, index, data);
 
     for (;;)
     {
@@ -1189,17 +1269,6 @@ static BOOL run_td(ULONG slot, ULONG index, struct Ring *ring, const struct Trb 
     if (data && incoming)
         xhc.answer = NULL;
     return TRUE;
-}
-
-/**
- * is_isoch() - Tell an isochronous endpoint.
- * @endpoint: the endpoint.
- *
- * Return: TRUE for one.
- */
-static BOOL is_isoch(const struct Endpoint *endpoint)
-{
-    return endpoint->type == ENDPOINT_ISOCH_IN || endpoint->type == ENDPOINT_ISOCH_OUT;
 }
 
 /**
@@ -1528,6 +1597,14 @@ void xhc_hold_commands(BOOL held)
 }
 
 /**
+ * xhc_refuse_configuration() - Refuse the next Configure Endpoint, as a controller without the bandwidth for it does.
+ */
+void xhc_refuse_configuration(void)
+{
+    xhc.refuse = TRUE;
+}
+
+/**
  * xhc_serve() - Let isochronous intervals pass.
  * @intervals: how many.
  */
@@ -1576,4 +1653,16 @@ ULONG xhc_slots(void)
     for (ULONG slot = 1; slot <= SLOTS; slot++)
         count += xhc.slots[slot].enabled ? 1u : 0u;
     return count;
+}
+
+/**
+ * xhc_rung() - Tell whether an endpoint has work.
+ * @slot: its slot.
+ * @index: its Device Context Index.
+ *
+ * Return: TRUE when its doorbell was rung and it is not done.
+ */
+BOOL xhc_rung(ULONG slot, ULONG index)
+{
+    return xhc.slots[slot].endpoints[index].rung != 0;
 }

@@ -541,6 +541,10 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
  * While a command of steps 2 or 3 is in flight the endpoint is RECOVERING:
  * new wishes are only noted, and the completion of the last command
  * (xhci_ep_command_done) is where they are served.
+ *
+ * An endpoint can halt just before a Stop Endpoint reaches it.  The controller
+ * refuses the stop then, and the halt's event comes ahead of the refusal (xHCI
+ * 4.6.9).  Such a halt is noted like a wish, and ep_quiet() has it reset.
  */
 
 /**
@@ -831,7 +835,18 @@ void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req)
     Kprintf("recovering slot %lu ep %lu (hw ep state %lu)\n",
             (ULONG)udev->slot_id, (ULONG)ep_ctx->ep_index, (ULONG)hw_state);
 
+    if (ep_ctx->halted_req)
+    {
+        /* an endpoint that has halted does nothing until it is reset: a
+         * second halt before that makes no sense */
+        xhci_xfer_complete(udev, req, req->error, req->actual);
+        xhci_ep_set_failed(ep_ctx);
+        return;
+    }
     ep_ctx->halted_req = req;
+
+    if (ep_ctx->state == USB_DEV_EP_STATE_RECOVERING)
+        return; /* a Stop Endpoint is on its way: ep_quiet() goes on when it is answered */
 
     /* Reset Endpoint is only valid in the Halted state (xHCI 4.6.8).  An
      * endpoint in the Error state (where a TRB Error leaves it, xHCI 4.8.3)
@@ -853,7 +868,45 @@ void xhci_ep_halted_unnamed(struct ep_context *ep_ctx, s8 error)
 
     ep_ctx->soft_retries = 0; /* the transfers they were spent on go */
     ep_want_flush(ep_ctx, error);
-    ep_reset_halted(ep_ctx);
+    if (ep_ctx->state != USB_DEV_EP_STATE_RECOVERING) /* else ep_quiet() goes on when the stop is answered */
+        ep_reset_halted(ep_ctx);
+}
+
+/**
+ * ep_quiet() - Go on with an endpoint that a Stop Endpoint, or the command that was to drop it, has left quiet.
+ * @ep_ctx: the endpoint, with no command of its own in flight.
+ *
+ * It is Stopped as a rule.  When it had halted before the Stop Endpoint got to it, that command was refused and has
+ * changed nothing: what the controller says about the endpoint tells (xHCI 4.6.9).  The halt is recovered from then,
+ * and what the stop was wanted for is served at the end of that.
+ */
+static void ep_quiet(struct ep_context *ep_ctx)
+{
+    if (ep_ctx->hold & EP_HOLD_DROP)
+    {
+        ep_service(ep_ctx); /* parks it; xhci_ep_drop_done() comes back here */
+        return;
+    }
+
+    switch (xhci_read_hw_ep_state(ep_ctx->udev, ep_ctx->ep_index))
+    {
+    case EP_STATE_HALTED:
+        if (!ep_ctx->halted_req)
+            ep_want_flush(ep_ctx, UHIOERR_XACTERROR); /* no event has told on which transfer, or why */
+        ep_reset_halted(ep_ctx);
+        return;
+    case EP_STATE_ERROR:
+    case EP_STATE_STOPPED:
+        if (ep_ctx->halted_req)
+        {
+            ep_rearm_halted(ep_ctx); /* nothing to reset, or that is done */
+            return;
+        }
+        break;
+    default:
+        break; /* Running: dropped and added again, which has ended the halt */
+    }
+    ep_service(ep_ctx);
 }
 
 /* Soft retry (xHCI 4.6.8.1).  The controller has given up on a transaction
@@ -915,7 +968,9 @@ void xhci_ep_command_done(struct ep_context *ep_ctx, trb_type cmd, BOOL ok)
 
     /* after the reset of a halt its ring is carried past the failed transfer;
      * after the reset of a soft retry there is nothing to move */
-    if (cmd == TRB_RESET_EP && ep_ctx->halted_req)
+    if (cmd == TRB_STOP_RING)
+        ep_quiet(ep_ctx);
+    else if (cmd == TRB_RESET_EP && ep_ctx->halted_req && !(ep_ctx->hold & EP_HOLD_DROP))
         ep_rearm_halted(ep_ctx);
     else
         ep_service(ep_ctx);
@@ -1169,9 +1224,14 @@ void xhci_ep_drop_done(struct ep_context *ep_ctx, BOOL timed_out)
         return;
 
     if (timed_out)
+    {
         xhci_ep_set_failed(ep_ctx);
-    else
-        ep_release(ep_ctx, EP_HOLD_DROP);
+        return;
+    }
+
+    ep_ctx->hold &= (u8)~EP_HOLD_DROP;
+    if (ep_ctx->state == USB_DEV_EP_STATE_PARKED)
+        ep_quiet(ep_ctx); /* it may have halted before it was stopped */
 }
 
 /* The host data toggle follows a device-side clear-halt.

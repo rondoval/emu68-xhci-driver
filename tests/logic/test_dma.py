@@ -38,6 +38,7 @@ def run(logic_program, tree_blobs):
         for step in found:
             assert (step["strays"], step["broken"]) == ("0", "0"), "an address led the controller astray"
             assert step["spoiled"] == "0", "a device was sent other data"
+            assert step["repeats"] == "0", "a packet was dropped as one that had come before"
             assert step["cache_strays"] == "0", "a cache operation missed the controller's RAM"
             assert step["locks"] == "0", "a semaphore is still held"
         return found[1:]
@@ -197,6 +198,41 @@ def test_a_control_transfer_after_a_stall(steps):
 def test_a_bulk_transfer_after_a_halt_was_cleared(steps):
     step, after = steps("stall_bulk", "read=ram,0,512")
     assert (step["error"], step["completed"]) == (UHIOERR_STALL, "2")
+    assert moved(after) == ("buffer", 512, 1)
+
+
+def test_a_control_transfer_that_is_aborted_as_it_stalls(steps):
+    """4.6.9: the controller refuses to stop an endpoint that has halted meanwhile. The transfer keeps its STALL, the one
+    behind it is served, and so is the next."""
+    step, after = steps("stall_abort_control", "control_in=ram,0,64")
+    assert (step["error"], step["completed"], step["aborted"], step["transfers"]) == (UHIOERR_STALL, "2", "0", "2")
+    assert moved(after) == ("buffer", 64, 1)
+
+
+@pytest.mark.parametrize("which,aborted,served", [
+    pytest.param(0, "0", "2", id="that-one"), pytest.param(1, "1", "1", id="the-next-one"),
+])
+def test_a_bulk_transfer_that_is_aborted_as_it_stalls(steps, which, aborted, served):
+    """The same on a bulk endpoint, which goes on when its halt is cleared. (The clear is answered as well.)"""
+    step, after = steps(f"stall_abort={which}", "read=ram,0,512")
+    assert (step["error"], step["completed"], step["aborted"]) == (UHIOERR_STALL, "3", aborted)
+    assert step["transfers"] == served
+    assert moved(after) == ("buffer", 512, 1)
+
+
+def test_a_refused_configuration_as_a_transfer_stalls(steps):
+    """The endpoint is stopped for the command that drops it, and that stop was refused: when the command fails too, the
+    halt is still to be recovered from."""
+    step, after = steps("stall_refused", "read=ram,0,512")
+    assert (step["completed"], step["aborted"]) == ("2", "0")
+    assert moved(after) == ("buffer", 512, 1)
+
+
+def test_a_halt_cleared_that_there_was_not(steps):
+    """The request starts the device's data toggle or sequence number anew all the same (USB 2.0 9.4.5), so the
+    controller's has to start anew with it, before the request is answered."""
+    _, cleared, after = steps("read=ram,0,512", "clear_halt", "read=ram,0,512")
+    assert (cleared["error"], cleared["completed"]) == ("0", "1")
     assert moved(after) == ("buffer", 512, 1)
 
 

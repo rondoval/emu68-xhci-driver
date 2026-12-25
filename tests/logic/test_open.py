@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """How a unit finds its controller and the RAM that reaches (UnitOpen() under vamos): the BCM2711's own from the
-device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract-proposal.md, 5.2 and 8.1), one on
+device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract.md, 5.2 and 8.1), one on
 PCIe through a fake pcie.library, the Pi 5's from Emu68's nodes."""
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def test_the_second_board_does_not_exist(steps):
 
 @pytest.mark.parametrize("unit, registers, interrupt", [(0, 0xF3200000, "191"), (1, 0xF3300000, "196")])
 def test_the_pi_5_s_controllers(steps, unit, registers, interrupt):
-    """From Emu68's own nodes, until step 4e of the contract."""
+    """From Emu68's own nodes, until step 4e of the plan (docs/devicetree-plan.md)."""
     (step,) = steps("pi5", f"open={unit}")
     assert (step["error"], step["interrupt"], step["claimed"]) == ("0", interrupt, f"bcm2712-xhci-{unit}")
     assert int(step["registers"], 16) == registers

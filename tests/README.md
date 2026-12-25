@@ -34,6 +34,8 @@ device, and posts the events. What would lead a real one astray makes the test f
 - `broken`: a structure over a page boundary (table 6-1), a buffer over a 64 KB one (6.4.1), a TD handed
   over in part.
 - `spoiled`: a device was sent other data.
+- `repeats`: only one side of an endpoint started its data toggle or sequence number anew, and a packet was
+  dropped for it.
 - `cache_strays`: a cache operation outside that RAM.
 
 **The offsets** are 0, as on a Pi 4, one below 4 GiB, one past 32 bits, one that puts the 4 GiB boundary
