@@ -67,7 +67,6 @@ struct TransferDescriptorList
     struct MinList list;
     struct xhci_ctrl *ctrl;
     struct ExecBase *sysBase; /* ctrl->sysBase, copied at create */
-    u32 queued_trbs;
     u32 queued_tds;
     struct ep_context *ep_ctx; /* back-reference for per-endpoint resource cleanup */
 };
@@ -96,7 +95,6 @@ TransferDescriptorList *xhci_td_create_list(struct xhci_ctrl *ctrl, struct ep_co
     _NewMinList(&td_list->list);
     td_list->ctrl = ctrl;
     td_list->sysBase = ctrl->sysBase;
-    td_list->queued_trbs = 0;
     td_list->queued_tds = 0;
     td_list->ep_ctx = ep_ctx;
 
@@ -146,12 +144,22 @@ BOOL xhci_td_is_expired(TransferDescriptorList *td_list)
     return FALSE;
 }
 
-u32 xhci_td_get_queued_trb_count(TransferDescriptorList *td_list)
+/**
+ * xhci_td_oldest_trb() - First TRB of the oldest TD on a ring.
+ * @td_list: the ring's TD list, or NULL.
+ *
+ * TDs sit on the list in ring order, so the head's first TRB is where the
+ * controller's work on the ring begins: the room check keeps the enqueue out
+ * of its segment (xhci_ring_td_fits()).
+ *
+ * Return: the TRB, NULL if the list is empty.
+ */
+const union xhci_trb *xhci_td_oldest_trb(TransferDescriptorList *td_list)
 {
-    if (!td_list)
-        return 0;
+    if (xhci_td_is_empty(td_list))
+        return NULL;
 
-    return td_list->queued_trbs;
+    return ((struct xhci_td *)td_list->list.mlh_Head)->trbs[0];
 }
 
 u32 xhci_td_get_queued_td_count(TransferDescriptorList *td_list)
@@ -181,7 +189,6 @@ static struct xhci_td *td_alloc_common(TransferDescriptorList *td_list,
 static void td_append(TransferDescriptorList *td_list, struct xhci_td *td)
 {
     struct ExecBase *SysBase = td_list->sysBase;
-    td_list->queued_trbs += td->trb_count;
     td_list->queued_tds++;
     AddTailMinList(&td_list->list, (struct MinNode *)td);
 }
@@ -279,16 +286,8 @@ static struct xhci_td *find_td_by_trb(TransferDescriptorList *td_list, const uni
     return NULL;
 }
 
-static void xhci_td_decrease_queued(TransferDescriptorList *td_list, struct xhci_td *td)
+static void xhci_td_decrease_queued(TransferDescriptorList *td_list)
 {
-    if (td->trb_count > 0)
-    {
-        if (td_list->queued_trbs >= td->trb_count)
-            td_list->queued_trbs -= td->trb_count;
-        else
-            td_list->queued_trbs = 0;
-    }
-
     if (td_list->queued_tds > 0)
         td_list->queued_tds--;
 }
@@ -479,7 +478,7 @@ static void td_abort_recovery_requests(TransferDescriptorList *td_list,
             xhci_ring_patch_trbs_to_noop(td_list->sysBase, td->trbs, td->trb_count, 0);
 
             RemoveMinNode((struct MinNode *)td);
-            xhci_td_decrease_queued(td_list, td);
+            xhci_td_decrease_queued(td_list);
             /* A deadline expiry is a NAK timeout, not "device dead": the
              * stack weighs ERR_TIMEOUT three times worse. */
             td_unmap_and_reply(td_list, td,
@@ -557,7 +556,7 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, const union xhci_t
         xhci_dma_span_unmap(td_list->ctrl, &oldest->u.rt.span, FALSE);
 
         RemoveMinNode((struct MinNode *)oldest);
-        xhci_td_decrease_queued(td_list, oldest);
+        xhci_td_decrease_queued(td_list);
         xhci_td_free(td_list, oldest);
         return TRUE;
     }
@@ -618,7 +617,7 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, const union xhci_t
     }
 
     RemoveMinNode((struct MinNode *)td);
-    xhci_td_decrease_queued(td_list, td);
+    xhci_td_decrease_queued(td_list);
     xhci_td_free(td_list, td);
 
     return TRUE;
@@ -638,7 +637,6 @@ void xhci_td_fail_all(TransferDescriptorList *td_list, s8 io_Error)
         xhci_td_free(td_list, td);
     }
 
-    td_list->queued_trbs = 0;
     td_list->queued_tds = 0;
 }
 

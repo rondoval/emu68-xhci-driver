@@ -94,6 +94,9 @@ Changes since v5.10.
 - **After one transfer was cancelled or timed out, others to the same device could be left
   waiting.** The driver did not tell the controller to go on with them, so they moved only when a
   program sent the device something new, or timed out as well.
+- **A device could stop answering for good when a program queued several hundred transfers to it
+  at once.** The driver made room for more in the middle of those already waiting, and the
+  controller never got to the rest.
 
 ---
 

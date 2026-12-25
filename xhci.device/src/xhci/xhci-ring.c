@@ -822,14 +822,66 @@ inline static u32 xhci_td_remainder(u32 transferred,
 	return (total_packet_count - ((transferred + trb_buff_len) / maxp));
 }
 
-inline static BOOL ring_has_room(struct xhci_ring *ring, struct ep_context *ep_ctx, u32 needed)
+/* Does segment seg hold the TRB at trb? */
+inline static BOOL seg_holds(const struct xhci_segment *seg, const union xhci_trb *trb)
 {
-	u32 capacity = ring->num_segs * (TRBS_PER_SEGMENT - 1);
-	if (capacity == 0)
-		return FALSE;
-	return xhci_ep_get_active_trb_count(ep_ctx) + needed <= capacity;
+	return trb >= seg->trbs && trb < &seg->trbs[TRBS_PER_SEGMENT];
 }
 
+/**
+ * xhci_ring_td_fits() - Whether a TD can be queued at the enqueue pointer now.
+ * @ring: transfer ring.
+ * @num_trbs: TRBs the TD may take (an upper bound).
+ * @oldest: the first TRB of the oldest TD still on the ring; NULL if there is
+ *	none.
+ *
+ * Room is decided by position, not by counting free slots.  The TD's TRBs
+ * fill the rest of the enqueue's segment, then the segments after it.  They
+ * fit unless they would have to enter
+ *  - a segment holding @oldest, the start of the oldest TD in flight, or
+ *  - the enqueue's own segment again, having gone round the whole ring.
+ *
+ * That keeps the stretch from the enqueue to the oldest TD free of TRBs in
+ * flight, which is what ring growth relies on: xhci_ring_grow() splices new
+ * segments in right after the enqueue's segment, by re-pointing its Link TRB.
+ *  - Counting free slots would allow the enqueue to wrap round behind the
+ *    oldest TD in the same segment.  Segments spliced in there would come
+ *    between the TDs in flight, and the controller would run into the empty
+ *    new segments instead of the TDs queued after the wrap.
+ *  - A TD that came back into its own segment would be crossing the Link TRB
+ *    that growth re-points, and would be cut in two.
+ *
+ * Return: TRUE if the TRBs fit; FALSE if the ring has to grow first.
+ */
+static BOOL xhci_ring_td_fits(const struct xhci_ring *ring, u32 num_trbs, const union xhci_trb *oldest)
+{
+	const u32 per_seg = TRBS_PER_SEGMENT - 1; /* the last slot holds the Link TRB */
+
+	/* slots before the Link TRB; 0 with the enqueue parked on it */
+	const struct xhci_segment *seg = ring->enq_seg;
+	u32 room = (u32)(&seg->trbs[per_seg] - ring->enqueue);
+	if (oldest >= ring->enqueue && seg_holds(seg, oldest))
+		room = (u32)(oldest - ring->enqueue); /* the rule keeps it from being ahead; if it is, stop short */
+
+	while (num_trbs > room)
+	{
+		num_trbs -= room;
+		seg = seg->next;
+		if (seg == ring->enq_seg || (oldest && seg_holds(seg, oldest)))
+			return FALSE;
+		room = per_seg;
+	}
+	return TRUE;
+}
+
+/**
+ * xhci_ring_has_room() - Whether a TD fits on an endpoint's ring now.
+ * @ep_ctx: the endpoint, or NULL.
+ * @needed_trbs: TRBs the TD may take.
+ *
+ * Return: FALSE if the ring has to grow first (xhci_ring_td_fits()), or there
+ * is none.
+ */
 BOOL xhci_ring_has_room(struct ep_context *ep_ctx, u32 needed_trbs)
 {
 	if (!ep_ctx)
@@ -837,7 +889,7 @@ BOOL xhci_ring_has_room(struct ep_context *ep_ctx, u32 needed_trbs)
 	struct xhci_ring *ring = xhci_ep_get_ring(ep_ctx);
 	if (!ring)
 		return FALSE;
-	return ring_has_room(ring, ep_ctx, needed_trbs);
+	return xhci_ring_td_fits(ring, needed_trbs, xhci_ep_get_oldest_trb(ep_ctx));
 }
 
 inline static void prime_first_trb(struct ExecBase *SysBase, struct xhci_generic_trb *start_trb)
@@ -1392,7 +1444,7 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 	if (num_trbs == 0)
 		return ERR_ALLOC_ERROR;
 
-	if (!ring_has_room(ep_ring, udev_ep_ctx, num_trbs + 1))
+	if (!xhci_ring_has_room(udev_ep_ctx, num_trbs))
 	{
 		KprintfT("Ring full ep=%lu needed %lu TRBs, attempting grow\n", (ULONG)ep_index, (ULONG)num_trbs);
 		if (!xhci_ring_grow(ctrl, ep_ring, XHCI_SEGMENTS_PER_RING))
@@ -1403,7 +1455,7 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 			return ERR_NO_ERROR;
 		}
 		KprintfT("Ring grew, retrying room check\n");
-		if (!ring_has_room(ep_ring, udev_ep_ctx, num_trbs + 1))
+		if (!xhci_ring_has_room(udev_ep_ctx, num_trbs))
 		{
 			KprintfT("Still no room after grow, queueing\n");
 			xhci_dma_unmap(ctrl, io, FALSE);
@@ -1485,10 +1537,10 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 	u32 trb_buff_len = 0;
 	u32 num_trbs = xhci_ring_calc_data_trbs(addr, length, &trb_buff_len);
 
-	if (!ring_has_room(ep_ring, ep_ctx, num_trbs + 1))
+	if (!xhci_ring_has_room(ep_ctx, num_trbs))
 	{
 		if (!xhci_ring_grow(ctrl, ep_ring, XHCI_SEGMENTS_PER_RING) ||
-			!ring_has_room(ep_ring, ep_ctx, num_trbs + 1))
+			!xhci_ring_has_room(ep_ctx, num_trbs))
 		{
 			xhci_dma_span_unmap(ctrl, &span, FALSE);
 			return ERR_HCI_ERROR;

@@ -89,7 +89,7 @@
 
 #define QUEUE_MAX 1024u
 #define QUEUE_BYTES 64u       /* one cache line: no copy */
-#define FULL_READS 300u       /* more than a ring of one segment holds */
+#define FULL_READS 600u       /* more than a ring of two segments holds */
 #define BEHIND_MAX 16u
 #define BEHIND_BYTES 5000u    /* a medium bounce buffer */
 #define AUDIO_SLOTS 16u       /* packets' buffers, used in turn */

@@ -68,7 +68,7 @@
 
 /* Target RT ISO IN scheduling horizon in ms */
 #define RT_ISO_IN_TARGET_FRAMES 16
-#define XHCI_INITIAL_SEGMENTS_PER_RING 1
+#define XHCI_INITIAL_SEGMENTS_PER_RING 2 // At least two: xhci_ring_td_fits() keeps a TD out of the segment it starts in
 #define XHCI_SEGMENTS_PER_RING 4
 #define XHCI_MAX_SEGMENTS_PER_RING 64 // Hard ceiling for dynamic transfer ring growth
 

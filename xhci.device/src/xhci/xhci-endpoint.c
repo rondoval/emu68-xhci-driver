@@ -711,9 +711,10 @@ BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *tr
                                    out, deferred);
 }
 
-u32 xhci_ep_get_active_trb_count(struct ep_context *ep_ctx)
+/* First TRB of the oldest TD on the endpoint's ring (xhci_td_oldest_trb()). */
+const union xhci_trb *xhci_ep_get_oldest_trb(struct ep_context *ep_ctx)
 {
-    return xhci_td_get_queued_trb_count(ep_ctx->active_tds);
+    return xhci_td_oldest_trb(ep_ctx->active_tds);
 }
 
 inline static u32 xhci_ep_get_active_td_count(struct ep_context *ep_ctx)

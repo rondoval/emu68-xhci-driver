@@ -149,11 +149,19 @@ def test_a_ring_that_grows(steps):
     assert grown[2]["held"] == grown[0]["held"]
 
 
-@pytest.mark.xfail(strict=True, reason="xhci_ring_grow() links the new segments in ahead of transfers that wrapped to "
-                                       "the start of the ring's segment; the context driver has xhci_ring_td_fits()")
 def test_a_ring_that_grows_after_it_wrapped(steps):
-    _, step = steps("queue=10", "queue=300")
-    assert (step["completed"], step["data"]) == ("300", "yes")
+    """The transfers that wrapped to the start of the segment the ring began in stay ahead of the new segments."""
+    before, step = steps("queue=10", "queue=600")
+    assert (step["error"], step["completed"], step["data"]) == ("0", "600", "yes")
+    assert int(step["held"]) > int(before["held"]), "the ring did not grow: 600 reads do not test that"
+
+
+def test_a_ring_that_grows_after_an_odd_number_of_wraps(steps):
+    """4.9.2.3: at cycle state 0 the new segments' TRBs, Link TRBs too, start with their cycle bits set to 1."""
+    before, *grown = steps("queue=300", "queue=900", "queue=900", "queue=900")
+    for step in grown:
+        assert (step["error"], step["completed"], step["data"]) == ("0", "900", "yes")
+    assert int(grown[0]["held"]) > int(before["held"]), "the ring did not grow: 900 reads do not test that"
 
 
 @pytest.mark.parametrize("count", [3, 300])
@@ -175,7 +183,7 @@ def test_reads_that_wait_for_a_place_on_the_ring_are_copied_through_the_pool_too
     """The ring cannot grow without memory. All of the bounce buffers there are come back each time."""
     found = steps("write=slow,0,5000", "exhaust", "queue_behind=8", "queue_behind=8", "queue_behind=8")
     for step in found[2:]:
-        assert (step["error"], step["completed"], step["data"]) == ("0", "308", "yes")
+        assert (step["error"], step["completed"], step["data"]) == ("0", "608", "yes")
 
 
 def test_a_control_transfer_after_a_stall(steps):

@@ -43,7 +43,7 @@ void xhci_td_destroy_list(TransferDescriptorList *td_list, s8 error_code);
 
 BOOL xhci_td_is_empty(TransferDescriptorList *td_list);
 BOOL xhci_td_is_expired(TransferDescriptorList *td_list);
-u32 xhci_td_get_queued_trb_count(TransferDescriptorList *td_list);
+const union xhci_trb *xhci_td_oldest_trb(TransferDescriptorList *td_list);
 u32 xhci_td_get_queued_td_count(TransferDescriptorList *td_list);
 BOOL xhci_td_has_request(TransferDescriptorList *td_list, struct USBIORequest *io_req);
 void xhci_td_patch_recovery(TransferDescriptorList *td_list,
