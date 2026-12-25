@@ -27,6 +27,7 @@
 #include <errors.h>
 #include <memory.h>
 #include <bits.h>
+#include <devtree.h> /* struct dt_dma_window */
 #include <timing.h>
 #include <minlist.h>
 
@@ -637,7 +638,35 @@ static inline struct slab_cache *slab_for_spec(struct xhci_ctrl *ctrl, const str
 	return (struct slab_cache *)((u8 *)ctrl + spec->ctrl_offset);
 }
 
-s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+/**
+ * xhci_find_dma_ram() - Take the DMA offset, and find the RAM the controller reaches.
+ * @ctrl: the controller; dma_offset and dma_ctx are filled in
+ * @hccr: its capability registers
+ * @window: the RAM its bus lets it reach
+ *
+ * All the controller reads or writes comes from dmaPool or passed
+ * dma_addr_reachable(), and both go by dma_ctx: this is the one place that
+ * keeps other RAM from it.  With no device tree there is none.
+ *
+ * Return: 0; -EINVAL for an offset that xhci_bus_addr() cannot work with, or
+ * -ENOMEM when the controller reaches no RAM.
+ */
+static s32 xhci_find_dma_ram(struct xhci_ctrl *ctrl, const struct xhci_hccr *hccr, const struct dt_dma_window *window)
+{
+	if (window->offset & (TRB_MAX_BUFF_SIZE - 1))
+	{
+		Kprintf("the DMA offset %lx_%08lx is no multiple of 64 KB\n", (ULONG)u64_hi32(window->offset),
+				(ULONG)u64_lo32(window->offset));
+		return -EINVAL;
+	}
+	ctrl->dma_offset = window->offset;
+
+	dma_mem_init(&ctrl->dma_ctx, ctrl->sysBase);
+	return dma_mem_limit(&ctrl->dma_ctx, window, xhci_highest_bus_addr(hccr)) ? 0 : -ENOMEM;
+}
+
+s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+				  const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	KprintfT("ctrl=%lx, hccr=%lx, hcor=%lx\n", ctrl, hccr, hcor);
@@ -655,11 +684,12 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 	if (ret)
 		goto err;
 
-	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) must live in
-	 * Emu68 (Pi-DRAM) RAM the PCIe engine can reach, so the DMA pool is region-restricted;
-	 * with no device tree there is no reachable region and we refuse to attach.  CPU-only
-	 * metadata uses a separate ordinary Exec pool. */
-	dma_mem_init(&ctrl->dma_ctx, SysBase);
+	ret = xhci_find_dma_ram(ctrl, hccr, window);
+	if (ret)
+		goto err;
+
+	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) come from the RAM the
+	 * controller reaches.  CPU-only metadata uses a separate ordinary Exec pool. */
 	ctrl->dmaPool = dma_pool_create(&ctrl->dma_ctx);
 	ctrl->metaPool = CreatePool(MEMF_FAST | MEMF_PUBLIC, 16384, 8192);
 	if (ctrl->dmaPool == NULL || ctrl->metaPool == NULL)

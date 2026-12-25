@@ -186,7 +186,7 @@ struct xhci_ctrl
 	u16 u2_host_exit_lat; /* HCSPARAMS3 bits 31:16: root hub U2->U0 latency (us) */
 	u32 page_size;		  /* PAGESIZE register decoded to bytes; cached at init */
 
-	struct dma_mem_ctx dma_ctx; /* Emu68 (DMA-reachable) RAM regions; backs dmaPool */
+	struct dma_mem_ctx dma_ctx; /* the Emu68 RAM the controller reaches; backs dmaPool */
 	struct dma_pool *dmaPool;	/* region-restricted DMA pool (Emu68 RAM) for DMA buffers */
 	APTR metaPool;				/* ordinary Exec pool for CPU-only metadata */
 #define XHCI_TD_SMALL_TRBS 36	   /* trb_addr_slab covers up to this many TRBs
@@ -271,9 +271,9 @@ struct xhci_ctrl
  * @ptr: the 68k's pointer to it
  *
  * A controller sees the RAM dma_offset higher than the 68k does: 0x10_00000000 at
- * the RP1, 0 everywhere else.  The offset is a multiple of 64 KB, so alignment
- * and the 64 KB limits of TRBs are the same on both sides, and flags can be
- * ORed into the low bits.
+ * the RP1, 0 on every other machine today.  The offset is a multiple of 64 KB
+ * (xhci_register() refuses another), so alignment and the 64 KB limits of TRBs
+ * are the same on both sides, and flags can be ORed into the low bits.
  */
 static inline bus_addr_t xhci_bus_addr(const struct xhci_ctrl *ctrl, const volatile void *ptr)
 {
@@ -372,13 +372,28 @@ void xhci_deregister(struct xhci_ctrl *ctrl);
 /**
  * xhci_register() - Register a new XHCI controller
  *
- * @dev:	Controller device
- * @hccr:	Host controller control registers
- * @hcor:	Not sure what this means
+ * @ctrl:	the controller
+ * @hccr:	its capability registers
+ * @hcor:	its operational registers
+ * @window:	the RAM its bus lets it reach, and at which offset
  * Return: 0 if registered, -ve on error
  */
 s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
-				  struct xhci_hcor *hcor);
+				  struct xhci_hcor *hcor, const struct dt_dma_window *window);
+
+/**
+ * xhci_highest_bus_addr() - Tell which addresses a controller can use.
+ * @hccr: its capability registers
+ *
+ * Without the 64-bit capability a controller ignores the high half of every
+ * address it is given (xHCI 1.2 5.3.6, AC64).
+ *
+ * Return: the highest of them.
+ */
+static inline bus_addr_t xhci_highest_bus_addr(const struct xhci_hccr *hccr)
+{
+	return HCC_64BIT_ADDR(mmio_read32(&hccr->cr_hccparams1)) ? DMA_BUS_64BIT : DMA_BUS_32BIT;
+}
 
 /**
  * xhci_reset_quiesce() - halt the HC so all DMA stops (pre-reset quiesce)

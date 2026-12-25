@@ -23,6 +23,7 @@
  *   audio_out|audio_in=<place>,<n>     a running stream, through the hooks, stopped after n packets
  *   queue=<count>                      so many reads queued on a device that is slow, then all served
  *   abort=<count>                      the same, the first and the middle one aborted before
+ *   abort_inside=<number>              two reads, that one (0 or 1) aborted in the middle of the first
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Reset Device behind it
@@ -1121,6 +1122,41 @@ static BOOL step_abort(void *context, const char *prefix, const char *operands)
 }
 
 /**
+ * step_abort_inside() - Two reads, one of them aborted when the device has sent half of the first.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: which one, 0 or 1.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_abort_inside(void *context, const char *prefix, const char *operands)
+{
+    UBYTE *start = test.places[RAM].start;
+    const struct Buffer reads[] = {{&test.places[RAM], start, 2u * WINDOW},
+                                   {&test.places[RAM], start + 2u * WINDOW, QUEUE_BYTES}};
+    ULONG number;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &number, 1) || number >= LOGIC_COUNT_OF(reads))
+        return FALSE;
+    begin();
+    test.expected = start;
+    fill(start, 2u * WINDOW + QUEUE_BYTES, 0xffu);
+    xhc_pause_devices(1); /* a window's: one TRB */
+    for (ULONG i = 0; i < LOGIC_COUNT_OF(reads); i++)
+        submit(test.endpoints[BULK_IN].ed_Token, &reads[i], 0, i + 1u);
+    work();
+    xhci_direct_abort(&test.unit, test.endpoints[BULK_IN].ed_Token, (APTR)(number + 1u));
+    work();
+    xhc_hold_devices(FALSE);
+    work();
+    test.data = is_pattern(start, number == 0 ? WINDOW : 2u * WINDOW) &&
+                is_pattern(reads[1].start, QUEUE_BYTES) == (number == 0);
+    return TRUE;
+}
+
+/**
  * step_stall_control() - A control transfer the device refuses.
  * @context: unused.
  * @prefix: unused.
@@ -1355,6 +1391,7 @@ static const struct LogicStep steps[] = {
     {"audio_in", step_audio_in},
     {"queue", step_queue},
     {"abort", step_abort},
+    {"abort_inside", step_abort_inside},
     {"stall_control", step_stall_control},
     {"stall_bulk", step_stall_bulk},
     {"timeout", step_timeout},

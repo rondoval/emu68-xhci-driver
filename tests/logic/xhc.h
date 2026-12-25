@@ -54,6 +54,7 @@ UBYTE xhc_pattern(ULONG position);
 void xhc_answer(const UBYTE *data, ULONG bytes); /* the next transfer from a device brings this */
 void xhc_stall(void);                            /* the next transfer is answered with a STALL */
 void xhc_hold_devices(BOOL held);                /* the devices answer nothing yet */
+void xhc_pause_devices(ULONG buffers);           /* they answer nothing more after so many TRBs' data */
 void xhc_hold_commands(BOOL held);               /* the next command does not end */
 void xhc_serve(ULONG intervals);                 /* let this many isochronous intervals pass */
 

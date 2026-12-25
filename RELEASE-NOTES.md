@@ -36,6 +36,8 @@ Changes since v6.8.
   two USB controllers with one USB 3.0 and one USB 2.0 port each: add **both unit 0 and unit 1**
   in Neptune USB. It needs an Emu68 for the Pi 5 that hands them over to AmigaOS.
   On a Pi 4 or CM4 the units are the same as before.
+- **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new way.
+  On today's Emu68 nothing changes.
 
 ---
 

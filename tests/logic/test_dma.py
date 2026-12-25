@@ -166,6 +166,17 @@ def test_transfers_that_are_aborted(steps, count):
     assert moved(after) == ("buffer", 512, 1)
 
 
+@pytest.mark.parametrize("aborted,size", [pytest.param(0, WINDOW + 64, id="that-one"),
+                                          pytest.param(1, 2 * WINDOW, id="the-next-one")])
+def test_an_abort_in_the_middle_of_a_transfer(steps, aborted, size):
+    """4.6.9: the driver is told where the endpoint stopped. The aborted transfer is answered with the bytes that came
+    before, and the other one goes on from there: started again it would move more."""
+    step, after = steps(f"abort_inside={aborted}", "read=ram,0,512")
+    assert (step["error"], step["data"], step["completed"], step["aborted"]) == ("0", "yes", "2", "1")
+    assert int(step["actual"]) == int(step["bytes"]) == size
+    assert moved(after) == ("buffer", 512, 1)
+
+
 def test_a_control_transfer_after_a_stall(steps):
     step, after = steps("stall_control", "control_in=ram,0,64")
     assert (step["error"], step["completed"]) == (UHIOERR_STALL, "1")
@@ -184,6 +195,17 @@ def test_a_command_that_hangs_is_aborted(steps, hang):
     step, after = steps(hang, "read=ram,0,512")
     assert (step["error"], step["slots"]) == (UHIOERR_TIMEOUT, "1")
     assert moved(after) == ("buffer", 512, 1)
+
+
+@pytest.mark.parametrize("before,slots", [([], 1), (["destroy"], 0), (["stall_control"], 1),
+                                          (["stall_control", "destroy"], 0)])
+def test_the_command_ring_goes_on_from_any_place(steps, before, slots):
+    """5.4.5: its pointer counts groups of four commands, so those before the next one must not run again. Each command
+    before the one that hangs moves it by a place: an Enable Slot that runs twice takes a second slot."""
+    *_, step, _, device, read = steps(*before, "timeout", "destroy", "device", "read=ram,0,512")
+    assert (step["error"], step["slots"]) == (UHIOERR_TIMEOUT, str(slots))
+    assert (device["error"], device["slots"]) == ("0", "1")
+    assert moved(read) == ("buffer", 512, 1)
 
 
 # ---- The device and the driver ----
