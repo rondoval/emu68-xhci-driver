@@ -55,11 +55,11 @@ controllers of the Raspberry Pi 4B, CM4 and Pi 5, for use with PiStorm32-lite an
 - **Neptune 6.x** (6.0–6.2 released as "Poseidon for AmigaOS") — see the note above;
   Poseidon itself (4.x, 5.x) will not work.
 - [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B, CM4 or Pi 5.
-- On a Pi 4B or CM4: Emu68 1.1 alpha.1 or later — needed to map the PCIe BAR window into the
-  lower 4 GB.
+- On a Pi 4B or CM4: Emu68 1.1.0-beta.1 or later. It carries `gic400.library`, which the driver
+  needs, and maps the PCIe BAR window into the lower 4 GB.
 - On a Pi 5: an Emu68 for the Pi 5 that hands the USB controllers over to AmigaOS (it has a
   `bcm2712-xhci` node under `/emu68` in the device tree).
-- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library).
+- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library), part of Emu68.
 - `pcie.library` 3.0 with the Pi's host-bridge module — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
   **required for the units on PCIe (the VL805 and any USB card)**. The USB ports of a Pi 5 do
   not need it.
