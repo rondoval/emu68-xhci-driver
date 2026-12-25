@@ -23,6 +23,8 @@
  *   queue_behind=<count>               so many slow reads behind enough others to fill the ring
  *   abort=<count>                      queue, the first and the middle one aborted before, and one more read then
  *   abort_last=<count>                 the same without that one
+ *   abort_inside=<number>,<bytes>      two reads, that one (0 or 1) aborted when so much of the first has come
+ *   abort_behind=<count>,<served>      queue, the last one aborted while the driver has yet to see that so many ended
  *   abort_late=<count>                 the same, the middle one aborted while the driver ends the first abort
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
  *   timeout                            a command that hangs and is aborted
@@ -1178,6 +1180,95 @@ static BOOL step_abort_last(void *context, const char *prefix, const char *opera
 }
 
 /**
+ * came_around_abort() - Check what step_abort_inside()'s two reads brought.
+ * @start: the first one's buffer, of two windows; the second one's is behind it.
+ * @aborted: which one was aborted.
+ * @bytes: what the device had sent by then.
+ *
+ * Return: TRUE when an aborted first read has those bytes and is answered with
+ * its whole TRBs', and the read that stayed has all of its data.
+ */
+static BOOL came_around_abort(const UBYTE *start, ULONG aborted, ULONG bytes)
+{
+    const BOOL second = is_pattern(start + 2u * WINDOW, QUEUE_BYTES);
+
+    if (aborted != 0)
+        return !second && is_pattern(start, 2u * WINDOW);
+    return second && is_pattern(start, bytes) && test.reads[0].actual_length == (bytes & ~(WINDOW - 1u));
+}
+
+/**
+ * step_abort_inside() - Two reads, one of them aborted when the device went quiet in the middle of the first.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: which one, 0 or 1, and the bytes the device sends before.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_abort_inside(void *context, const char *prefix, const char *operands)
+{
+    UBYTE *start = test.places[RAM].start;
+    const struct Buffer reads[] = {{&test.places[RAM], start, 2u * WINDOW},
+                                   {&test.places[RAM], start + 2u * WINDOW, QUEUE_BYTES}};
+    ULONG values[2]; /* which, and the bytes */
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, values, 2) || values[0] >= LOGIC_COUNT_OF(reads) || values[1] == 0)
+        return FALSE;
+    begin();
+    test.expected = start;
+    fill(start, 2u * WINDOW + QUEUE_BYTES, 0xffu);
+    xhc_pause_devices(values[1]);
+    for (ULONG i = 0; i < LOGIC_COUNT_OF(reads); i++)
+        submit(&test.reads[i], BULK_IN, &reads[i]);
+    work();
+    xhci_td_abort_req(&test.reads[values[0]]);
+    work();
+    test.data = replied(&test.reads[values[0]]); /* before the device goes on */
+    xhc_hold_devices(FALSE);
+    work();
+    take(&test.reads[0]);
+    take(&test.reads[1]);
+    if (!came_around_abort(start, values[0], values[1]))
+        test.data = FALSE;
+    return TRUE;
+}
+
+/**
+ * step_abort_behind() - Many reads, the last one aborted when the first ones have ended without the driver's knowledge.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: how many, and how many of them have ended.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_abort_behind(void *context, const char *prefix, const char *operands)
+{
+    ULONG values[2]; /* the reads, and those that ended */
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, values, 2) || values[0] > QUEUE_MAX || values[1] == 0 || values[1] >= values[0])
+        return FALSE;
+    queue_reads(values[0]);
+    xhc_hold_devices(FALSE);
+    xhc_pause_devices(values[1] * QUEUE_BYTES);
+    xhc_run(); /* their events wait on the event ring now */
+    xhci_td_abort_req(&test.reads[values[0] - 1u]);
+    work();
+    xhc_hold_devices(FALSE);
+    work();
+    for (ULONG i = 0; i < values[0]; i++)
+    {
+        take(&test.reads[i]);
+        if (is_pattern(test.places[RAM].start + i * QUEUE_BYTES, QUEUE_BYTES) != (i < values[0] - 1u))
+            test.data = FALSE;
+    }
+    return TRUE;
+}
+
+/**
  * step_abort_late() - Many reads, one aborted, and another while the driver ends that abort.
  * @context: unused.
  * @prefix: unused.
@@ -1482,6 +1573,8 @@ static const struct LogicStep steps[] = {
     {"abort", step_abort},
     {"abort_last", step_abort_last},
     {"abort_late", step_abort_late},
+    {"abort_inside", step_abort_inside},
+    {"abort_behind", step_abort_behind},
     {"stall_control", step_stall_control},
     {"stall_bulk", step_stall_bulk},
     {"timeout", step_timeout},

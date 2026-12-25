@@ -652,25 +652,28 @@ void xhci_ep_drop_failed(struct ep_context *ep_ctx)
         xhci_set_deq_pointer(udev, ep_index, xhci_ring_get_new_dequeue_ptr(udev->controller, ep_ctx->ring));
 }
 
-void xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr)
+/**
+ * xhci_ep_process_stop() - Carry out the aborts and timeouts a stopped endpoint has waiting.
+ * @ep_ctx: the endpoint.
+ * @deq_ptr: set to where its ring has to be re-armed, 0 when the controller
+ *	goes on by itself (xhci_td_retire()).
+ *
+ * Return: FALSE when it had none: it was stopped for something else.
+ */
+BOOL xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr)
 {
-    if (!ep_ctx || !deq_ptr)
-        return;
-
     *deq_ptr = 0;
 
     if (!xhci_ep_has_stop_abort_requests(ep_ctx) && !ep_ctx->stop_process_timeouts)
-        return;
+        return FALSE;
 
     const bus_addr_t stopped_deq_ptr = xhci_get_endpoint_deq_ptr(ep_ctx->udev, ep_ctx->ep_index);
 
-    xhci_td_patch_recovery(ep_ctx->active_tds,
-                           ep_ctx->ring,
-                           &ep_ctx->stop_abort_reqs,
-                           xhci_ram_ptr(ep_ctx->udev->controller, stopped_deq_ptr & ~(bus_addr_t)EP_CTX_CYCLE_MASK),
-                           deq_ptr);
+    *deq_ptr = xhci_td_retire(ep_ctx->active_tds, ep_ctx->ring, &ep_ctx->stop_abort_reqs,
+                              xhci_ram_ptr(ep_ctx->udev->controller, stopped_deq_ptr & ~(bus_addr_t)EP_CTX_CYCLE_MASK));
 
     xhci_ep_clear_stop_processing(ep_ctx);
+    return TRUE;
 }
 
 enum ep_state xhci_ep_get_state(struct ep_context *ep_ctx)

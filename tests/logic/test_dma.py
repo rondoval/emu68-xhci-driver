@@ -188,6 +188,30 @@ def test_an_abort_while_another_one_ends(steps, count):
     assert moved(after) == ("buffer", 512, 1)
 
 
+@pytest.mark.parametrize("aborted,came", [
+    pytest.param(0, WINDOW, id="that-one-between-trbs"), pytest.param(0, WINDOW + 1000, id="that-one-in-a-trb"),
+    pytest.param(1, WINDOW, id="the-next-one-between-trbs"), pytest.param(1, WINDOW + 1000, id="the-next-one-in-a-trb"),
+])
+def test_an_abort_in_the_middle_of_a_transfer(steps, aborted, came):
+    """4.6.9: the transfer that stays goes on where the endpoint stopped. Started again, its TRB would move more."""
+    step, after = steps(f"abort_inside={aborted},{came}", "read=ram,0,512")
+    assert (step["error"], step["data"], step["completed"], step["aborted"]) == ("0", "yes", "2", "1")
+    assert int(step["bytes"]) == (came + 64 if aborted == 0 else 2 * WINDOW)
+    assert int(step["transfers"]) == (2 if aborted == 0 else 1)
+    assert moved(after) == ("buffer", 512, 1)
+
+
+@pytest.mark.parametrize("count,ended", [pytest.param(3, 1, id="one"), pytest.param(3, 2, id="all-before-it"),
+                                         pytest.param(300, 255, id="a-whole-segment")])
+def test_an_abort_when_transfers_ahead_of_it_have_just_ended(steps, count, ended):
+    """4.6.9: their events come before the one of the Stop Endpoint. After a whole segment the endpoint stops at a Link
+    TRB, which belongs to no transfer."""
+    step, after = steps(f"abort_behind={count},{ended}", "read=ram,0,512")
+    assert (step["error"], step["data"]) == ("0", "yes")
+    assert (int(step["completed"]), step["aborted"], int(step["transfers"])) == (count, "1", count - 1)
+    assert moved(after) == ("buffer", 512, 1)
+
+
 def test_reads_that_wait_for_a_place_on_the_ring_are_copied_through_the_pool_too(steps):
     """The ring cannot grow without memory. All of the bounce buffers there are come back each time."""
     found = steps("write=slow,0,5000", "exhaust", "queue_behind=8", "queue_behind=8", "queue_behind=8")

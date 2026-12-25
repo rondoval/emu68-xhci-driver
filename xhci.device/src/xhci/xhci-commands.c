@@ -301,6 +301,24 @@ static void handle_reset_ep(struct xhci_ctrl *ctrl, struct pending_command *cmd,
     xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
 }
 
+/**
+ * endpoint_goes_on() - A recovery is over: let the endpoint go on, and what waited for it.
+ * @udev: the device.
+ * @ep_ctx: the endpoint; the controller has it stopped, with nothing left to change on its ring.
+ */
+static void endpoint_goes_on(struct usb_device *udev, struct ep_context *ep_ctx)
+{
+    xhci_ep_set_idle(ep_ctx);
+
+    /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
+     * deferring the device's SET_CONFIGURATION until EP0 was recovered.  Both
+     * the STALL (handle_reset_ep) and timeout (handle_stop_ring) recovery paths
+     * end here, so this is the one safe point to resume a deferred
+     * configuration. */
+    if (xhci_ep_get_ep_index(ep_ctx) == 0)
+        xhci_udev_op_advance(udev, UDEV_OP_EVENT_EP0_RECOVERED);
+}
+
 static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
 {
     (void)ctrl;
@@ -362,24 +380,15 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
      * (xHCI 4.6.10), so it is dealt with before the endpoint goes on. */
     if (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_ABORTING)
     {
-        bus_addr_t deq_ptr = 0;
-        xhci_ep_process_stop(ep_ctx, &deq_ptr);
-        if (deq_ptr)
+        bus_addr_t deq_ptr;
+        if (xhci_ep_process_stop(ep_ctx, &deq_ptr) && deq_ptr)
         {
             xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
             return;
         }
     }
 
-    xhci_ep_set_idle(ep_ctx);
-
-    /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
-     * deferring the device's SET_CONFIGURATION until EP0 was recovered.  Both
-     * the STALL (handle_reset_ep) and timeout (handle_stop_ring) recovery paths
-     * converge here with EP0 now idle and its ring clean (dequeue == enqueue),
-     * so this is the one safe point to resume a deferred configuration. */
-    if (ep_index == 0)
-        xhci_udev_op_advance(cmd->udev, UDEV_OP_EVENT_EP0_RECOVERED);
+    endpoint_goes_on(cmd->udev, ep_ctx);
 }
 
 static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd, union xhci_trb *event)
@@ -422,18 +431,20 @@ static void handle_stop_ring(struct xhci_ctrl *ctrl, struct pending_command *cmd
 
     KprintfT("Stopped EP %lu with completion code %lu\n", (ULONG)ep_index, (ULONG)comp);
 
-    bus_addr_t deq_ptr = 0;
-    xhci_ep_process_stop(ep_ctx, &deq_ptr);
-
-    if (deq_ptr)
+    bus_addr_t deq_ptr;
+    if (xhci_ep_process_stop(ep_ctx, &deq_ptr))
     {
         /* The endpoint halted before the stop reached it, and its halt event was
          * dropped as one of a ring being stopped.  Set TR Dequeue is refused
-         * until a Reset Endpoint has been there. */
-        if (comp == COMP_CTX_STATE && xhci_read_hw_ep_state(cmd->udev, ep_index) == EP_STATE_HALTED)
+         * until a Reset Endpoint has been there.  In the Error state the ring
+         * needs a new dequeue pointer; xhci_reset_ep() sets one. */
+        const u32 hw_state = (comp == COMP_CTX_STATE) ? xhci_read_hw_ep_state(cmd->udev, ep_index) : EP_STATE_STOPPED;
+        if (hw_state == EP_STATE_HALTED || (hw_state == EP_STATE_ERROR && !deq_ptr))
             xhci_reset_ep(cmd->udev, ep_index);
-        else
+        else if (deq_ptr)
             xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
+        else
+            endpoint_goes_on(cmd->udev, ep_ctx);
         return;
     }
 

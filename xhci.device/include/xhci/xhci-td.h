@@ -46,11 +46,10 @@ BOOL xhci_td_is_expired(TransferDescriptorList *td_list);
 const union xhci_trb *xhci_td_oldest_trb(TransferDescriptorList *td_list);
 u32 xhci_td_get_queued_td_count(TransferDescriptorList *td_list);
 BOOL xhci_td_has_request(TransferDescriptorList *td_list, struct USBIORequest *io_req);
-void xhci_td_patch_recovery(TransferDescriptorList *td_list,
+bus_addr_t xhci_td_retire(TransferDescriptorList *td_list,
     struct xhci_ring *ring,
     IOReqList *abort_reqs,
-    const union xhci_trb *stopped_trb,
-    bus_addr_t *new_deq_ptr);
+    const union xhci_trb *stopped_trb);
 
 BOOL xhci_td_add(TransferDescriptorList *td_list,
     struct USBIORequest *io_req,

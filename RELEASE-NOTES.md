@@ -97,6 +97,10 @@ Changes since v5.10.
 - **A cancelled transfer could stay unanswered.** When a program cancelled a second transfer to a
   device while the driver was still ending the first, the driver forgot the second one, and the
   program waited until the device answered it.
+- **Cancelling a transfer could damage the data of another one, or make it fail.** When a program
+  cancelled a transfer that waited behind one in progress, the driver had the controller start a
+  part of that one again, so data could be missing or sent twice. A transfer that ended at that
+  moment was not answered, and sometimes all others to the device ended with an error.
 - **A device could stop answering for good when a program queued several hundred transfers to it
   at once.** The driver made room for more in the middle of those already waiting, and the
   controller never got to the rest.

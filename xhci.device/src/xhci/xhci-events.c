@@ -403,7 +403,10 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
     }
 
     xhci_udev_io_reply_data(udev, req, status, act_len);
-    xhci_ep_set_idle(ep_ctx);
+
+    /* one that is being stopped goes on when that is over (handle_stop_ring()) */
+    if (xhci_ep_get_state(ep_ctx) != USB_DEV_EP_STATE_ABORTING)
+        xhci_ep_set_idle(ep_ctx);
 }
 
 /* Hand one retired RT ISO TD to the stream's hooks. */
@@ -449,8 +452,6 @@ static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_c
 
 static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event)
 {
-    (void)ep_ctx;
-
     u32 flags = le32(event->trans_event.flags);
     if (TRB_TO_SLOT_ID(flags) != udev->slot_id)
     {
@@ -470,8 +471,21 @@ static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ct
         case COMP_STOP_SHORT:
             KprintfT("Transfer stopped after short packet\n");
             break;
+        case COMP_STALL:
+        case COMP_BABBLE:
+        case COMP_SPLIT_ERR:
+        case COMP_TX_ERR:
+            /* halted before the stop: handle_stop_ring() finds the endpoint so */
+        case COMP_UNDERRUN:
+        case COMP_OVERRUN:
+            Kprintf("Event with code %lu while stopping\n", (ULONG)comp);
+            break;
         default:
-            Kprintf("Expected a TRB with STOP, got %lu\n", (ULONG)comp);
+            /* A TD that ended before the stop reached the endpoint: the
+             * controller does not go back to it, and no other event names it.
+             * What a stream had in flight is given up when it has stopped. */
+            if (!xhci_ep_has_rt_iso(ep_ctx))
+                ep_handle_receiving_generic(udev, ep_ctx, event);
     }
 
     /* no state change - that is done by handle_abort_stop_ring */

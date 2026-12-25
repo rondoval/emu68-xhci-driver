@@ -174,6 +174,7 @@ struct Endpoint
     bus_addr_t streams; /* the stream context array, 0 without streams */
     ULONG rung;         /* a bit for each stream whose doorbell was rung; bit 0 without streams */
     ULONG position;     /* bytes moved of the TD it is in the middle of, 0 between two */
+    ULONG inTrb;        /* of them, those of the TRB it is at */
 };
 
 struct Slot
@@ -204,7 +205,7 @@ static struct
 
     struct Slot slots[SLOTS + 1u];
     BOOL devicesHeld;
-    ULONG buffersLeft;   /* TRBs the devices still serve before they are held, 0 for no limit */
+    ULONG bytesLeft;     /* data the devices still move before they are held, 0 for no limit */
     BOOL stall;          /* of the next transfer */
     const UBYTE *answer; /* of the next transfer from a device, or NULL */
     ULONG answerBytes;
@@ -780,7 +781,7 @@ static void post_stopped(ULONG slot, ULONG index)
     struct Trb trb;
 
     if (endpoint->position != 0 && read_trb(&endpoint->ring, &trb))
-        post_transfer(slot, index, trb.at, CODE_STOPPED, TRB_LENGTH(trb.status));
+        post_transfer(slot, index, trb.at, CODE_STOPPED, TRB_LENGTH(trb.status) - endpoint->inTrb);
     else
         post_transfer(slot, index, endpoint->ring.at, CODE_STOPPED_INVALID_LENGTH, 0);
 }
@@ -831,6 +832,7 @@ static ULONG set_dequeue(const struct Trb *trb, ULONG slot)
     }
     endpoint->ring = (struct Ring){trb->pointer & POINTER_MASK, (ULONG)trb->pointer & TRB_CYCLE};
     endpoint->position = 0;
+    endpoint->inTrb = 0;
     set_endpoint_state(slot, index, ENDPOINT_STOPPED);
     return CODE_SUCCESS;
 }
@@ -989,35 +991,47 @@ static BOOL to_device(const UBYTE *buffer, ULONG position, ULONG bytes)
 }
 
 /**
- * count_buffer() - Count a TRB's data; the devices are held behind the last one they were to serve.
+ * take_bytes() - See how much of some data the devices move; behind the last they were to move they are held.
+ * @bytes: how much there is.
+ *
+ * Return: how much moves now.
  */
-static void count_buffer(void)
+static ULONG take_bytes(ULONG bytes)
 {
-    xhc.moved.buffers++;
-    if (xhc.buffersLeft != 0 && --xhc.buffersLeft == 0)
+    if (xhc.bytesLeft == 0)
+        return bytes;
+    if (bytes > xhc.bytesLeft)
+        bytes = xhc.bytesLeft;
+    xhc.bytesLeft -= bytes;
+    if (xhc.bytesLeft == 0)
         xhc.devicesHeld = TRUE;
+    return bytes;
 }
 
 /**
- * move() - Move the data of one TRB.
+ * move() - Move the data of one TRB, or what is left of it.
  * @trb: the TRB.
  * @incoming: from the device.
- * @position: its first byte's place in the transfer.
+ * @position: the place in the transfer of the next byte.
+ * @done: the bytes of the TRB that have moved already.
  *
- * Return: its bytes.
+ * Return: the bytes that moved now; less than are left when the device went quiet.
  */
-static ULONG move(const struct Trb *trb, BOOL incoming, ULONG position)
+static ULONG move(const struct Trb *trb, BOOL incoming, ULONG position, ULONG done)
 {
-    const ULONG bytes = TRB_LENGTH(trb->status);
+    const ULONG length = TRB_LENGTH(trb->status);
     ULONG address;
 
-    count_buffer();
-    if (bytes == 0 || trb->control & TRB_IMMEDIATE)
-        return bytes; /* 6.4.1: the pointer means nothing */
-    if (((ULONG)trb->pointer & (SEGMENT_BOUNDARY - 1u)) + bytes > SEGMENT_BOUNDARY)
+    if (done == 0)
+        xhc.moved.buffers++;
+    if (length == 0 || trb->control & TRB_IMMEDIATE)
+        return length; /* 6.4.1: the pointer means nothing */
+    if (((ULONG)trb->pointer & (SEGMENT_BOUNDARY - 1u)) + length > SEGMENT_BOUNDARY)
         xhc.faults.broken++;
 
-    const struct Region *region = region_of(&address, trb->pointer, bytes);
+    const struct Region *region = region_of(&address, trb->pointer, length);
+    const ULONG bytes = take_bytes(length - done);
+    address += done;
     if (xhc.moved.bytes == 0)
         xhc.moved.start = address;
     xhc.moved.bytes += bytes;
@@ -1094,6 +1108,48 @@ static ULONG enter_td(struct Endpoint *endpoint, BOOL data)
 }
 
 /**
+ * move_trb() - Move a TRB's data for the TD an endpoint is in.
+ * @endpoint: the endpoint; left in the middle of the TRB when the device went quiet there.
+ * @trb: the TRB.
+ * @incoming: from the device.
+ * @position: the bytes of the TD that have moved; brought up to date.
+ *
+ * Return: FALSE when some of the TRB's data is left.
+ */
+static BOOL move_trb(struct Endpoint *endpoint, const struct Trb *trb, BOOL incoming, ULONG *position)
+{
+    const ULONG done = endpoint->inTrb;
+    const ULONG bytes = move(trb, incoming, *position, done);
+
+    *position += bytes;
+    if (done + bytes < TRB_LENGTH(trb->status))
+    {
+        endpoint->inTrb = done + bytes;
+        endpoint->position = *position;
+        return FALSE;
+    }
+    endpoint->inTrb = 0;
+    return TRUE;
+}
+
+/**
+ * run_trb() - Execute one TRB of a transfer.
+ * @slot: the slot.
+ * @index: the endpoint's Device Context Index.
+ * @trb: the TRB.
+ * @incoming: from the device.
+ * @position: the bytes of the TD that have moved; brought up to date.
+ *
+ * Return: FALSE when the endpoint halted on it, or its device went quiet in the middle.
+ */
+static BOOL run_trb(ULONG slot, ULONG index, const struct Trb *trb, BOOL incoming, ULONG *position)
+{
+    if (stalls(slot, index, trb))
+        return FALSE;
+    return !is_data(TRB_TYPE(trb->control)) || move_trb(&xhc.slots[slot].endpoints[index], trb, incoming, position);
+}
+
+/**
  * run_td() - Execute the TD a ring is at, or what is left of it.
  * @slot: the slot.
  * @index: the endpoint's Device Context Index.
@@ -1112,10 +1168,8 @@ static BOOL run_td(ULONG slot, ULONG index, struct Ring *ring, const struct Trb 
 
     for (;;)
     {
-        if (stalls(slot, index, &trb))
+        if (!run_trb(slot, index, &trb, incoming, &position))
             return FALSE;
-        if (data)
-            position += move(&trb, incoming, position);
         ring->at += TRB_BYTES;
         if (trb.control & TRB_IOC)
             post_transfer(slot, index, trb.at, CODE_SUCCESS, 0);
@@ -1457,11 +1511,11 @@ void xhc_hold_devices(BOOL held)
 
 /**
  * xhc_pause_devices() - Have the devices answer nothing more once some data has moved, until xhc_hold_devices(FALSE).
- * @buffers: so many TRBs' data, at least one.
+ * @bytes: how much, at least one byte; it may end inside a TRB.
  */
-void xhc_pause_devices(ULONG buffers)
+void xhc_pause_devices(ULONG bytes)
 {
-    xhc.buffersLeft = buffers;
+    xhc.bytesLeft = bytes;
 }
 
 /**

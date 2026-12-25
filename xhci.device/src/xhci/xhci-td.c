@@ -402,110 +402,72 @@ static inline BOOL td_is_recovery_abort(struct xhci_td *td,
     return td_req_is_recovery_abort(abort_reqs, td->u.req);
 }
 
-static void td_resolve_recovery_deq_ptr(TransferDescriptorList *td_list,
-                                        struct xhci_ring *ring,
-                                        IOReqList *abort_reqs,
-                                        u32 now_us,
-                                        const union xhci_trb *stopped_trb,
-                                        bus_addr_t *resolved_deq_ptr)
+/**
+ * xhci_td_retire() - Retire TDs of a stopped ring, and say whether it has to be re-armed.
+ * @td_list: the ring's TD list.
+ * @ring: the ring.
+ * @abort_reqs: the requests whose TDs go; the TDs past their deadline go too.
+ * @stopped_trb: where the controller stopped.
+ *
+ * A victim's TRBs become No-Ops, which the controller steps over, and its
+ * request is answered: ERR_NAK_TIMEOUT for an expired one (a deadline is a NAK
+ * timeout, not "device dead": the stack weighs ERR_TIMEOUT three times worse),
+ * otherwise IOERR_ABORTED.  Either way with the bytes its fully consumed TRBs
+ * moved: Poseidon's bulk streams continue on a NAK timeout with a non-zero
+ * actual_length.  The TRB the controller was working on counts as not moved.
+ *
+ * A TD the controller stopped in and that stays goes on where it was when the
+ * doorbell rings (xHCI 4.6.9).  Set TR Dequeue would make the controller forget
+ * that, and start the TRB again.
+ *
+ * Return: 0 when the controller carries on by itself: nothing was retired, or
+ * @stopped_trb is inside a TD that stays.  Otherwise the dequeue pointer to
+ * re-arm the ring at, with its cycle bit: the oldest TD left, or the enqueue
+ * if none is.  The cycle bit comes from the TRB itself, not from the endpoint
+ * context's DCS: the VL805 writes that field back wrong (Linux
+ * XHCI_EP_CTX_BROKEN_DCS).
+ */
+bus_addr_t xhci_td_retire(TransferDescriptorList *td_list, struct xhci_ring *ring, IOReqList *abort_reqs,
+                          const union xhci_trb *stopped_trb)
 {
-    *resolved_deq_ptr = 0;
+    if (!td_list || !ring)
+        return 0;
 
-    /* Locate the TD the hardware stopped in. */
-    struct MinNode *node = td_list->list.mlh_Head;
-    while (node && node->mln_Succ)
-    {
-        if (td_find_trb_index((struct xhci_td *)node, stopped_trb) >= 0)
-            break;
-        node = node->mln_Succ;
-    }
-
-    if (!node || !node->mln_Succ)
-    {
-        Kprintf("Stopped TRB %lx not found in any TD\n", (ULONG)stopped_trb);
-        return;
-    }
-
-    /* Re-arm at the first TD from the stop point onward that survives recovery:
-     * the exact TRB the hardware halted on for the stopped TD, or a later
-     * survivor's first TRB.  Take the cycle bit from the TRB itself, not the EP
-     * context's DCS - the VL805 writes that field back wrong (Linux
-     * XHCI_EP_CTX_BROKEN_DCS), and the TRB's cycle is what the consumer must
-     * match anyway. */
-    for (; node && node->mln_Succ; node = node->mln_Succ)
-    {
-        struct xhci_td *td = (struct xhci_td *)node;
-        if (td_is_recovery_abort(td, abort_reqs, now_us))
-            continue;
-
-        const union xhci_trb *entry_trb = (td_find_trb_index(td, stopped_trb) >= 0)
-                                              ? stopped_trb
-                                              : td->trbs[0];
-        *resolved_deq_ptr = xhci_ring_get_deq_ptr_for_trb(td_list->ctrl, entry_trb);
-        return;
-    }
-
-    /* Everything from the stop point onward is being aborted: re-arm past it. */
-    *resolved_deq_ptr = xhci_ring_get_new_dequeue_ptr(td_list->ctrl, ring);
-}
-
-static void td_abort_recovery_requests(TransferDescriptorList *td_list,
-                                       IOReqList *abort_reqs,
-                                       u32 now_us,
-                                       const union xhci_trb *stopped_trb)
-{
     struct ExecBase *SysBase = td_list->sysBase;
-    struct MinNode *node = td_list->list.mlh_Head;
+    const u32 now_us = get_time(&td_list->ctrl->clock);
+    BOOL retired = FALSE;
+    BOOL stopped_in_survivor = FALSE;
 
-    while (node && node->mln_Succ)
+    struct MinNode *next;
+    for (struct MinNode *node = td_list->list.mlh_Head; node->mln_Succ; node = next)
     {
         struct xhci_td *td = (struct xhci_td *)node;
-        struct MinNode *next = node->mln_Succ;
-        BOOL recovery_abort = td_is_recovery_abort(td, abort_reqs, now_us);
+        next = node->mln_Succ;
+        const s32 stopped_index = td_find_trb_index(td, stopped_trb);
 
-        if (recovery_abort)
+        if (!td_is_recovery_abort(td, abort_reqs, now_us))
         {
-            /* Bytes already moved by the TRBs the hardware fully consumed.
-             * Poseidon's bulk streams continue on NAK_TIMEOUT with a non-zero
-             * actual_length, so report the partial transfer rather than
-             * discarding it (the in-progress TRB counts as untransferred -
-             * conservative lower bound). */
-            u32 actual = 0;
-            s32 stopped_idx = td_find_trb_index(td, stopped_trb);
-            if (stopped_idx > 0)
-                actual = td_sum_trb_lengths(td, (u32)stopped_idx);
-
-            xhci_ring_patch_trbs_to_noop(td_list->sysBase, td->trbs, td->trb_count, 0);
-
-            RemoveMinNode((struct MinNode *)td);
-            xhci_td_decrease_queued(td_list);
-            /* A deadline expiry is a NAK timeout, not "device dead": the
-             * stack weighs ERR_TIMEOUT three times worse. */
-            td_unmap_and_reply(td_list, td,
-                               td_is_expired_at(td, now_us) ? ERR_NAK_TIMEOUT : IOERR_ABORTED,
-                               actual);
-            xhci_td_free(td_list, td);
+            stopped_in_survivor |= stopped_index >= 0;
+            continue;
         }
 
-        node = next;
+        const u32 actual = (stopped_index > 0) ? td_sum_trb_lengths(td, (u32)stopped_index) : 0;
+
+        xhci_ring_patch_trbs_to_noop(SysBase, td->trbs, td->trb_count, 0);
+
+        RemoveMinNode(node);
+        xhci_td_decrease_queued(td_list);
+        td_unmap_and_reply(td_list, td, td_is_expired_at(td, now_us) ? ERR_NAK_TIMEOUT : IOERR_ABORTED, actual);
+        xhci_td_free(td_list, td);
+        retired = TRUE;
     }
-}
 
-void xhci_td_patch_recovery(TransferDescriptorList *td_list,
-                            struct xhci_ring *ring,
-                            IOReqList *abort_reqs,
-                            const union xhci_trb *stopped_trb,
-                            bus_addr_t *new_deq_ptr)
-{
-    if (!td_list || !ring || !new_deq_ptr || !stopped_trb)
-        return;
+    if (!retired || stopped_in_survivor)
+        return 0;
 
-    u32 now_us = get_time(&td_list->ctrl->clock);
-
-    td_resolve_recovery_deq_ptr(td_list, ring,
-                                abort_reqs, now_us,
-                                stopped_trb, new_deq_ptr);
-    td_abort_recovery_requests(td_list, abort_reqs, now_us, stopped_trb);
+    const union xhci_trb *oldest = xhci_td_oldest_trb(td_list);
+    return oldest ? xhci_ring_get_deq_ptr_for_trb(td_list->ctrl, oldest)
+                  : xhci_ring_get_new_dequeue_ptr(td_list->ctrl, ring);
 }
 
 /*

@@ -48,7 +48,7 @@ void xhci_ep_set_aborting(struct ep_context *ep_ctx);
 void xhci_ep_request_abort(struct ep_context *ep_ctx, struct USBIORequest *abort_req);
 void xhci_ep_request_timeout_recovery(struct ep_context *ep_ctx);
 void xhci_ep_request_stop(struct ep_context *ep_ctx);
-void xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr);
+BOOL xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr);
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
 void xhci_ep_set_dropping(struct ep_context *ep_ctx);
