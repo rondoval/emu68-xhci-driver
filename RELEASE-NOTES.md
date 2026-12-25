@@ -59,6 +59,9 @@ Changes since v6.8.
   program that stopped recording and started it again without closing its audio lost the
   buffers of the take before: about 44 KB of Fast RAM each time on a UMC204HD, until the Amiga
   was restarted.
+- **A USB device with very many transfers waiting at once could stop for good.** The driver
+  makes the device's queue longer then, and the controller could get stuck in the new part. It
+  took several hundred waiting transfers.
 - **USB no longer stands still for up to a tenth of a second now and then.** When the driver
   looked for the controller's news and found none yet, the controller sent no further
   interrupt until the driver's next periodic look.

@@ -157,6 +157,14 @@ def test_a_ring_that_wraps_and_grows(steps):
     assert after["held"] == grown["held"]
 
 
+def test_a_ring_that_grows_after_an_odd_number_of_wraps(steps):
+    """4.9.2.3: a TRB with a cycle bit of 0 is a valid one then, and the new segments, all zeroes, must not be. The
+    first 900 reads make the ring grow in its second round, the others go round what it has become."""
+    for count, step in zip((300, 900, 900, 900), steps("queue=300", "queue=900", "queue=900", "queue=900")):
+        assert (step["error"], step["data"], step["place"]) == ("0", "yes", "buffer")
+        assert int(step["completed"]) == int(step["transfers"]) == count
+
+
 @pytest.mark.parametrize("count", [3, 300])
 def test_transfers_that_are_aborted(steps, count):
     """4.6.9 and 4.6.10: the endpoint stops where the controller says, and goes on behind what is taken away."""

@@ -200,8 +200,6 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	/*
 	 * Allocate and link the new segments as a linear chain.
 	 * xhci_link_segments sets seg->next and the Link TRB for each pair.
-	 * Each Link TRB is flushed immediately so the hardware will see the
-	 * correct pointer once we splice the chain into the ring.
 	 */
 	struct xhci_segment *new_first = NULL, *new_last = NULL, *prev = NULL;
 	for (u32 i = 0; i < num_new_segs; ++i)
@@ -221,10 +219,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 		}
 		seg->next = NULL;
 		if (prev)
-		{
 			xhci_link_segments(ctrl, prev, seg, TRUE);
-			cache_pre_dma(&prev->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
-		}
 		else
 			new_first = seg;
 		prev = seg;
@@ -232,20 +227,17 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	}
 
 	/*
-	 * xhci_malloc zeroes TRBs (cycle=0).  When ring->cycle_state==0 the
-	 * HC treats cycle=0 as valid — pre-set data TRBs to cycle=1 so the HC
-	 * won't process empty slots if it follows the new chain before we have
-	 * written real TRBs.  The Link TRB (last slot) is managed separately.
+	 * New TRBs are zeroed (cycle=0).  When ring->cycle_state==0 the HC takes
+	 * cycle=0 for valid, so set every one to cycle=1: the HC then stops at the
+	 * first TRB we have not written.  The Link TRBs too: the enqueue hands a
+	 * Link TRB over by toggling its cycle bit, which has to start as not valid
+	 * (xHCI 4.9.2.3).
 	 */
 	if (ring->cycle_state == 0)
 	{
-		struct xhci_segment *seg = new_first;
-		while (seg)
-		{
-			for (u32 j = 0; j < TRBS_PER_SEGMENT - 1; ++j)
+		for (struct xhci_segment *seg = new_first; seg; seg = seg->next)
+			for (u32 j = 0; j < TRBS_PER_SEGMENT; ++j)
 				seg->trbs[j].generic.field[3] |= le32(TRB_CYCLE);
-			seg = seg->next;
-		}
 	}
 
 	/*
@@ -253,14 +245,14 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	 *
 	 *   1. Link new_last → old_next (HC cannot reach here yet)
 	 *   2. Transfer LINK_TOGGLE from enq_seg to new_last
-	 *   3. Re-point enq_seg Link TRB → new_first (HC now enters new chain)
-	 *   4. Update the software ->next pointer for enq_seg
+	 *   3. Write the new segments back to RAM, where the HC reads them
+	 *   4. Re-point enq_seg Link TRB → new_first (HC now enters new chain)
+	 *   5. Update the software ->next pointer for enq_seg
 	 */
 	struct xhci_segment *old_next = ring->enq_seg->next;
 
 	/* Step 1 */
 	xhci_link_segments(ctrl, new_last, old_next, TRUE);
-	cache_pre_dma(&new_last->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
 	/* Step 2 */
 	u32 enq_ctrl = le32(ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.control);
@@ -271,15 +263,18 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 		u32 last_ctrl = le32(new_last->trbs[TRBS_PER_SEGMENT - 1].link.control);
 		last_ctrl |= LINK_TOGGLE;
 		new_last->trbs[TRBS_PER_SEGMENT - 1].link.control = le32(last_ctrl);
-		cache_pre_dma(&new_last->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 	}
 
 	/* Step 3 */
+	for (struct xhci_segment *seg = new_first; seg != old_next; seg = seg->next)
+		cache_pre_dma(seg->trbs, ctrl->seg_slab.obj_size, DMA_ReadFromRAM);
+
+	/* Step 4 */
 	ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
 		le64(xhci_bus_addr(ctrl, new_first->trbs));
 	cache_pre_dma(&ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), DMA_ReadFromRAM);
 
-	/* Step 4 */
+	/* Step 5 */
 	ring->enq_seg->next = new_first;
 
 	ring->num_segs += num_new_segs;
