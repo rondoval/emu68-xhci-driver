@@ -724,7 +724,7 @@ s8 xhci_ep_rt_iso_stop(struct ep_context *ep_ctx, struct USBIsoHooks *hooks, str
 {
     /* being stopped already, for a flush or for the command that drops the
      * endpoint: what ends the stream then answers this STOP too */
-    const BOOL ending = (ep_ctx->want_flush || (ep_ctx->hold & EP_HOLD_DROP)) &&
+    const BOOL ending = (ep_ctx->flush_error || (ep_ctx->hold & EP_HOLD_DROP)) &&
                         !xhci_td_is_empty(ep_default_tds(ep_ctx));
 
     if (!ep_ctx->rt || (ep_ctx->state != USB_DEV_EP_STATE_RT_ISO_RUNNING && !ending))

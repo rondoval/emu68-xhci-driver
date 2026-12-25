@@ -559,7 +559,7 @@ static BOOL ep_rt_iso_stopping(const struct ep_context *ep_ctx)
 
 static BOOL ep_wishes(struct ep_context *ep_ctx)
 {
-    return ep_ctx->want_flush || ep_ctx->want_timeouts ||
+    return ep_ctx->flush_error || ep_ctx->want_timeouts ||
            ep_ctx->abort_reqs.mlh_Head != (struct MinNode *)&ep_ctx->abort_reqs.mlh_Tail;
 }
 
@@ -571,7 +571,16 @@ static void ep_clear_wishes(struct ep_context *ep_ctx)
         pool_free(ep_ctx->udev->controller->metaPool, node);
 
     ep_ctx->want_timeouts = FALSE;
-    ep_ctx->want_flush = FALSE;
+    ep_ctx->flush_error = 0;
+}
+
+/* Wish for every TD to be taken off the rings and answered with error.  A
+ * flush wished for already keeps its own error: the one of a halt is what
+ * gets the halt cleared on the device (xhci_ep_halted_unnamed). */
+static void ep_want_flush(struct ep_context *ep_ctx, s8 error)
+{
+    if (!ep_ctx->flush_error)
+        ep_ctx->flush_error = error;
 }
 
 /* Tell the device's suspend sequence that this endpoint is down (it counted
@@ -720,7 +729,7 @@ static void ep_service(struct ep_context *ep_ctx)
      * Dequeue - only if the TD the controller stopped in went with them. */
     if (ep_wishes(ep_ctx))
     {
-        const BOOL flush = ep_ctx->want_flush;
+        const s8 flush_error = ep_ctx->flush_error;
         const u32 now_us = get_time(&ep_ctx->udev->controller->clock);
 
         /* the stream context array is device-written: one invalidate covers
@@ -735,14 +744,14 @@ static void ep_service(struct ep_context *ep_ctx)
         {
             struct xhci_ring *ring = ep_ring_by_slot(ep_ctx, slot);
             const bus_addr_t deq = xhci_td_retire(xhci_ring_get_td_list(ring), &ep_ctx->abort_reqs, now_us,
-                                                  ep_ring_stopped_trb(ep_ctx, slot), flush);
+                                                  ep_ring_stopped_trb(ep_ctx, slot), flush_error);
 
             if (deq && !ep_command(ep_ctx, TRB_SET_DEQ, 0, ring, deq))
                 return; /* FAILED */
         }
         ep_clear_wishes(ep_ctx);
 
-        if (flush)
+        if (flush_error)
         {
             /* an iso stream that was flushed away is dead without a STOP;
              * one that was being stopped ends below.  What a halt waits for
@@ -795,6 +804,25 @@ static void ep_rearm_halted(struct ep_context *ep_ctx)
     ep_command(ep_ctx, TRB_SET_DEQ, 0, ring, xhci_td_restart_deq(xhci_ring_get_td_list(ring)));
 }
 
+/* Get a Halted endpoint to Stopped; ep_service() or ep_rearm_halted() goes on
+ * from there.
+ *
+ * Reset Endpoint zeroes the host's data toggle or sequence number; the
+ * device's is zeroed by CLEAR_FEATURE(ENDPOINT_HALT) only, which also ends a
+ * STALL and restarts a stream endpoint's state machine (USB 3.2 4.4.6.4).
+ * Nothing may go out in between (xHCI 4.10.2.1.1), so a bulk or interrupt
+ * endpoint is held until the stack's clear has come:
+ * xhci_ep_clear_halt_follow().  A control endpoint's stall ends with the next
+ * SETUP. */
+static void ep_reset_halted(struct ep_context *ep_ctx)
+{
+    const s32 ep_type = xhci_ep_type_for_index(ep_ctx->udev, ep_ctx->ep_index);
+    if (ep_type == USB_ENDPOINT_XFER_BULK || ep_type == USB_ENDPOINT_XFER_INT)
+        ep_hold_wait(ep_ctx, EP_HOLD_HALT);
+
+    ep_command(ep_ctx, TRB_RESET_EP, 0, NULL, 0); /* TSP=0: also drops a cached split */
+}
+
 void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req)
 {
     struct usb_device *udev = ep_ctx->udev;
@@ -815,18 +843,17 @@ void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req)
         return;
     }
 
-    /* Reset Endpoint zeroes the host's data toggle or sequence number; the
-     * device's is zeroed by CLEAR_FEATURE(ENDPOINT_HALT) only, which also
-     * ends a STALL and restarts a stream endpoint's state machine (USB 3.2
-     * 4.4.6.4).  Nothing may go out in between (xHCI 4.10.2.1.1), so a bulk
-     * or interrupt endpoint is held until the stack's clear has come:
-     * xhci_ep_clear_halt_follow().  A control endpoint's stall ends with the
-     * next SETUP. */
-    const s32 ep_type = xhci_ep_type_for_index(udev, ep_ctx->ep_index);
-    if (ep_type == USB_ENDPOINT_XFER_BULK || ep_type == USB_ENDPOINT_XFER_INT)
-        ep_hold_wait(ep_ctx, EP_HOLD_HALT);
+    ep_reset_halted(ep_ctx);
+}
 
-    ep_command(ep_ctx, TRB_RESET_EP, 0, NULL, 0); /* TSP=0: also drops a cached split */
+void xhci_ep_halted_unnamed(struct ep_context *ep_ctx, s8 error)
+{
+    Kprintf("recovering slot %lu ep %lu, all its transfers fail with %ld\n",
+            (ULONG)ep_ctx->udev->slot_id, (ULONG)ep_ctx->ep_index, (LONG)error);
+
+    ep_ctx->soft_retries = 0; /* the transfers they were spent on go */
+    ep_want_flush(ep_ctx, error);
+    ep_reset_halted(ep_ctx);
 }
 
 /* Soft retry (xHCI 4.6.8.1).  The controller has given up on a transaction
@@ -931,7 +958,7 @@ void xhci_ep_abort_cookie(struct ep_context *ep_ctx, APTR cookie)
         /* The completion contract holds even out of memory: without a node
          * to name the one transfer, everything on the rings goes. */
         Kprintf("EP %lu: no memory to note an abort, flushing\n", (ULONG)ep_ctx->ep_index);
-        ep_ctx->want_flush = TRUE;
+        ep_want_flush(ep_ctx, IOERR_ABORTED);
     }
 
     ep_want_stop(ep_ctx);
@@ -1019,7 +1046,7 @@ void xhci_ep_request_stop(struct ep_context *ep_ctx)
     case USB_DEV_EP_STATE_PARKED:
     case USB_DEV_EP_STATE_RT_ISO_RUNNING:
     case USB_DEV_EP_STATE_RT_ISO_STOPPING:
-        ep_ctx->want_flush = TRUE;
+        ep_want_flush(ep_ctx, IOERR_ABORTED);
         ep_want_stop(ep_ctx);
         break;
     default:
@@ -1095,7 +1122,7 @@ void xhci_ep_request_drop(struct ep_context *ep_ctx)
         break;
     case USB_DEV_EP_STATE_RT_ISO_RUNNING:
     case USB_DEV_EP_STATE_RT_ISO_STOPPING:
-        ep_ctx->want_flush = TRUE;
+        ep_want_flush(ep_ctx, IOERR_ABORTED);
         /* fallthrough */
     case USB_DEV_EP_STATE_RECEIVING:
         if (!ep_command(ep_ctx, TRB_STOP_RING, 0, NULL, 0))

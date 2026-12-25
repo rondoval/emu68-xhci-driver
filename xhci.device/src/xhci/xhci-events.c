@@ -436,16 +436,20 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
             /* A halt that no transfer of ours accounts for.  Stream protocol
              * errors are reported that way, and so is a stall or a transaction
              * error while a stream pipe is being primed: their events name no
-             * TRB (xHCI 4.17.4).  With no transfer to retire and to tell the
-             * stack through, the endpoint is given up: everything on it is
-             * answered, and the next configuration builds it anew.  (The
-             * transfer type does not matter here: the endpoint context says
-             * whether it is halted.) */
+             * TRB (xHCI 4.17.4).  A stream endpoint is recovered from it.  Any
+             * other endpoint should never get here, and a halt on top of a
+             * recovery is not sorted out (see below): those are given up,
+             * everything on them is answered, and the next configuration
+             * builds them anew.  (The transfer type does not matter here: the
+             * endpoint context says whether it is halted.) */
             if (comp_halts_endpoint(comp, UHCD_EPTYPE_BULK) &&
                 xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_HALTED)
             {
                 Kprintf("EP %lu halted (completion code %lu) with no transfer named\n", (ULONG)ep_index, (ULONG)comp);
-                xhci_ep_set_failed(ep_ctx);
+                if (xhci_ep_streams_active(ep_ctx) && !recovering)
+                    xhci_ep_halted_unnamed(ep_ctx, translate_status(comp));
+                else
+                    xhci_ep_set_failed(ep_ctx);
             }
             return;
         }

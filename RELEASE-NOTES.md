@@ -49,6 +49,10 @@ Changes since v6.8.
   after the driver had given up on a command, USB could stand still for another 5 seconds.
 - **After a USB controller has been stuck, it no longer repeats older commands.** When the driver
   got it going again, the controller could carry out up to three commands a second time.
+- **A fast USB 3.0 drive (UAS) no longer stays dead after a bad connection.** When several
+  packets in a row were lost, the driver gave up part of the drive for good: every read failed
+  or never came back, and so did a restart. Now the transfers in progress fail and the drive
+  goes on.
 - **Recording from a USB audio device no longer loses memory each time it starts again.** A
   program that stopped recording and started it again without closing its audio lost the
   buffers of the take before: about 44 KB of Fast RAM each time on a UMC204HD, until the Amiga

@@ -141,6 +141,11 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
  * hub has cleared its buffer (xhci_ep_tt_cleared) - or until 2 seconds have
  * passed without either. */
 void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req);
+/* A stream endpoint halted, and the event does not say on which transfer.  It
+ * can be any of them, so all that are on the rings are answered with error,
+ * which has the stack clear the halt before its next transfer.  Until then
+ * the endpoint is held as after xhci_ep_halted(). */
+void xhci_ep_halted_unnamed(struct ep_context *ep_ctx, s8 error);
 /* A transfer event said USB Transaction Error: try the same transaction again
  * without anybody hearing of it, up to three times per transfer (bulk and
  * interrupt, not behind a TT).  The event's TD is left alone.  TRUE = the

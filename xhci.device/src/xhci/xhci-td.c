@@ -752,15 +752,15 @@ void xhci_td_fail_all(struct xhci_td_list *td_list, s8 error)
  * @abort_reqs: struct xhci_xfer_node, the requests whose TDs go.
  * @now_us: get_time(); the TDs past their deadline by then go too.
  * @stopped_trb: where the controller stopped on this ring.
- * @all: every TD goes.
+ * @flush_error: not 0: every TD goes, answered with this error.
  *
  * A victim's TRBs become No-Ops, which the controller steps over, and its
  * request is answered: UHIOERR_NAKTIMEOUT for an expired one (a deadline is
  * a NAK timeout, not "device dead" - the stack weighs UHIOERR_TIMEOUT three
- * times worse), IOERR_ABORTED otherwise.  Either way with the bytes its
- * fully consumed TRBs moved: Neptune's bulk streams go on after a NAK timeout
- * with a non-zero actual.  The TRB the controller was working on counts as
- * not moved.
+ * times worse), otherwise @flush_error or, without a flush, IOERR_ABORTED.
+ * Either way with the bytes its fully consumed TRBs moved: Neptune's bulk
+ * streams go on after a NAK timeout with a non-zero actual.  The TRB the
+ * controller was working on counts as not moved.
  *
  * Return: 0 when the controller carries on by itself: nothing was retired,
  * or @stopped_trb is still inside a TD of the list.  Otherwise the TD it
@@ -768,11 +768,12 @@ void xhci_td_fail_all(struct xhci_td_list *td_list, s8 error)
  * (xhci_td_restart_deq()).
  */
 bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
-                          const union xhci_trb *stopped_trb, BOOL all)
+                          const union xhci_trb *stopped_trb, s8 flush_error)
 {
     if (!td_list)
         return 0;
 
+    const s8 victim_error = flush_error ? flush_error : IOERR_ABORTED;
     BOOL retired = FALSE;
     BOOL stopped_in_survivor = FALSE;
 
@@ -783,7 +784,7 @@ bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_re
         const s32 stopped_index = td_trb_index(td, stopped_trb);
         const BOOL expired = td_is_expired_at(td, now_us);
 
-        if (!all && !expired && !td_is_aborted(td, abort_reqs))
+        if (!flush_error && !expired && !td_is_aborted(td, abort_reqs))
         {
             stopped_in_survivor |= stopped_index >= 0;
             continue;
@@ -794,10 +795,10 @@ bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_re
         /* stopped_index < 0: the controller never reached this TD */
         Kprintf("retiring TD: first TRB %08lx, stopped at %08lx (index %ld), actual %lu, %s\n",
                 (ULONG)td->trbs.trb[0], (ULONG)stopped_trb, (LONG)stopped_index,
-                actual, expired ? "expired" : "aborted");
+                actual, expired ? "expired" : flush_error ? "flushed" : "aborted");
 
         xhci_ring_patch_trbs_to_noop(td_list->ring, &td->trbs, 0);
-        td_cancel(td_list, td, expired ? UHIOERR_NAKTIMEOUT : IOERR_ABORTED, actual);
+        td_cancel(td_list, td, expired ? UHIOERR_NAKTIMEOUT : victim_error, actual);
         retired = TRUE;
     }
 

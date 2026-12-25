@@ -42,11 +42,11 @@ BOOL xhci_td_any_expired(struct xhci_td_list *td_list, u32 now);
 struct xhci_xfer *xhci_td_find_by_cookie(struct xhci_td_list *td_list, APTR cookie);
 u32 xhci_td_count(struct xhci_td_list *td_list);
 /* Retire TDs of a stopped ring: the TDs of the abort-listed requests
- * (struct xhci_xfer_node) and the expired ones, or - all - every TD.  Returns the dequeue pointer to re-arm
- * the ring at; 0 = the controller carries on by itself from where it stopped
+ * (struct xhci_xfer_node) and the expired ones, or - flush_error not 0 -
+ * every TD.  Returns the dequeue pointer to re-arm the ring at; 0 = the controller carries on by itself from where it stopped
  * (nothing retired, or it stopped in a TD that stays).  See xhci-td.c. */
 bus_addr_t xhci_td_retire(struct xhci_td_list *td_list, struct MinList *abort_reqs, u32 now_us,
-    const union xhci_trb *stopped_trb, BOOL all);
+    const union xhci_trb *stopped_trb, s8 flush_error);
 
 /* The TD of a request; trbs lists each TRB written for it. */
 BOOL xhci_td_add(struct xhci_td_list *td_list,

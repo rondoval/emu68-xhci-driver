@@ -49,7 +49,7 @@ struct ep_context
      * state, served by ep_service(). */
     struct MinList abort_reqs; /* struct xhci_xfer_node: these requests' TDs */
     BOOL want_timeouts;   /* the TDs past their NAK deadline */
-    BOOL want_flush;      /* every TD */
+    s8 flush_error;       /* every TD, answered with this error; 0 = no flush wished */
 
     /* The transfer a halt happened on, from the halt until the host side is
      * recovered - then it is answered.  Its TD is off the ring already. */
