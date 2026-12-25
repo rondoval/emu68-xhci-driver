@@ -17,3 +17,4 @@ endif()
 
 add_subdirectory(tools)
 add_subdirectory(xhci.device)
+add_subdirectory(tests)
