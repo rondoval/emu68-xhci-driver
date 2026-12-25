@@ -23,7 +23,7 @@
  *   audio_out|audio_in=<place>,<n>     a running stream, through the hooks, stopped after n packets
  *   queue=<count>                      so many reads queued on a device that is slow, then all served
  *   abort=<count>                      the same, the first and the middle one aborted before
- *   abort_inside=<number>              two reads, that one (0 or 1) aborted in the middle of the first
+ *   abort_inside=<number>,<bytes>      two reads, that one (0 or 1) aborted when so much of the first has come
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Reset Device behind it
@@ -1122,10 +1122,10 @@ static BOOL step_abort(void *context, const char *prefix, const char *operands)
 }
 
 /**
- * step_abort_inside() - Two reads, one of them aborted when the device has sent half of the first.
+ * step_abort_inside() - Two reads, one of them aborted when the device went quiet in the middle of the first.
  * @context: unused.
  * @prefix: unused.
- * @operands: which one, 0 or 1.
+ * @operands: which one, 0 or 1, and the bytes the device sends before.
  *
  * Return: FALSE for operands it does not understand.
  */
@@ -1134,25 +1134,25 @@ static BOOL step_abort_inside(void *context, const char *prefix, const char *ope
     UBYTE *start = test.places[RAM].start;
     const struct Buffer reads[] = {{&test.places[RAM], start, 2u * WINDOW},
                                    {&test.places[RAM], start + 2u * WINDOW, QUEUE_BYTES}};
-    ULONG number;
+    ULONG values[2]; /* which, and the bytes */
 
     (void)context;
     (void)prefix;
-    if (!logic_numbers(operands, &number, 1) || number >= LOGIC_COUNT_OF(reads))
+    if (!logic_numbers(operands, values, 2) || values[0] >= LOGIC_COUNT_OF(reads) || values[1] == 0)
         return FALSE;
     begin();
     test.expected = start;
     fill(start, 2u * WINDOW + QUEUE_BYTES, 0xffu);
-    xhc_pause_devices(1); /* a window's: one TRB */
+    xhc_pause_devices(values[1]);
     for (ULONG i = 0; i < LOGIC_COUNT_OF(reads); i++)
         submit(test.endpoints[BULK_IN].ed_Token, &reads[i], 0, i + 1u);
     work();
-    xhci_direct_abort(&test.unit, test.endpoints[BULK_IN].ed_Token, (APTR)(number + 1u));
+    xhci_direct_abort(&test.unit, test.endpoints[BULK_IN].ed_Token, (APTR)(values[0] + 1u));
     work();
     xhc_hold_devices(FALSE);
     work();
-    test.data = is_pattern(start, number == 0 ? WINDOW : 2u * WINDOW) &&
-                is_pattern(reads[1].start, QUEUE_BYTES) == (number == 0);
+    test.data = is_pattern(start, values[0] == 0 ? values[1] : 2u * WINDOW) &&
+                is_pattern(reads[1].start, QUEUE_BYTES) == (values[0] == 0);
     return TRUE;
 }
 

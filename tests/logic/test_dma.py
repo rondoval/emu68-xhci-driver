@@ -174,14 +174,17 @@ def test_transfers_that_are_aborted(steps, count):
     assert moved(after) == ("buffer", 512, 1)
 
 
-@pytest.mark.parametrize("aborted,size", [pytest.param(0, WINDOW + 64, id="that-one"),
-                                          pytest.param(1, 2 * WINDOW, id="the-next-one")])
-def test_an_abort_in_the_middle_of_a_transfer(steps, aborted, size):
-    """4.6.9: the driver is told where the endpoint stopped. The aborted transfer is answered with the bytes that came
-    before, and the other one goes on from there: started again it would move more."""
-    step, after = steps(f"abort_inside={aborted}", "read=ram,0,512")
+@pytest.mark.parametrize("aborted,came", [
+    pytest.param(0, WINDOW, id="that-one-between-trbs"), pytest.param(0, WINDOW + 1000, id="that-one-in-a-trb"),
+    pytest.param(1, WINDOW, id="the-next-one-between-trbs"), pytest.param(1, WINDOW + 1000, id="the-next-one-in-a-trb"),
+])
+def test_an_abort_in_the_middle_of_a_transfer(steps, aborted, came):
+    """4.6.9: the driver is told where the endpoint stopped. The aborted transfer is answered with the bytes its whole
+    TRBs brought, and the other one goes on from there: started again it would move more."""
+    step, after = steps(f"abort_inside={aborted},{came}", "read=ram,0,512")
     assert (step["error"], step["data"], step["completed"], step["aborted"]) == ("0", "yes", "2", "1")
-    assert int(step["actual"]) == int(step["bytes"]) == size
+    assert int(step["bytes"]) == (came + 64 if aborted == 0 else 2 * WINDOW)
+    assert int(step["actual"]) == (WINDOW + 64 if aborted == 0 else 2 * WINDOW)
     assert moved(after) == ("buffer", 512, 1)
 
 
