@@ -179,6 +179,15 @@ def test_the_other_transfers_after_an_abort(steps):
     assert (step["completed"], step["aborted"], step["transfers"]) == ("3", "2", "1")
 
 
+@pytest.mark.parametrize("count", [3, 300])
+def test_an_abort_while_another_one_ends(steps, count):
+    """4.6.10: the endpoint is still stopped when the Set TR Dequeue Pointer for the first one completes."""
+    step, after = steps(f"abort_late={count}", "read=ram,0,512")
+    assert (step["error"], step["data"]) == ("0", "yes")
+    assert (int(step["completed"]), step["aborted"], int(step["transfers"])) == (count, "2", count - 2)
+    assert moved(after) == ("buffer", 512, 1)
+
+
 def test_reads_that_wait_for_a_place_on_the_ring_are_copied_through_the_pool_too(steps):
     """The ring cannot grow without memory. All of the bounce buffers there are come back each time."""
     found = steps("write=slow,0,5000", "exhaust", "queue_behind=8", "queue_behind=8", "queue_behind=8")

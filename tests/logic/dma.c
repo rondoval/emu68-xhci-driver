@@ -23,6 +23,7 @@
  *   queue_behind=<count>               so many slow reads behind enough others to fill the ring
  *   abort=<count>                      queue, the first and the middle one aborted before, and one more read then
  *   abort_last=<count>                 the same without that one
+ *   abort_late=<count>                 the same, the middle one aborted while the driver ends the first abort
  *   stall_control|stall_bulk           a transfer that ends with a STALL; for bulk the halt cleared
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Stop Endpoint behind it
@@ -1177,6 +1178,33 @@ static BOOL step_abort_last(void *context, const char *prefix, const char *opera
 }
 
 /**
+ * step_abort_late() - Many reads, one aborted, and another while the driver ends that abort.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: how many.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_abort_late(void *context, const char *prefix, const char *operands)
+{
+    ULONG count;
+
+    (void)context;
+    (void)prefix;
+    if (!read_count(operands, &count))
+        return FALSE;
+    queue_reads(count);
+    xhci_td_abort_req(&test.reads[0]);
+    xhc_run(); /* the Stop Endpoint */
+    xhci_process_event_trb(test.ctrl); /* its Set TR Dequeue Pointer waits on the command ring now */
+    xhci_td_abort_req(&test.reads[count / 2u]);
+    work();
+    test.data = test.data && replied(&test.reads[count / 2u]); /* before the device answers anything */
+    serve_reads(count, FALSE, FALSE);
+    return TRUE;
+}
+
+/**
  * step_stall_control() - A control transfer the device refuses.
  * @context: unused.
  * @prefix: unused.
@@ -1453,6 +1481,7 @@ static const struct LogicStep steps[] = {
     {"queue_behind", step_queue_behind},
     {"abort", step_abort},
     {"abort_last", step_abort_last},
+    {"abort_late", step_abort_late},
     {"stall_control", step_stall_control},
     {"stall_bulk", step_stall_bulk},
     {"timeout", step_timeout},

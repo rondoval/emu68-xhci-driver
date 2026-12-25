@@ -357,6 +357,20 @@ static void handle_set_deq(struct xhci_ctrl *ctrl, struct pending_command *cmd, 
         return;
     }
 
+    /* An abort or a timeout that came after the stop was handled sent no stop
+     * of its own.  The endpoint is still stopped, at the pointer just set
+     * (xHCI 4.6.10), so it is dealt with before the endpoint goes on. */
+    if (xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_ABORTING)
+    {
+        bus_addr_t deq_ptr = 0;
+        xhci_ep_process_stop(ep_ctx, &deq_ptr);
+        if (deq_ptr)
+        {
+            xhci_set_deq_pointer(cmd->udev, ep_index, deq_ptr);
+            return;
+        }
+    }
+
     xhci_ep_set_idle(ep_ctx);
 
     /* A BOS/hub pre-fetch on EP0 may have STALLed or timed out mid-enumeration,
