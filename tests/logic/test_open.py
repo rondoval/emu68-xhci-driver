@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""How a unit finds its controller and the RAM that reaches (UnitOpen() under vamos): the BCM2711's own from the
+device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract-proposal.md, 5.2 and 8.1), one on
+PCIe through a fake pcie.library."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.logic
+
+OWN = Path(__file__).resolve().parents[1] / "trees"
+BOARDS = ("cm4", "cm4-guest", "pi3-guest", "pi5", "pi5-guest")
+LOW, HIGH = (0x01000000, 0x31A00000), (0x40000000, 0x79800000)      # a CM4's two blocks of RAM
+RAM = (LOW[0], HIGH[1])
+ALL = (0, 0xFFFFFFFF)
+CAPLENGTH = 0x20
+ONBOARD = "xhci@7e9c0000"
+PCIE = "open=1"             # unit 0 is the board's own controller
+
+
+@pytest.fixture
+def steps(logic_program, tree_blobs):
+    """What the driver did at each of the steps given, on a tree."""
+    blobs = tree_blobs(*BOARDS, *(path.stem for path in OWN.glob("*.dts")), own=OWN)
+    program = logic_program("LogicOpen")
+
+    def run(tree: str, *given: str) -> list[dict[str, str]]:
+        _, *found = program.run(f"tree=TREES:{tree}.dtb", *given, volumes={"TREES": blobs}).steps()
+        assert len(found) == len(given)
+        return found
+
+    return run
+
+
+def offset(step: dict[str, str]) -> int:
+    return int(step["offset_high"], 16) << 32 | int(step["offset_low"], 16)
+
+
+def window(step: dict[str, str]) -> tuple[int, int]:
+    return int(step["start"], 16), int(step["end"], 16)
+
+
+def assert_refused(step: dict[str, str]) -> None:
+    assert step["error"] != "0"
+    assert (step["running"], step["owned"], step["claimed"]) == ("0", "no", "")
+
+
+# ---- The BCM2711's own controller ----
+
+@pytest.mark.parametrize("tree, registers, reached", [("cm4", 0xF89C0000, ALL), ("cm4-guest", 0xF29C0000, RAM)])
+def test_the_cm4_s_controller_is_found_on_either_form_of_the_tree(steps, tree, registers, reached):
+    """Today's form has the GPU's addresses, which are not taken for the CPU's (8.1)."""
+    (step,) = steps(tree, "open=0")
+    assert (step["error"], step["running"], step["claimed"], step["interrupt"]) == ("0", "1", ONBOARD, "208")
+    assert int(step["registers"], 16) == registers
+    assert int(step["operational"], 16) == registers + CAPLENGTH
+    assert offset(step) == 0
+    assert window(step)[0] <= RAM[0] and window(step)[1] >= RAM[1]
+    assert reached in (ALL, window(step))
+
+
+@pytest.mark.parametrize("tree, expected, reached", [
+    ("moved", 0x40000000, RAM), ("past-32-bits", 0x10_00000000, RAM), ("second-block", 0, HIGH),
+])
+def test_the_dma_window_of_the_board_s_controller(steps, tree, expected, reached):
+    (step,) = steps(tree, "open=0")
+    assert (step["error"], offset(step), window(step)) == ("0", expected, reached)
+
+
+@pytest.mark.parametrize("tree", ["disabled", "reserved", "no-reach", "no-interrupt", "pi3-guest", "pi5", "pi5-guest"])
+def test_a_controller_the_driver_may_not_or_cannot_use(steps, tree):
+    (step,) = steps(tree, "open=0")
+    assert_refused(step)
+
+
+def test_a_controller_with_32_address_bits(steps):
+    """5.3.6, AC64 of the xHCI Specification: RAM past them is out of its reach."""
+    _, near = steps("moved", "narrow", "open=0")
+    assert (near["error"], offset(near), window(near)) == ("0", 0x40000000, RAM)
+    _, past = steps("past-32-bits", "narrow", "open=0")
+    assert_refused(past)
+
+
+def test_the_controller_is_known_by_what_it_is_not_by_its_name(steps):
+    (step,) = steps("other-name", "open=0")
+    assert (step["error"], step["claimed"], step["interrupt"]) == ("0", "usb@7ea00000", "209")
+
+
+def test_two_drivers_do_not_share_the_controller(steps):
+    _, refused, _, opened, closed = steps("cm4-guest", "claim", "open=0", "unclaim", "open=0", "close")
+    assert_refused(refused)
+    assert (opened["error"], opened["claimed"]) == ("0", ONBOARD)
+    assert (closed["running"], closed["claimed"]) == ("0", "")
+
+
+def test_a_failed_start_gives_the_controller_back(steps):
+    _, failed, _, opened = steps("cm4-guest", "failing=1", "open=0", "failing=0", "open=0")
+    assert_refused(failed)
+    assert opened["error"] == "0"
+
+
+# ---- A controller on PCIe ----
+
+@pytest.mark.parametrize("bus", ["0,0", "0,0x40000000", "0x10,0", "0x12,0xC0000000"])
+def test_the_dma_offset_and_the_window_of_a_board(steps, bus):
+    high, low = (int(half, 16) for half in bus.split(","))
+    *_, step = steps("cm4-guest", f"offset={bus}", "window=0x40000000,0x80000000", PCIE)
+    assert (step["error"], step["running"], step["owned"], step["masters"]) == ("0", "1", "yes", "1")
+    assert (int(step["registers"], 16), step["claimed"]) == (0x1000, "")
+    assert (offset(step), window(step)) == (high << 32 | low, (0x40000000, 0x80000000))
+
+
+@pytest.mark.parametrize("tags, expected", [(1, 0x10_00000000), (0, 0)])
+def test_an_older_pcie_library(steps, tags, expected):
+    """What it does not know stays as it is: all RAM, at its own address."""
+    *_, step = steps("cm4-guest", "offset=0x10,0", "window=0,0x1000", f"library={tags}", PCIE)
+    assert (step["error"], offset(step), window(step)) == ("0", expected, ALL)
+
+
+@pytest.mark.parametrize("board", ["taken=1", "mapped=0", "vendor=0xffff"])
+def test_a_board_the_driver_cannot_use(steps, board):
+    _, step = steps("cm4-guest", board, PCIE)
+    assert_refused(step)
+    assert step["masters"] == "0"
+
+
+def test_a_failed_start_gives_the_board_back(steps):
+    _, failed, _, opened, closed = steps("cm4-guest", "failing=1", PCIE, "failing=0", PCIE, "close")
+    assert_refused(failed)
+    assert (opened["error"], opened["owned"]) == ("0", "yes")
+    assert (closed["running"], closed["owned"]) == ("0", "no")
+
+
+def test_the_second_board_does_not_exist(steps):
+    (step,) = steps("cm4-guest", "open=2")
+    assert_refused(step)
