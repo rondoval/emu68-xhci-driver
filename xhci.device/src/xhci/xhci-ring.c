@@ -122,12 +122,13 @@ void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
  * address of the next segment.  The caller needs to set any Link TRB
  * related flags, such as End TRB, Toggle Cycle, and no snoop.
  *
+ * @param ctrl	the controller
  * @param prev	pointer to the previous segment
  * @param next	pointer to the next segment
  * @param link_trbs	flag to indicate whether to link the trbs or NOT
  * Return: none
  */
-static void xhci_link_segments(struct xhci_segment *prev,
+static void xhci_link_segments(const struct xhci_ctrl *ctrl, struct xhci_segment *prev,
 							   struct xhci_segment *next, BOOL link_trbs)
 {
 	if (!prev || !next)
@@ -136,7 +137,7 @@ static void xhci_link_segments(struct xhci_segment *prev,
 	if (link_trbs)
 	{
 		prev->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-			le64((dma_addr_t)next->trbs);
+			le64(xhci_bus_addr(ctrl, next->trbs));
 
 		/*
 		 * Set the last TRB in the segment to
@@ -257,7 +258,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 		seg->next = NULL;
 		if (prev)
 		{
-			xhci_link_segments(prev, seg, TRUE);
+			xhci_link_segments(ctrl, prev, seg, TRUE);
 			xhci_flush_cache(&prev->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), 0);
 		}
 		else
@@ -294,7 +295,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 	struct xhci_segment *old_next = ring->enq_seg->next;
 
 	/* Step 1 */
-	xhci_link_segments(new_last, old_next, TRUE);
+	xhci_link_segments(ctrl, new_last, old_next, TRUE);
 	xhci_flush_cache(&new_last->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), 0);
 
 	/* Step 2 */
@@ -311,7 +312,7 @@ BOOL xhci_ring_grow(struct xhci_ctrl *ctrl, struct xhci_ring *ring, u32 num_new_
 
 	/* Step 3 */
 	ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1].link.segment_ptr =
-		le64((dma_addr_t)new_first->trbs);
+		le64(xhci_bus_addr(ctrl, new_first->trbs));
 	xhci_flush_cache(&ring->enq_seg->trbs[TRBS_PER_SEGMENT - 1], sizeof(union xhci_trb), 0);
 
 	/* Step 4 */
@@ -380,12 +381,12 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 			return NULL;
 		}
 
-		xhci_link_segments(prev, next, link_trbs);
+		xhci_link_segments(ctrl, prev, next, link_trbs);
 
 		prev = next;
 		remaining--;
 	}
-	xhci_link_segments(prev, ring->first_seg, link_trbs);
+	xhci_link_segments(ctrl, prev, ring->first_seg, link_trbs);
 	if (link_trbs)
 	{
 		/* See section 4.9.2.1 and 6.4.4.1 */
@@ -397,8 +398,11 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_ctrl *ctrl, u32 num_segs,
 	return ring;
 }
 
-void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct xhci_intr_reg *ir_set)
+void xhci_ring_setup_erst(const struct xhci_ctrl *ctrl)
 {
+	const struct xhci_ring *ring = ctrl->event_ring;
+	const struct xhci_erst *erst = &ctrl->erst;
+	struct xhci_intr_reg *ir_set = ctrl->ir_set;
 	struct ExecBase *SysBase = ring->sysBase;
 	u32 val;
 	struct xhci_segment *seg;
@@ -409,7 +413,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 		 val++)
 	{
 		struct xhci_erst_entry *entry = &erst->entries[val];
-		entry->seg_addr = le64((dma_addr_t)seg->trbs);
+		entry->seg_addr = le64(xhci_bus_addr(ctrl, seg->trbs));
 		entry->seg_size = le32(TRBS_PER_SEGMENT);
 		entry->rsvd = 0;
 		seg = seg->next;
@@ -418,7 +422,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 
 	/* Update HC event ring dequeue pointer */
 	xhci_writeq(&ir_set->erst_dequeue,
-				(u64)(uintptr_t)ring->dequeue & (u64)~ERST_PTR_MASK);
+				xhci_bus_addr(ctrl, ring->dequeue) & ~(bus_addr_t)ERST_PTR_MASK);
 
 	/* set ERST count with the number of entries in the segment table */
 	val = mmio_read32(&ir_set->erst_size);
@@ -429,7 +433,7 @@ void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct
 	/* this is the event ring segment table pointer */
 	u64 val_64 = xhci_readq(&ir_set->erst_base);
 	val_64 &= ERST_PTR_MASK;
-	val_64 |= ((dma_addr_t)erst->entries & ~ERST_PTR_MASK);
+	val_64 |= xhci_bus_addr(ctrl, erst->entries) & ~(bus_addr_t)ERST_PTR_MASK;
 
 	xhci_writeq(&ir_set->erst_base, val_64);
 }
@@ -591,23 +595,23 @@ inline static void inc_deq(struct xhci_ring *ring)
  * @param trb_fields	pointer to trb field array containing TRB contents
  * Return: pointer to the enqueued trb
  */
-inline static dma_addr_t xhci_ring_enqueue_trb(struct xhci_ring *ring,
-											   BOOL more_trbs_coming,
-											   u32 field0, u32 field1, u32 field2, u32 field3)
+inline static union xhci_trb *xhci_ring_enqueue_trb(struct xhci_ring *ring,
+													BOOL more_trbs_coming,
+													u32 field0, u32 field1, u32 field2, u32 field3)
 {
 	struct ExecBase *SysBase = ring->sysBase;
-	struct xhci_generic_trb *trb = &ring->enqueue->generic;
+	union xhci_trb *trb = ring->enqueue;
 
-	trb->field[0] = le32(field0);
-	trb->field[1] = le32(field1);
-	trb->field[2] = le32(field2);
-	trb->field[3] = le32(field3);
+	trb->generic.field[0] = le32(field0);
+	trb->generic.field[1] = le32(field1);
+	trb->generic.field[2] = le32(field2);
+	trb->generic.field[3] = le32(field3);
 
-	xhci_flush_cache(trb, sizeof(struct xhci_generic_trb), 0);
+	xhci_flush_cache(trb, sizeof(*trb), 0);
 
 	inc_enq(ring, more_trbs_coming);
 
-	return (dma_addr_t)trb;
+	return trb;
 }
 
 /**
@@ -691,7 +695,7 @@ void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
 	const struct xhci_ring *ring = ctrl->event_ring;
 
 	xhci_intr_ack_events(ctrl->ir_set,
-						 (dma_addr_t)ring->dequeue | (ring->deq_erst_index & ERST_DESI_MASK));
+						 xhci_bus_addr(ctrl, ring->dequeue) | (ring->deq_erst_index & ERST_DESI_MASK));
 }
 
 /* Dequeue-pointer value (with DCS in bit 0) for Set TR Dequeue, taken from the
@@ -702,7 +706,7 @@ void xhci_ring_ack_events(struct xhci_ctrl *ctrl)
  * on VL805 fw < 0x0138C0, not implemented).  The cycle state is software-owned
  * throughout, so the controller's broken DCS write-back
  * (XHCI_EP_CTX_BROKEN_DCS) cannot affect us. */
-u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring)
+bus_addr_t xhci_ring_get_new_dequeue_ptr(const struct xhci_ctrl *ctrl, struct xhci_ring *ring)
 {
 	union xhci_trb *deq = ring->enqueue;
 	struct xhci_segment *seg = ring->enq_seg;
@@ -716,27 +720,27 @@ u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring)
 		deq = seg->trbs;
 	}
 
-	return (u32)deq | cycle;
+	return xhci_bus_addr(ctrl, deq) | cycle;
 }
 
-u32 xhci_ring_get_deq_ptr_for_trb(struct ExecBase *SysBase, dma_addr_t trb_addr)
+bus_addr_t xhci_ring_get_deq_ptr_for_trb(const struct xhci_ctrl *ctrl, const union xhci_trb *trb)
 {
-	if (!trb_addr)
+	struct ExecBase *SysBase = ctrl->sysBase;
+	if (!trb)
 		return 0;
 
-	union xhci_trb *trb = (union xhci_trb *)(uintptr_t)trb_addr;
 	xhci_inval_cache(trb, sizeof(*trb));
-	return trb_addr | (le32(trb->generic.field[3]) & TRB_CYCLE);
+	return xhci_bus_addr(ctrl, trb) | (le32(trb->generic.field[3]) & TRB_CYCLE);
 }
 
-void xhci_ring_patch_trbs_to_noop(struct ExecBase *SysBase, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index)
+void xhci_ring_patch_trbs_to_noop(struct ExecBase *SysBase, union xhci_trb **trbs, u32 trb_count, u32 start_index)
 {
-	if (!trb_addrs || start_index >= trb_count)
+	if (!trbs || start_index >= trb_count)
 		return;
 
 	for (u32 index = start_index; index < trb_count; ++index)
 	{
-		union xhci_trb *trb = (union xhci_trb *)(uintptr_t)trb_addrs[index];
+		union xhci_trb *trb = trbs[index];
 		if (!trb)
 			return;
 
@@ -760,7 +764,7 @@ void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size)
 	ring->max_packet_size = max_packet_size;
 }
 
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags)
+union xhci_trb *xhci_ring_enqueue_command(struct xhci_ring *ring, bus_addr_t address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags)
 {
 	prepare_ring(ring);
 
@@ -773,12 +777,11 @@ dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 sl
 	if (cmd >= TRB_RESET_EP && cmd <= TRB_SET_DEQ)
 		field3 |= EP_ID_FOR_TRB(ep_index);
 
-	dma_addr_t trb_dma = xhci_ring_enqueue_trb(ring, FALSE,
-											   u64_lo32(address), /* field0 */
-											   u64_hi32(address), /* field1 */
-											   0,				  /* field2 */
-											   field3);			  /* field3 */
-	return trb_dma;
+	return xhci_ring_enqueue_trb(ring, FALSE,
+								 u64_lo32(address), /* field0 */
+								 u64_hi32(address), /* field1 */
+								 0,					/* field2 */
+								 field3);			/* field3 */
 }
 
 /*
@@ -876,17 +879,34 @@ void xhci_ring_giveback(struct usb_device *udev, struct ep_context *ep_ctx)
 	}
 }
 
-static dma_addr_t xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
-									APTR buffer, u32 length, BOOL to_device)
+/**
+ * xhci_dma_span_map() - Make a transfer's data usable for the controller.
+ * @ctrl: the controller
+ * @span: filled in, for xhci_dma_span_unmap()
+ * @buffer: the client's buffer
+ * @length: its size
+ * @to_device: the controller reads it
+ * @mapped: set to where the controller finds the data: in @buffer, or in a
+ * bounce buffer
+ *
+ * Return: FALSE when the controller cannot use @buffer and there is no memory
+ * for a bounce buffer (or @buffer is NULL with a length): the transfer must be
+ * refused.
+ */
+static BOOL xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span *span,
+							  APTR buffer, u32 length, BOOL to_device, bus_addr_t *mapped)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	span->cpu = buffer;
 	span->length = length;
 	span->bounce = NULL;
 	span->bounce_class = REQ_BOUNCE_CLASS_NONE;
+	*mapped = xhci_bus_addr(ctrl, buffer);
 
-	if (!ctrl || !ctrl->dmaPool || !buffer || length == 0)
-		return (dma_addr_t)buffer;
+	if (length == 0)
+		return TRUE;
+	if (!buffer)
+		return FALSE;
 
 	/* The PCIe engine can only DMA into Emu68 (Pi-DRAM) RAM; Chip RAM and any
 	 * Zorro/accelerator Fast RAM are unreachable and must be bounced.
@@ -904,7 +924,7 @@ static dma_addr_t xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span
 	if (unlikely(direct_dma_safe))
 	{
 		xhci_flush_cache(buffer, length, to_device ? DMA_ReadFromRAM : 0);
-		return (dma_addr_t)buffer;
+		return TRUE;
 	}
 
 	void *aligned = NULL;
@@ -932,7 +952,7 @@ static dma_addr_t xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span
 	if (!aligned)
 	{
 		Kprintf("failed to allocate bounce buffer for %lx len=%lu\n", (ULONG)buffer, (ULONG)length);
-		return (dma_addr_t)buffer;
+		return FALSE;
 	}
 
 	if (to_device)
@@ -941,7 +961,8 @@ static dma_addr_t xhci_dma_span_map(struct xhci_ctrl *ctrl, struct xhci_dma_span
 
 	span->bounce = aligned;
 	span->bounce_class = bounce_class;
-	return (dma_addr_t)aligned;
+	*mapped = xhci_bus_addr(ctrl, aligned);
+	return TRUE;
 }
 
 void xhci_dma_span_unmap(struct xhci_ctrl *ctrl, struct xhci_dma_span *span, BOOL copy_back)
@@ -982,21 +1003,21 @@ void xhci_dma_span_unmap(struct xhci_ctrl *ctrl, struct xhci_dma_span *span, BOO
 	span->bounce_class = REQ_BOUNCE_CLASS_NONE;
 }
 
-/* USBIORequest adapters: keep the bounce bookkeeping on the request */
-inline static dma_addr_t xhci_dma_map(struct xhci_ctrl *ctrl, struct USBIORequest *req, BOOL copy)
+/* USBIORequest adapters: keep the bounce bookkeeping on the request.  FALSE
+ * as of xhci_dma_span_map(). */
+inline static BOOL xhci_dma_map(struct xhci_ctrl *ctrl, struct USBIORequest *req, BOOL to_device, bus_addr_t *mapped)
 {
-	if (!req)
-		return NULL;
-
 	struct xhci_dma_span span;
-	dma_addr_t mapped = xhci_dma_span_map(ctrl, &span, req->data_buffer, req->data_buffer_length, copy);
+	if (!xhci_dma_span_map(ctrl, &span, req->data_buffer, req->data_buffer_length, to_device, mapped))
+		return FALSE;
+
 	if (span.bounce)
 	{
 		req->driver_private_flags = (req->driver_private_flags & ~REQ_BOUNCE_CLASS_MASK) |
 									((u32)span.bounce_class << REQ_BOUNCE_CLASS_SHIFT) | REQ_DMA_MAPPED;
 		req->driver_private_dma_address = span.bounce;
 	}
-	return mapped;
+	return TRUE;
 }
 
 void xhci_dma_unmap(struct xhci_ctrl *ctrl, struct USBIORequest *req, BOOL copy)
@@ -1016,7 +1037,7 @@ void xhci_dma_unmap(struct xhci_ctrl *ctrl, struct USBIORequest *req, BOOL copy)
 	req->driver_private_dma_address = NULL;
 }
 
-inline static dma_addr_t xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, struct USBIORequest *io)
+inline static union xhci_trb *xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, struct USBIORequest *io)
 {
 	/* Queue setup TRB - see section 6.4.1.2.1 */
 	u32 field3 = TRB_IDT | TRB_TYPE(TRB_SETUP);
@@ -1044,7 +1065,7 @@ inline static dma_addr_t xhci_ring_enqueue_setup_trb(struct xhci_ring *ep_ring, 
 								 field3);																						 /* field 3 */
 }
 
-inline static dma_addr_t xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring, struct USBIORequest *io)
+inline static union xhci_trb *xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring, struct USBIORequest *io)
 {
 	/*
 	 * Queue status TRB -
@@ -1080,8 +1101,8 @@ inline static dma_addr_t xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring,
  *                         64 KB boundary (clamped to length).  Subsequent chunk
  *                         lengths are recomputed here, capped at 64 KB
  *                         (TRB_MAX_BUFF_SIZE).
- * @param td_trb_addrs     Output array of num_trbs entries; each receives the
- *                         ring address of its emitted TRB (used to finalize the
+ * @param td_trbs          Output array of num_trbs entries; each receives the
+ *                         emitted TRB (used to finalize the
  *                         first TRB and for TD teardown/cancellation).
  * @param first_type_bits  TRB type (+ extras) for the first TRB: NORMAL,
  *                         ISOC | iso bits, or DATA | DIR for a control data
@@ -1092,9 +1113,9 @@ inline static dma_addr_t xhci_ring_enqueue_status_trb(struct xhci_ring *ep_ring,
  *                         the deferred cycle-bit giveback, the status TD
  *                         carries the IOC, and more TRBs follow the last one.
  */
-inline static void xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring, u64 addr, u32 length,
+inline static void xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring, bus_addr_t addr, u32 length,
 											   u32 num_trbs, u32 trb_buff_len,
-											   dma_addr_t *td_trb_addrs,
+											   union xhci_trb **td_trbs,
 											   u32 first_type_bits, u32 isp, BOOL within_td)
 {
 	const u32 chain_trb_type_bits = TRB_TYPE(TRB_NORMAL);
@@ -1141,12 +1162,11 @@ inline static void xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring, u64 ad
 
 		u32 length_field = TRB_LEN(trb_buff_len) | TRB_TD_SIZE(remainder) | TRB_INTR_TARGET(0);
 
-		dma_addr_t trb_addr = xhci_ring_enqueue_trb(ep_ring, within_td || (num_trbs > 1),
-													u64_lo32(addr), /* field 0 */
-													u64_hi32(addr), /* field 1 */
-													length_field,	/* field 2 */
-													field3);		/* field 3 */
-		td_trb_addrs[td_trb_index++] = trb_addr;
+		td_trbs[td_trb_index++] = xhci_ring_enqueue_trb(ep_ring, within_td || (num_trbs > 1),
+														u64_lo32(addr), /* field 0 */
+														u64_hi32(addr), /* field 1 */
+														length_field,	/* field 2 */
+														field3);		/* field 3 */
 		--num_trbs;
 		running_total += trb_buff_len;
 
@@ -1156,23 +1176,23 @@ inline static void xhci_ring_enqueue_data_trbs(struct xhci_ring *ep_ring, u64 ad
 	} while (running_total < length);
 }
 
-inline static void xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, struct USBIORequest *io, u64 addr, u32 num_trbs, u32 trb_buff_len, dma_addr_t *td_trb_addrs)
+inline static void xhci_ring_enqueue_control_trbs(struct xhci_ring *ep_ring, struct USBIORequest *io, bus_addr_t addr, u32 num_trbs, u32 trb_buff_len, union xhci_trb **td_trbs)
 {
-	td_trb_addrs[0] = xhci_ring_enqueue_setup_trb(ep_ring, io);
+	td_trbs[0] = xhci_ring_enqueue_setup_trb(ep_ring, io);
 
 	if (io->data_buffer_length > 0)
 	{
 		BOOL in = (io->setup.bmRequestType & USB_DIR_IN) != 0;
 		xhci_ring_enqueue_data_trbs(ep_ring, addr, io->data_buffer_length,
-									num_trbs - 2, trb_buff_len, &td_trb_addrs[1],
+									num_trbs - 2, trb_buff_len, &td_trbs[1],
 									TRB_TYPE(TRB_DATA) | (in ? TRB_DIR_IN : 0),
 									in ? TRB_ISP : 0, TRUE);
 	}
 
-	td_trb_addrs[num_trbs - 1] = xhci_ring_enqueue_status_trb(ep_ring, io);
+	td_trbs[num_trbs - 1] = xhci_ring_enqueue_status_trb(ep_ring, io);
 }
 
-inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, struct USBIORequest *io, u64 addr, u32 num_trbs, u32 trb_buff_len, dma_addr_t *td_trb_addrs, u32 iso_extra_bits)
+inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring, struct USBIORequest *io, bus_addr_t addr, u32 num_trbs, u32 trb_buff_len, union xhci_trb **td_trbs, u32 iso_extra_bits)
 {
 	const BOOL is_iso = io->req.io_Command == CMD_REGISTER_ISOCHRONOUS_HOOKS ||
 						io->req.io_Command == CMD_REQUEST_ISOCHRONOUS;
@@ -1184,7 +1204,7 @@ inline static void xhci_ring_enqueue_non_control_trbs(struct xhci_ring *ep_ring,
 	 * goes on to the next TD (xHCI 6.4.1.3, 4.10.1.1.2), so the TD would
 	 * never complete. */
 	xhci_ring_enqueue_data_trbs(ep_ring, addr, io->data_buffer_length,
-								num_trbs, trb_buff_len, td_trb_addrs,
+								num_trbs, trb_buff_len, td_trbs,
 								is_iso ? (TRB_TYPE(TRB_ISOC) | iso_extra_bits) : TRB_TYPE(TRB_NORMAL),
 								(io->direction == DIRECTION_IN) ? TRB_ISP : 0,
 								FALSE);
@@ -1211,7 +1231,7 @@ inline static void xhci_ring_finalize_first_trb(struct usb_device *udev, u8 ep_i
  * XHCI Spec (Table 49 / 6.4.1) requires we avoid spanning the 64KB boundary,
  * so we may need several chained TRBs if the buffer crosses it.
  */
-inline static u32 xhci_ring_calc_data_trbs(u64 addr, u32 length, u32 *trb_buff_len)
+inline static u32 xhci_ring_calc_data_trbs(bus_addr_t addr, u32 length, u32 *trb_buff_len)
 {
 	u32 running_total = TRB_MAX_BUFF_SIZE - (u64_lo32(addr) & (TRB_MAX_BUFF_SIZE - 1));
 	*trb_buff_len = running_total;
@@ -1229,7 +1249,16 @@ inline static u32 xhci_ring_calc_data_trbs(u64 addr, u32 length, u32 *trb_buff_l
 	return num_trbs;
 }
 
-inline static u32 xhci_ring_calc_num_trbs(struct xhci_ctrl *ctrl, struct USBIORequest *io, u32 *trb_buff_len, u64 *addr)
+/**
+ * xhci_ring_map_request() - Map a request's data and count the TRBs it takes.
+ * @ctrl: the controller
+ * @io: the request
+ * @trb_buff_len: set to the bytes of the first data TRB
+ * @addr: set to the data's address for the controller
+ *
+ * Return: the TRBs; 0 when the data cannot be mapped (xhci_dma_span_map()).
+ */
+inline static u32 xhci_ring_map_request(struct xhci_ctrl *ctrl, struct USBIORequest *io, u32 *trb_buff_len, bus_addr_t *addr)
 {
 	if (io->req.io_Command == CMD_REQUEST_CONTROL)
 	{
@@ -1238,11 +1267,13 @@ inline static u32 xhci_ring_calc_num_trbs(struct xhci_ctrl *ctrl, struct USBIORe
 		if (io->data_buffer_length == 0)
 			return 2;
 		BOOL in = (io->setup.bmRequestType & USB_DIR_IN) != 0;
-		*addr = xhci_dma_map(ctrl, io, !in);
+		if (!xhci_dma_map(ctrl, io, !in, addr))
+			return 0;
 		return 2 + xhci_ring_calc_data_trbs(*addr, io->data_buffer_length, trb_buff_len);
 	}
 
-	*addr = xhci_dma_map(ctrl, io, io->direction == DIRECTION_OUT);
+	if (!xhci_dma_map(ctrl, io, io->direction == DIRECTION_OUT, addr))
+		return 0;
 	return xhci_ring_calc_data_trbs(*addr, io->data_buffer_length, trb_buff_len);
 }
 
@@ -1351,11 +1382,6 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 	xhci_dump_ep_ctx("[xhci-ring] xhci_ring_enqueue_td:", udev, io->endpoint);
 #endif
 
-	u32 trb_buff_len = 0; // non-control only
-	u64 addr = 0;		  // non-control only
-	u32 num_trbs = xhci_ring_calc_num_trbs(ctrl, io, &trb_buff_len, &addr);
-	// KprintfT("Calculated num_trbs=%lu trb_buff_len=%lu addr=%lx\n", (ULONG)num_trbs, (ULONG)trb_buff_len, (ULONG)addr);
-
 	struct xhci_ring *ep_ring = xhci_ep_get_ring(udev_ep_ctx);
 	if (!ep_ring)
 	{
@@ -1363,12 +1389,21 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 		return ERR_HCI_ERROR;
 	}
 
+	/* From here on every way out but the last gives the mapping back: a
+	 * request that waits on the endpoint's queue is mapped again later. */
+	u32 trb_buff_len = 0; // data only
+	bus_addr_t addr = 0;  // data only
+	u32 num_trbs = xhci_ring_map_request(ctrl, io, &trb_buff_len, &addr);
+	if (num_trbs == 0)
+		return ERR_ALLOC_ERROR;
+
 	if (!ring_has_room(ep_ring, udev_ep_ctx, num_trbs + 1))
 	{
 		KprintfT("Ring full ep=%lu needed %lu TRBs, attempting grow\n", (ULONG)ep_index, (ULONG)num_trbs);
 		if (!xhci_ring_grow(ctrl, ep_ring, XHCI_SEGMENTS_PER_RING))
 		{
 			KprintfT("Ring grow failed, queueing request\n");
+			xhci_dma_unmap(ctrl, io, FALSE);
 			xhci_ep_enqueue(udev_ep_ctx, io);
 			return ERR_NO_ERROR;
 		}
@@ -1376,19 +1411,21 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 		if (!ring_has_room(ep_ring, udev_ep_ctx, num_trbs + 1))
 		{
 			KprintfT("Still no room after grow, queueing\n");
+			xhci_dma_unmap(ctrl, io, FALSE);
 			xhci_ep_enqueue(udev_ep_ctx, io);
 			return ERR_NO_ERROR;
 		}
 	}
 
-	dma_addr_t *td_trb_addrs;
+	union xhci_trb **td_trbs;
 	if (likely(num_trbs <= XHCI_TD_SMALL_TRBS))
-		td_trb_addrs = slab_alloc(&ctrl->trb_addr_slab);
+		td_trbs = slab_alloc(&ctrl->trb_addr_slab);
 	else
-		td_trb_addrs = pool_alloc(ctrl->metaPool, num_trbs * sizeof(dma_addr_t));
-	if (!td_trb_addrs)
+		td_trbs = pool_alloc(ctrl->metaPool, num_trbs * sizeof(*td_trbs));
+	if (!td_trbs)
 	{
 		Kprintf("Failed to alloc TD TRB list\n");
+		xhci_dma_unmap(ctrl, io, FALSE);
 		io->req.io_Error = ERR_ALLOC_ERROR;
 		return ERR_ALLOC_ERROR;
 	}
@@ -1401,17 +1438,21 @@ inline static s8 enqueue_td_internal(struct usb_device *udev, struct USBIOReques
 	prepare_ring(ep_ring);
 
 	if (io->req.io_Command == CMD_REQUEST_CONTROL)
-		xhci_ring_enqueue_control_trbs(ep_ring, io, addr, num_trbs, trb_buff_len, td_trb_addrs);
+		xhci_ring_enqueue_control_trbs(ep_ring, io, addr, num_trbs, trb_buff_len, td_trbs);
 	else
 	{
 		if (io->req.io_Command == CMD_REQUEST_ISOCHRONOUS ||
 			io->req.io_Command == CMD_REGISTER_ISOCHRONOUS_HOOKS)
 			iso_extra_bits |= iso_burst_bits(udev, udev_ep_ctx, io->data_buffer_length);
-		xhci_ring_enqueue_non_control_trbs(ep_ring, io, addr, num_trbs, trb_buff_len, td_trb_addrs, iso_extra_bits);
+		xhci_ring_enqueue_non_control_trbs(ep_ring, io, addr, num_trbs, trb_buff_len, td_trbs, iso_extra_bits);
 	}
 
-	xhci_ep_set_receiving(udev_ep_ctx, io, td_trb_addrs, timeout_ms, num_trbs);
-	xhci_ring_finalize_first_trb(udev, ep_index, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], defer_doorbell);
+	if (!xhci_ep_set_receiving(udev_ep_ctx, io, td_trbs, timeout_ms, num_trbs))
+	{
+		xhci_dma_unmap(ctrl, io, FALSE);
+		return ERR_ALLOC_ERROR;
+	}
+	xhci_ring_finalize_first_trb(udev, ep_index, ep_ring, &td_trbs[0]->generic, defer_doorbell);
 
 	return ERR_NO_ERROR;
 }
@@ -1442,7 +1483,9 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 		return ERR_HCI_ERROR;
 
 	struct xhci_dma_span span;
-	u64 addr = xhci_dma_span_map(ctrl, &span, buffer, length, dir == DIRECTION_OUT);
+	bus_addr_t addr;
+	if (!xhci_dma_span_map(ctrl, &span, buffer, length, dir == DIRECTION_OUT, &addr))
+		return ERR_ALLOC_ERROR;
 
 	u32 trb_buff_len = 0;
 	u32 num_trbs = xhci_ring_calc_data_trbs(addr, length, &trb_buff_len);
@@ -1457,12 +1500,12 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 		}
 	}
 
-	dma_addr_t *td_trb_addrs;
+	union xhci_trb **td_trbs;
 	if (likely(num_trbs <= XHCI_TD_SMALL_TRBS))
-		td_trb_addrs = slab_alloc(&ctrl->trb_addr_slab);
+		td_trbs = slab_alloc(&ctrl->trb_addr_slab);
 	else
-		td_trb_addrs = pool_alloc(ctrl->metaPool, num_trbs * sizeof(dma_addr_t));
-	if (!td_trb_addrs)
+		td_trbs = pool_alloc(ctrl->metaPool, num_trbs * sizeof(*td_trbs));
+	if (!td_trbs)
 	{
 		Kprintf("Failed to alloc RT TD TRB list\n");
 		xhci_dma_span_unmap(ctrl, &span, FALSE);
@@ -1477,13 +1520,16 @@ s8 xhci_ring_enqueue_rt_td(struct usb_device *udev, u8 ep_index, APTR buffer, u3
 				   iso_burst_bits(udev, ep_ctx, length);
 	/* An IN staging buffer that crosses a 64 KB boundary makes a TD of two
 	 * TRBs: ISP on the first, as on every IN TD (enqueue_non_control_trbs). */
-	xhci_ring_enqueue_data_trbs(ep_ring, addr, length, num_trbs, trb_buff_len, td_trb_addrs,
+	xhci_ring_enqueue_data_trbs(ep_ring, addr, length, num_trbs, trb_buff_len, td_trbs,
 								TRB_TYPE(TRB_ISOC) | iso_bits,
 								(dir == DIRECTION_IN) ? TRB_ISP : 0, FALSE);
 
-	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, frame, dir, staging_in, td_trb_addrs, num_trbs))
+	if (!xhci_ep_set_receiving_rt(ep_ctx, &span, frame, dir, staging_in, td_trbs, num_trbs))
+	{
+		xhci_dma_span_unmap(ctrl, &span, FALSE);
 		return ERR_ALLOC_ERROR;
+	}
 
-	xhci_ring_finalize_first_trb(udev, ep_index, ep_ring, (struct xhci_generic_trb *)td_trb_addrs[0], defer_doorbell);
+	xhci_ring_finalize_first_trb(udev, ep_index, ep_ring, &td_trbs[0]->generic, defer_doorbell);
 	return ERR_NO_ERROR;
 }

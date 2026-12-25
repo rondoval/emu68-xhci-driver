@@ -88,6 +88,16 @@ Changes since v5.10.
   its settling time.
 - **Closing the driver gave back none of its memory.** Each close, such as switching to
   another USB driver, left the controller's memory allocated until the Amiga was restarted.
+- **When memory ran out, a USB transfer could bring wrong data or overwrite other memory.** Data
+  in Chip RAM, for example, is copied for the controller. With no memory left for the copy, the
+  controller went to the wrong place. Such a transfer now ends with an error.
+
+---
+
+## Changes
+
+- **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new
+  way. On today's Emu68 nothing changes.
 
 ---
 

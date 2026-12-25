@@ -23,6 +23,7 @@ enum ep_state
 struct usb_device;
 struct ep_context;
 struct xhci_dma_span;
+union xhci_trb;
 struct xhci_td_completion;
 
 BOOL xhci_ep_create_context(struct usb_device *udev, u8 ep_index, u32 max_packet_size, u8 max_burst);
@@ -37,9 +38,9 @@ u8 xhci_ep_get_max_burst(struct ep_context *ep_ctx);
 
 void xhci_ep_set_failed(struct ep_context *ep_ctx);
 void xhci_ep_set_idle(struct ep_context *ep_ctx);
-void xhci_ep_set_receiving(struct ep_context *ep_ctx, struct USBIORequest *req, dma_addr_t *trb_addrs, u32 timeout_ms, u32 trb_count);
+BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct USBIORequest *req, union xhci_trb **trbs, u32 timeout_ms, u32 trb_count);
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              u16 frame, u16 dir, BOOL staging, dma_addr_t *trb_addrs, u32 trb_count);
+                              u16 frame, u16 dir, BOOL staging, union xhci_trb **trbs, u32 trb_count);
 void xhci_ep_set_resetting(struct ep_context *ep_ctx);
 void xhci_ep_set_settling(struct ep_context *ep_ctx);
 void xhci_ep_set_aborting(struct ep_context *ep_ctx);
@@ -47,7 +48,7 @@ void xhci_ep_set_aborting(struct ep_context *ep_ctx);
 void xhci_ep_request_abort(struct ep_context *ep_ctx, struct USBIORequest *abort_req);
 void xhci_ep_request_timeout_recovery(struct ep_context *ep_ctx);
 void xhci_ep_request_stop(struct ep_context *ep_ctx);
-void xhci_ep_process_stop(struct ep_context *ep_ctx, dma_addr_t *deq_ptr);
+void xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr);
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
 void xhci_ep_set_dropping(struct ep_context *ep_ctx);
@@ -64,7 +65,7 @@ u8 xhci_ep_get_ep_index(struct ep_context *ep_ctx);
 u32 xhci_ep_get_active_trb_count(struct ep_context *ep_ctx);
 struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx);
 
-BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
+BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
 void xhci_ep_enqueue(struct ep_context *ep_ctx, struct USBIORequest *io);

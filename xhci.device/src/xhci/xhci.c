@@ -27,6 +27,7 @@
 #include <errors.h>
 #include <memory.h>
 #include <bits.h>
+#include <devtree.h> /* struct dt_dma_window */
 #include <timing.h>
 #include <minlist.h>
 
@@ -91,7 +92,7 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	if (!scratchpad->sp_array)
 		goto fail_sp2;
 
-	ctrl->dcbaa->dev_context_ptrs[0] = le64(scratchpad->sp_array);
+	ctrl->dcbaa->dev_context_ptrs[0] = le64(xhci_bus_addr(ctrl, scratchpad->sp_array));
 	xhci_flush_cache(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(ctrl->dcbaa->dev_context_ptrs[0]), 0);
 
 	const u32 page_size = ctrl->page_size;
@@ -102,10 +103,7 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 
 	scratchpad->scratchpad = buf;
 	for (u32 i = 0; i < num_sp; i++)
-	{
-		scratchpad->sp_array[i] = le64(scratchpad->scratchpad + (i * page_size));
-		buf += page_size;
-	}
+		scratchpad->sp_array[i] = le64(xhci_bus_addr(ctrl, buf + (i * page_size)));
 
 	xhci_flush_cache(scratchpad->sp_array, sizeof(u64) * num_sp, 0);
 	return 0;
@@ -164,17 +162,16 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the pointer in DCBAA register */
-	xhci_writeq(&hcor->or_dcbaap, (dma_addr_t)ctrl->dcbaa);
+	xhci_writeq(&hcor->or_dcbaap, xhci_bus_addr(ctrl, ctrl->dcbaa));
 
 	/* Command ring control pointer register initialization */
 	ctrl->cmd_ring = xhci_ring_alloc(ctrl, 1, TRUE, FALSE, 0, 0);
 
 	/* Set the address in the Command Ring Control register */
-	u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
-	u64 val_64 = xhci_readq(&hcor->or_crcr);
-	val_64 = (val_64 & (u64)(CMD_RING_ADDR_MASK | 1)) |
-			 (trb_64 & (u64) ~(CMD_RING_ADDR_MASK));
-	xhci_writeq(&hcor->or_crcr, val_64);
+	const bus_addr_t cmd_deq = xhci_ring_get_new_dequeue_ptr(ctrl, ctrl->cmd_ring);
+	const u64 crcr = xhci_readq(&hcor->or_crcr);
+	xhci_writeq(&hcor->or_crcr, (cmd_deq & ~(bus_addr_t)CMD_RING_ADDR_MASK) |
+								(crcr & (CMD_RING_ADDR_MASK | TRB_CYCLE)));
 
 	/* write the address of db register */
 	val = mmio_read32(&hccr->cr_dboff);
@@ -224,7 +221,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 		return -ENOMEM;
 	}
 
-	xhci_ring_setup_erst(ctrl->event_ring, &ctrl->erst, ctrl->ir_set);
+	xhci_ring_setup_erst(ctrl);
 
 	/* set up the scratchpad buffer array and scratchpad buffers */
 	if (xhci_scratchpad_alloc(ctrl) < 0)
@@ -595,7 +592,35 @@ static s32 xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 	return ret;
 }
 
-s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+/**
+ * xhci_find_dma_ram() - Take the DMA offset, and find the RAM the controller reaches.
+ * @ctrl: the controller; dma_offset and dma_ctx are filled in
+ * @hccr: its capability registers
+ * @window: the RAM its bus lets it reach
+ *
+ * All the controller reads or writes comes from dmaPool or passed
+ * dma_addr_reachable(), and both go by dma_ctx: this is the one place that
+ * keeps other RAM from it.  With no device tree there is none.
+ *
+ * Return: 0; -EINVAL for an offset that xhci_bus_addr() cannot work with, or
+ * -ENOMEM when the controller reaches no RAM.
+ */
+static s32 xhci_find_dma_ram(struct xhci_ctrl *ctrl, const struct xhci_hccr *hccr, const struct dt_dma_window *window)
+{
+	if (window->offset & (TRB_MAX_BUFF_SIZE - 1))
+	{
+		Kprintf("the DMA offset %lx_%08lx is no multiple of 64 KB\n", (ULONG)u64_hi32(window->offset),
+				(ULONG)u64_lo32(window->offset));
+		return -EINVAL;
+	}
+	ctrl->dma_offset = window->offset;
+
+	dma_mem_init(&ctrl->dma_ctx, ctrl->sysBase);
+	return dma_mem_limit(&ctrl->dma_ctx, window, xhci_highest_bus_addr(hccr)) ? 0 : -ENOMEM;
+}
+
+s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+				  const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	KprintfT("ctrl=%lx, hccr=%lx, hcor=%lx\n", ctrl, hccr, hcor);
@@ -604,11 +629,12 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 	if (ret)
 		goto err;
 
-	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) must live in
-	 * Emu68 (Pi-DRAM) RAM the PCIe engine can reach, so the DMA pool is region-restricted;
-	 * with no device tree there is no reachable region and we refuse to attach.  CPU-only
-	 * metadata uses a separate ordinary Exec pool. */
-	dma_mem_init(&ctrl->dma_ctx, SysBase);
+	ret = xhci_find_dma_ram(ctrl, hccr, window);
+	if (ret)
+		goto err;
+
+	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) come from the RAM the
+	 * controller reaches.  CPU-only metadata uses a separate ordinary Exec pool. */
 	ctrl->dmaPool = dma_pool_create(&ctrl->dma_ctx);
 	ctrl->metaPool = CreatePool(MEMF_FAST | MEMF_PUBLIC, 16384, 8192);
 	if (ctrl->dmaPool == NULL || ctrl->metaPool == NULL)
@@ -620,7 +646,7 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	xhci_td_slab_init(ctrl);
 	slab_cache_init(&ctrl->trb_addr_slab, SysBase, ctrl->metaPool, NULL,
-					XHCI_TD_SMALL_TRBS * sizeof(dma_addr_t), DMA_ALIGN_MIN, 256);
+					XHCI_TD_SMALL_TRBS * sizeof(union xhci_trb *), DMA_ALIGN_MIN, 256);
 
 	/* Ring segments: one slab, slot = obj_align = seg_size (a power of two), so every
 	 * slot is self-aligned and never crosses a 64 KB page boundary.  quirks are set

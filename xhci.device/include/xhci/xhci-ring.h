@@ -343,14 +343,15 @@ void xhci_ring_acknowledge_event(struct xhci_ctrl *ctrl);
 void xhci_ring_ack_events(struct xhci_ctrl *ctrl);
 union xhci_trb *xhci_ring_get_event_trb(struct xhci_ring *ring);
 
-u32 xhci_ring_get_new_dequeue_ptr(struct xhci_ring *ring);
-u32 xhci_ring_get_deq_ptr_for_trb(struct ExecBase *SysBase, dma_addr_t trb_addr);
+/* Both are for the controller, with the cycle state in bit 0. */
+bus_addr_t xhci_ring_get_new_dequeue_ptr(const struct xhci_ctrl *ctrl, struct xhci_ring *ring);
+bus_addr_t xhci_ring_get_deq_ptr_for_trb(const struct xhci_ctrl *ctrl, const union xhci_trb *trb);
 
 u32 xhci_ring_get_max_packet_size(struct xhci_ring *ring);
 void xhci_ring_set_max_packet_size(struct xhci_ring *ring, u32 max_packet_size);
-void xhci_ring_patch_trbs_to_noop(struct ExecBase *SysBase, dma_addr_t *trb_addrs, u32 trb_count, u32 start_index);
+void xhci_ring_patch_trbs_to_noop(struct ExecBase *SysBase, union xhci_trb **trbs, u32 trb_count, u32 start_index);
 
-dma_addr_t xhci_ring_enqueue_command(struct xhci_ring *ring, u64 address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags);
-void xhci_ring_setup_erst(struct xhci_ring *ring, struct xhci_erst *erst, struct xhci_intr_reg *ir_set);
+union xhci_trb *xhci_ring_enqueue_command(struct xhci_ring *ring, bus_addr_t address, u32 slot_id, u8 ep_index, trb_type cmd, u32 trb_flags);
+void xhci_ring_setup_erst(const struct xhci_ctrl *ctrl);
 
 #endif /* __XHCI_RING_H */

@@ -14,7 +14,6 @@
 #include <exec/types.h>
 #include <errors.h>
 #include <iomem.h>
-#include <strutil.h>
 #include <timing.h>
 #include <types.h>
 
@@ -28,14 +27,28 @@
 #include <devices/hcd_api.h>
 #include <libraries/pci_constants.h>
 #include <libraries/openpci.h>
+#include <libraries/pcie.h> /* PRM_DMAOffset, PRM_DMAWindow */
 #include <libraries/pcitags.h>
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
 #include <config.h>
 
+/* The BCM2711's own controller, on the OTG port */
+#define ONBOARD_XHCI_COMPATIBLE "generic-xhci"
+
+/**
+ * unit_init_onboard_xhci() - Find and claim the BCM2711's own controller.
+ * @unit:   the unit; gets the claim and the interrupt
+ * @hccr:   gets the capability registers
+ * @hcor:   gets the operational registers
+ * @window: gets the RAM the controller reaches, and at which addresses
+ *
+ * Return: 0, or -1.  The claim is the caller's to release in either case.
+ */
 static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 								  struct xhci_hccr **hccr,
-								  struct xhci_hcor **hcor)
+								  struct xhci_hcor **hcor,
+								  struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
@@ -45,18 +58,11 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 		return -1;
 	}
 
-	APTR key = DT_OpenSymbol(DeviceTreeBase, (CONST_STRPTR) "xhci"); /* /scb/xhci@7e9c0000; no alias names it */
+	/* Not one that is disabled, or reserved for something else */
+	APTR key = DT_FindCompatible(DeviceTreeBase, NULL, (CONST_STRPTR)ONBOARD_XHCI_COMPATIBLE, DT_STATUS_OKAY);
 	if (key == NULL)
 	{
-		Kprintf("[bcm-xhci] %s: no node labelled xhci\n", __func__);
-		return -1;
-	}
-
-	CONST_STRPTR status = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR) "status"));
-	if (status != NULL && _Stricmp(status, (CONST_STRPTR) "disabled") == 0)
-	{
-		Kprintf("[bcm-xhci] %s: Node %s is disabled\n", __func__, DT_GetKeyName(key));
-		DT_CloseKey(key);
+		Kprintf("[bcm-xhci] %s: no %s that a driver may take\n", __func__, ONBOARD_XHCI_COMPATIBLE);
 		return -1;
 	}
 
@@ -65,44 +71,36 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	if (!hw_claim_take(SysBase, &unit->onboard_claim, DT_GetKeyName(key)))
 	{
 		Kprintf("[bcm-xhci] %s: %s is in use by another driver\n", __func__, DT_GetKeyName(key));
-		DT_CloseKey(key);
 		return -1;
 	}
 
-#ifdef DEBUG
-	CONST_STRPTR compatible = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR) "compatible"));
-#endif
-
-	APTR base = DT_GetBaseAddressVirtual(DeviceTreeBase, key, 0);
-	if (base == NULL)
+	*hccr = (struct xhci_hccr *)DT_GetBaseAddressVirtual(DeviceTreeBase, key, 0);
+	if (*hccr == NULL)
 	{
 		Kprintf("[bcm-xhci] %s: Failed to get base address\n", __func__);
-		DT_CloseKey(key);
 		return -1;
 	}
-
-	Kprintf("[bcm-xhci] %s: compatible: %s\n", __func__, compatible);
 
 	s32 irq = DT_GetInterrupt(DeviceTreeBase, key, 0);
 	if (irq < 0)
 	{
 		Kprintf("[bcm-xhci] %s: Failed to get interrupt number\n", __func__);
-		DT_CloseKey(key);
 		return -1;
 	}
 	unit->irq_line = (u32)irq;
-	Kprintf("[bcm-xhci] %s: IRQ = %lu\n", __func__, (ULONG)unit->irq_line);
 
-	// We're done with the device tree
-	DT_CloseKey(key);
-
-	*hccr = (struct xhci_hccr *)base;
-	Kprintf("[bcm-xhci] %s: init mapped hccr %lx\n", __func__, *hccr);
+	struct dma_mem_ctx ram;
+	dma_mem_init(&ram, SysBase);
+	if (!dma_mem_find_window(&ram, DeviceTreeBase, key, xhci_highest_bus_addr(*hccr), window))
+	{
+		Kprintf("[bcm-xhci] %s: the controller reaches none of the RAM\n", __func__);
+		return -1;
+	}
 
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
-	Kprintf("[bcm-xhci] %s: init hccr %lx and hcor %lx hc_length %lu\n",
-			__func__, *hccr, *hcor, (ULONG)HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
-
+	Kprintf("[bcm-xhci] %s: %s: hccr %lx hcor %lx irq %lu, DMA %08lx..%08lx at offset %08lx_%08lx\n",
+			__func__, DT_GetKeyName(key), *hccr, *hcor, (ULONG)unit->irq_line, window->start, window->end,
+			(ULONG)u64_hi32(window->offset), (ULONG)u64_lo32(window->offset));
 	return 0;
 }
 
@@ -164,10 +162,12 @@ static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ct
 }
 
 /*
- * Map BAR, get register pointers and enable bus mastering
+ * Map BAR, get register pointers, learn which RAM the controller reaches and
+ * enable bus mastering
  */
 static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
-						  struct xhci_hccr **hccr, struct xhci_hcor **hcor)
+						  struct xhci_hccr **hccr, struct xhci_hcor **hcor,
+						  struct dt_dma_window *window)
 {
 	*hccr = (struct xhci_hccr *)pd->base_address[0];
 	if (!*hccr)
@@ -183,6 +183,9 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	KprintfT("[xhci] %s: init hccr %lx and hcor %lx hc_length %lu\n",
 			__func__, *hccr, *hcor, (ULONG)HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
 
+	/* A pcie.library that does not know the tags leaves the window as it is */
+	GetBoardAttrs(pd, PRM_DMAOffset, (ULONG)&window->offset, PRM_DMAWindow, (ULONG)&window->start, TAG_DONE);
+
 	pci_set_master(pd);
 	return 0;
 }
@@ -190,6 +193,7 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 							   struct xhci_hccr **ret_hccr,
 							   struct xhci_hcor **ret_hcor,
+							   struct dt_dma_window *window,
 							   struct XHCIDevice *device)
 {
 	/* Lazily open the PCI library on first PCIe unit access */
@@ -230,7 +234,7 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return ERR_BAD_PARAMETERS;
 	}
 
-	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor);
+	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor, window);
 	if (result != 0)
 	{
 		Kprintf("[xhci] %s: Failed to initialize XHCI PCI device: %ld\n", __func__, result);
@@ -243,7 +247,8 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 }
 
 static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
-							struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+							struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+							const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
@@ -267,7 +272,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	xhci_ctrl->pci_dev = pci_dev;
 	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
 
-	s32 result = xhci_register(xhci_ctrl, hccr, hcor);
+	s32 result = xhci_register(xhci_ctrl, hccr, hcor, window);
 	if (result)
 	{
 		Kprintf("[xhci] %s: xhci_register failed: %ld\n", __func__, result);
@@ -349,13 +354,14 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber, LONG flags)
 	struct xhci_hccr *hccr;
 	struct xhci_hcor *hcor;
 	struct pci_dev *pci_dev = NULL;
+	struct dt_dma_window window = DT_DMA_WINDOW_ALL; /* the RAM the controller reaches */
 	s32 result = (unitNumber == 0)
-		? unit_init_onboard_xhci(unit, &hccr, &hcor)
-		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, unit->device);
+		? unit_init_onboard_xhci(unit, &hccr, &hcor, &window)
+		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, &window, unit->device);
 	if (result != ERR_NO_ERROR)
 		goto err_release;
 
-	result = unit_attach_xhci(unit, pci_dev, hccr, hcor);
+	result = unit_attach_xhci(unit, pci_dev, hccr, hcor, &window);
 	if (result != ERR_NO_ERROR)
 		goto err_release;
 

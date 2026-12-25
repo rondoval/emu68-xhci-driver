@@ -353,47 +353,56 @@ void xhci_ep_set_idle(struct ep_context *ep_ctx)
         xhci_ep_schedule_next(ep_ctx);
 }
 
-void xhci_ep_set_receiving(struct ep_context *ep_ctx, struct USBIORequest *req, dma_addr_t *trb_addrs, u32 timeout_ms, u32 trb_count)
+/**
+ * xhci_ep_td_untracked() - Give up on a TD there is no memory to track.
+ * @ep_ctx: the endpoint; it has failed, for the TD's TRBs are on its ring
+ * @trbs: the TD's TRB list; freed
+ * @trb_count: its entries
+ */
+static void xhci_ep_td_untracked(struct ep_context *ep_ctx, union xhci_trb **trbs, u32 trb_count)
 {
     struct ExecBase *SysBase = ep_ctx->sysBase;
-    if (!trb_addrs || trb_count == 0)
-    {
-        Kprintf("Invalid TRB list for EP %lu\n", (ULONG)ep_ctx->ep_index);
-        xhci_ep_set_failed(ep_ctx);
-        return;
-    }
+    struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
 
-    BOOL result = xhci_td_add(ep_ctx->active_tds,
-                              req,
-                              timeout_ms,
-                              trb_addrs,
-                              trb_count);
-    if (!result)
+    Kprintf("Failed to add TD to active list\n");
+    if (trb_count <= XHCI_TD_SMALL_TRBS)
+        slab_free(&ctrl->trb_addr_slab, trbs);
+    else
+        pool_free(ctrl->metaPool, trbs);
+    xhci_ep_set_failed(ep_ctx);
+}
+
+/**
+ * xhci_ep_set_receiving() - Track the TD just written for a request.
+ * @ep_ctx: the endpoint
+ * @req: the request
+ * @trbs: each TRB written; taken over
+ * @timeout_ms: how long the TD may take, 0 for any time
+ * @trb_count: entries of @trbs, at least one
+ *
+ * Return: FALSE when no memory is left: the endpoint has failed, and @req, with
+ * its mapping, is still the caller's.
+ */
+BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct USBIORequest *req, union xhci_trb **trbs, u32 timeout_ms, u32 trb_count)
+{
+    if (!xhci_td_add(ep_ctx->active_tds, req, timeout_ms, trbs, trb_count))
     {
-        Kprintf("Failed to add TD to active list\n");
-        pool_free(ep_ctx->udev->controller->metaPool, trb_addrs);
-        xhci_ep_set_failed(ep_ctx);
-        return;
+        xhci_ep_td_untracked(ep_ctx, trbs, trb_count);
+        return FALSE;
     }
 
     xhci_ep_transition(ep_ctx, USB_DEV_EP_STATE_RECEIVING);
+    return TRUE;
 }
 
 /* RT ISO submission: the TD owns the mapped span; the endpoint stays in
- * RT_ISO_RUNNING. */
+ * RT_ISO_RUNNING.  FALSE as of xhci_ep_set_receiving(). */
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              u16 frame, u16 dir, BOOL staging, dma_addr_t *trb_addrs, u32 trb_count)
+                              u16 frame, u16 dir, BOOL staging, union xhci_trb **trbs, u32 trb_count)
 {
-    struct ExecBase *SysBase = ep_ctx->sysBase;
-    if (!xhci_td_add_rt(ep_ctx->active_tds, span, frame, dir, staging, trb_addrs, trb_count))
+    if (!xhci_td_add_rt(ep_ctx->active_tds, span, frame, dir, staging, trbs, trb_count))
     {
-        Kprintf("Failed to add RT TD to active list\n");
-        struct xhci_ctrl *ctrl = ep_ctx->udev->controller;
-        if (trb_count <= XHCI_TD_SMALL_TRBS)
-            slab_free(&ctrl->trb_addr_slab, trb_addrs);
-        else
-            pool_free(ctrl->metaPool, trb_addrs);
-        xhci_ep_set_failed(ep_ctx);
+        xhci_ep_td_untracked(ep_ctx, trbs, trb_count);
         return FALSE;
     }
 
@@ -629,10 +638,10 @@ void xhci_ep_drop_failed(struct ep_context *ep_ctx)
     if (xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_HALTED)
         xhci_reset_ep(udev, ep_index);
     else
-        xhci_set_deq_pointer(udev, ep_index, xhci_ring_get_new_dequeue_ptr(ep_ctx->ring));
+        xhci_set_deq_pointer(udev, ep_index, xhci_ring_get_new_dequeue_ptr(udev->controller, ep_ctx->ring));
 }
 
-void xhci_ep_process_stop(struct ep_context *ep_ctx, dma_addr_t *deq_ptr)
+void xhci_ep_process_stop(struct ep_context *ep_ctx, bus_addr_t *deq_ptr)
 {
     if (!ep_ctx || !deq_ptr)
         return;
@@ -642,12 +651,12 @@ void xhci_ep_process_stop(struct ep_context *ep_ctx, dma_addr_t *deq_ptr)
     if (!xhci_ep_has_stop_abort_requests(ep_ctx) && !ep_ctx->stop_process_timeouts)
         return;
 
-    dma_addr_t stopped_deq_ptr = (dma_addr_t)xhci_get_endpoint_deq_ptr(ep_ctx->udev, ep_ctx->ep_index);
+    const bus_addr_t stopped_deq_ptr = xhci_get_endpoint_deq_ptr(ep_ctx->udev, ep_ctx->ep_index);
 
     xhci_td_patch_recovery(ep_ctx->active_tds,
                            ep_ctx->ring,
                            &ep_ctx->stop_abort_reqs,
-                           stopped_deq_ptr,
+                           xhci_ram_ptr(ep_ctx->udev->controller, stopped_deq_ptr & ~(bus_addr_t)EP_CTX_CYCLE_MASK),
                            deq_ptr);
 
     xhci_ep_clear_stop_processing(ep_ctx);
@@ -678,7 +687,7 @@ struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx)
     return ep_ctx->ring;
 }
 
-BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
+BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred)
 {
@@ -687,7 +696,7 @@ BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
     if (!ep_ctx->active_tds)
         return FALSE;
 
-    return xhci_td_complete_by_trb(ep_ctx->active_tds, trb_addr, residue, short_packet,
+    return xhci_td_complete_by_trb(ep_ctx->active_tds, trb, residue, short_packet,
                                    out, deferred);
 }
 

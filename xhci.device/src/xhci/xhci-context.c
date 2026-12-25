@@ -167,7 +167,7 @@ u32 xhci_get_hardware_slot_state(struct usb_device *udev)
     return GET_SLOT_STATE(le32(slot_ctx->dev_state));
 }
 
-u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
+bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ep_ctx *ep_ctx = xhci_get_ep_ctx(udev->controller, udev->out_ctx, ep_index);
@@ -464,7 +464,7 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
 
     struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, 0);
     struct xhci_ring *ring = xhci_ep_get_ring(ep_ctx);
-    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(ring));
+    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(udev->controller, ring));
 
     /*
      * xHCI spec 6.2.3:
@@ -514,7 +514,7 @@ void xhci_setup_default_virt_dev(struct usb_device *udev)
     ep0_ctx->ep_info = 0;
     ep0_ctx->ep_info2 = le32(EP_TYPE(CTRL_EP) | MAX_PACKET(max_packet_size) |
                              MAX_BURST(0) | ERROR_COUNT(3));
-    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(ring));
+    ep0_ctx->deq = le64(xhci_ring_get_new_dequeue_ptr(udev->controller, ring));
     ep0_ctx->tx_info = le32(EP_AVG_TRB_LENGTH(8));
     xhci_flush_cache(ep0_ctx, sizeof(struct xhci_ep_ctx), 0);
 
@@ -733,7 +733,7 @@ static s8 xhci_init_ep_contexts_if(struct usb_device *udev, struct usb_interface
 
         struct ep_context *ep_context = xhci_ep_get_context_for_index(udev, ep_index);
         struct xhci_ring *ring = xhci_ep_get_ring(ep_context);
-        ep_ctx[ep_index]->deq = le64(xhci_ring_get_new_dequeue_ptr(ring));
+        ep_ctx[ep_index]->deq = le64(xhci_ring_get_new_dequeue_ptr(udev->controller, ring));
 
         xhci_ep_set_rt_interval(ep_context, interval);
 
@@ -1501,7 +1501,7 @@ void xhci_dump_ep_ctx(const char *tag, struct usb_device *udev, u8 ep_index)
 
     u32 ep_info = le32(ep_ctx->ep_info);
     u32 ep_info2 = le32(ep_ctx->ep_info2);
-    u64 deq = le64(ep_ctx->deq);
+    bus_addr_t deq = le64(ep_ctx->deq);
     u32 tx_info = le32(ep_ctx->tx_info);
 
     u32 state = ep_info & EP_STATE_MASK;

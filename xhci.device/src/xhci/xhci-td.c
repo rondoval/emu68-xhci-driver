@@ -49,12 +49,12 @@ struct xhci_td
             BOOL staging; /* IN buffer from the endpoint's staging slab */
         } rt;
     } u;
-    dma_addr_t completion_trb; /* TRB address we expect a completion for */
-    u32 length;                /* total length for completion accounting */
-    BOOL deadline_active;      /* true if deadline_us is valid */
-    u32 deadline_us;           /* absolute deadline in usec, 0 means no timeout */
-    u32 trb_count;             /* number of TRBs consumed by this TD */
-    dma_addr_t *trb_addrs;     /* DMA addresses for every TRB in this TD */
+    const union xhci_trb *completion_trb; /* TRB we expect a completion for */
+    u32 length;                           /* total length for completion accounting */
+    BOOL deadline_active;                 /* true if deadline_us is valid */
+    u32 deadline_us;                      /* absolute deadline in usec, 0 means no timeout */
+    u32 trb_count;                        /* number of TRBs consumed by this TD */
+    union xhci_trb **trbs;                /* every TRB in this TD */
 
     /* Mid-TD short packet: exact transferred length recorded at the short
      * event; the TD completes on its final-TRB event with this value. */
@@ -163,7 +163,7 @@ u32 xhci_td_get_queued_td_count(TransferDescriptorList *td_list)
 }
 
 static struct xhci_td *td_alloc_common(TransferDescriptorList *td_list,
-                                       dma_addr_t *trb_addresses, u32 trb_count)
+                                       union xhci_trb **trbs, u32 trb_count)
 {
     struct xhci_td *td = slab_zalloc(&td_list->ctrl->td_slab);
     if (!td)
@@ -173,8 +173,8 @@ static struct xhci_td *td_alloc_common(TransferDescriptorList *td_list,
     }
 
     td->trb_count = trb_count;
-    td->trb_addrs = trb_addresses;
-    td->completion_trb = trb_addresses[trb_count - 1];
+    td->trbs = trbs;
+    td->completion_trb = trbs[trb_count - 1];
     return td;
 }
 
@@ -189,13 +189,13 @@ static void td_append(TransferDescriptorList *td_list, struct xhci_td *td)
 BOOL xhci_td_add(TransferDescriptorList *td_list,
                  struct USBIORequest *io_req,
                  u32 timeout_ms,
-                 dma_addr_t *trb_addresses,
+                 union xhci_trb **trbs,
                  u32 trb_count)
 {
     if (!td_list)
         return FALSE;
 
-    struct xhci_td *td = td_alloc_common(td_list, trb_addresses, trb_count);
+    struct xhci_td *td = td_alloc_common(td_list, trbs, trb_count);
     if (!td)
         return FALSE;
 
@@ -213,13 +213,13 @@ BOOL xhci_td_add(TransferDescriptorList *td_list,
 BOOL xhci_td_add_rt(TransferDescriptorList *td_list,
                     const struct xhci_dma_span *span,
                     u16 frame, u16 dir, BOOL staging,
-                    dma_addr_t *trb_addresses,
+                    union xhci_trb **trbs,
                     u32 trb_count)
 {
     if (!td_list)
         return FALSE;
 
-    struct xhci_td *td = td_alloc_common(td_list, trb_addresses, trb_count);
+    struct xhci_td *td = td_alloc_common(td_list, trbs, trb_count);
     if (!td)
         return FALSE;
 
@@ -247,13 +247,13 @@ static u32 td_sum_trb_lengths(struct xhci_td *td, u32 idx)
 
     for (u32 i = first; i < idx; ++i)
     {
-        const struct xhci_generic_trb *trb = (const struct xhci_generic_trb *)(uintptr_t)td->trb_addrs[i];
+        const struct xhci_generic_trb *trb = &td->trbs[i]->generic;
         sum += TRB_LEN(le32(trb->field[2]));
     }
     return sum;
 }
 
-static struct xhci_td *find_td_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_addr)
+static struct xhci_td *find_td_by_trb(TransferDescriptorList *td_list, const union xhci_trb *trb)
 {
     if (!td_list)
         return NULL;
@@ -262,14 +262,14 @@ static struct xhci_td *find_td_by_trb(TransferDescriptorList *td_list, dma_addr_
     while (n && n->mln_Succ)
     {
         struct xhci_td *td = (struct xhci_td *)n;
-        if (td->completion_trb == trb_addr)
+        if (td->completion_trb == trb)
             return td;
 
-        if (td->trb_addrs)
+        if (td->trbs)
         {
             for (u32 i = 0; i < td->trb_count; i++)
             {
-                if (td->trb_addrs[i] == trb_addr)
+                if (td->trbs[i] == trb)
                     return td;
             }
         }
@@ -296,13 +296,13 @@ static void xhci_td_decrease_queued(TransferDescriptorList *td_list, struct xhci
 static void xhci_td_free(TransferDescriptorList *td_list, struct xhci_td *td)
 {
     struct ExecBase *SysBase = td_list->sysBase;
-    if (td->trb_addrs)
+    if (td->trbs)
     {
         if (td->trb_count <= XHCI_TD_SMALL_TRBS)
-            slab_free(&td_list->ctrl->trb_addr_slab, td->trb_addrs);
+            slab_free(&td_list->ctrl->trb_addr_slab, td->trbs);
         else
-            pool_free(td_list->ctrl->metaPool, td->trb_addrs);
-        td->trb_addrs = NULL;
+            pool_free(td_list->ctrl->metaPool, td->trbs);
+        td->trbs = NULL;
     }
 
     slab_free(&td_list->ctrl->td_slab, td);
@@ -330,11 +330,11 @@ static inline BOOL td_is_expired_at(struct xhci_td *td, u32 now)
     return td && td->deadline_active && (int32_t)(now - td->deadline_us) >= 0;
 }
 
-static s32 td_find_trb_index(struct xhci_td *td, dma_addr_t trb_addr)
+static s32 td_find_trb_index(struct xhci_td *td, const union xhci_trb *trb)
 {
     for (u32 index = 0; index < td->trb_count; ++index)
     {
-        if (td->trb_addrs[index] == trb_addr)
+        if (td->trbs[index] == trb)
             return (s32)index;
     }
 
@@ -407,24 +407,23 @@ static void td_resolve_recovery_deq_ptr(TransferDescriptorList *td_list,
                                         struct xhci_ring *ring,
                                         IOReqList *abort_reqs,
                                         u32 now_us,
-                                        dma_addr_t stopped_deq_ptr,
-                                        dma_addr_t *resolved_deq_ptr)
+                                        const union xhci_trb *stopped_trb,
+                                        bus_addr_t *resolved_deq_ptr)
 {
-    const dma_addr_t stopped_trb_addr = stopped_deq_ptr & ~(dma_addr_t)EP_CTX_CYCLE_MASK;
     *resolved_deq_ptr = 0;
 
     /* Locate the TD the hardware stopped in. */
     struct MinNode *node = td_list->list.mlh_Head;
     while (node && node->mln_Succ)
     {
-        if (td_find_trb_index((struct xhci_td *)node, stopped_trb_addr) >= 0)
+        if (td_find_trb_index((struct xhci_td *)node, stopped_trb) >= 0)
             break;
         node = node->mln_Succ;
     }
 
     if (!node || !node->mln_Succ)
     {
-        Kprintf("Stopped TRB address %lx not found in any TD\n", (ULONG)stopped_trb_addr);
+        Kprintf("Stopped TRB %lx not found in any TD\n", (ULONG)stopped_trb);
         return;
     }
 
@@ -440,21 +439,21 @@ static void td_resolve_recovery_deq_ptr(TransferDescriptorList *td_list,
         if (td_is_recovery_abort(td, abort_reqs, now_us))
             continue;
 
-        dma_addr_t entry_trb = (td_find_trb_index(td, stopped_trb_addr) >= 0)
-                                   ? stopped_trb_addr
-                                   : td->trb_addrs[0];
-        *resolved_deq_ptr = xhci_ring_get_deq_ptr_for_trb(td_list->sysBase, entry_trb);
+        const union xhci_trb *entry_trb = (td_find_trb_index(td, stopped_trb) >= 0)
+                                              ? stopped_trb
+                                              : td->trbs[0];
+        *resolved_deq_ptr = xhci_ring_get_deq_ptr_for_trb(td_list->ctrl, entry_trb);
         return;
     }
 
     /* Everything from the stop point onward is being aborted: re-arm past it. */
-    *resolved_deq_ptr = xhci_ring_get_new_dequeue_ptr(ring);
+    *resolved_deq_ptr = xhci_ring_get_new_dequeue_ptr(td_list->ctrl, ring);
 }
 
 static void td_abort_recovery_requests(TransferDescriptorList *td_list,
                                        IOReqList *abort_reqs,
                                        u32 now_us,
-                                       dma_addr_t stopped_trb_addr)
+                                       const union xhci_trb *stopped_trb)
 {
     struct ExecBase *SysBase = td_list->sysBase;
     struct MinNode *node = td_list->list.mlh_Head;
@@ -473,11 +472,11 @@ static void td_abort_recovery_requests(TransferDescriptorList *td_list,
              * discarding it (the in-progress TRB counts as untransferred -
              * conservative lower bound). */
             u32 actual = 0;
-            s32 stopped_idx = td_find_trb_index(td, stopped_trb_addr);
+            s32 stopped_idx = td_find_trb_index(td, stopped_trb);
             if (stopped_idx > 0)
                 actual = td_sum_trb_lengths(td, (u32)stopped_idx);
 
-            xhci_ring_patch_trbs_to_noop(td_list->sysBase, td->trb_addrs, td->trb_count, 0);
+            xhci_ring_patch_trbs_to_noop(td_list->sysBase, td->trbs, td->trb_count, 0);
 
             RemoveMinNode((struct MinNode *)td);
             xhci_td_decrease_queued(td_list, td);
@@ -496,23 +495,22 @@ static void td_abort_recovery_requests(TransferDescriptorList *td_list,
 void xhci_td_patch_recovery(TransferDescriptorList *td_list,
                             struct xhci_ring *ring,
                             IOReqList *abort_reqs,
-                            dma_addr_t stopped_deq_ptr,
-                            dma_addr_t *new_deq_ptr)
+                            const union xhci_trb *stopped_trb,
+                            bus_addr_t *new_deq_ptr)
 {
-    if (!td_list || !ring || !new_deq_ptr || !stopped_deq_ptr)
+    if (!td_list || !ring || !new_deq_ptr || !stopped_trb)
         return;
 
     u32 now_us = get_time(&td_list->ctrl->clock);
 
     td_resolve_recovery_deq_ptr(td_list, ring,
                                 abort_reqs, now_us,
-                                stopped_deq_ptr, new_deq_ptr);
-    td_abort_recovery_requests(td_list, abort_reqs, now_us,
-                               stopped_deq_ptr & ~(dma_addr_t)EP_CTX_CYCLE_MASK);
+                                stopped_trb, new_deq_ptr);
+    td_abort_recovery_requests(td_list, abort_reqs, now_us, stopped_trb);
 }
 
 /*
- * Complete - or defer - the TD containing trb_addr for a transfer event.
+ * Complete - or defer - the TD containing trb for a transfer event.
  *
  * A short packet on a non-final TRB records the exact transferred length
  * (bytes in the preceding data TRBs plus the short TRB's consumed bytes) and
@@ -523,7 +521,7 @@ void xhci_td_patch_recovery(TransferDescriptorList *td_list,
  * On consumption out->act_len is the exact transferred byte count; the per-TRB
  * event residue is only trusted when no mid-TD short was seen.
  */
-BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_addr,
+BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred)
 {
@@ -533,7 +531,7 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_add
     if (!td_list)
         return FALSE;
 
-    struct xhci_td *td = find_td_by_trb(td_list, trb_addr);
+    struct xhci_td *td = find_td_by_trb(td_list, trb);
     if (!td)
         return FALSE;
 
@@ -565,12 +563,11 @@ BOOL xhci_td_complete_by_trb(TransferDescriptorList *td_list, dma_addr_t trb_add
     }
     out->passed = FALSE;
 
-    s32 idx = td_find_trb_index(td, trb_addr); /* >= 0: find_td_by_trb matched */
+    s32 idx = td_find_trb_index(td, trb); /* >= 0: find_td_by_trb matched */
 
     if (short_packet && (u32)idx + 1 < td->trb_count)
     {
-        const struct xhci_generic_trb *trb = (const struct xhci_generic_trb *)(uintptr_t)trb_addr;
-        u32 trb_len = TRB_LEN(le32(trb->field[2]));
+        u32 trb_len = TRB_LEN(le32(trb->generic.field[2]));
         td->short_act_len = td_sum_trb_lengths(td, (u32)idx) +
                             ((trb_len > residue) ? trb_len - residue : 0);
         td->short_seen = TRUE;
