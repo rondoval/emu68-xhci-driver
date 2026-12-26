@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """How a unit finds its controller and the RAM that reaches (UnitOpen() under vamos): the BCM2711's own from the
 device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract.md, 5.2 and 8.1), one on
-PCIe through a fake pcie.library."""
+PCIe through a fake pcie.library, the RP1's two in a Pi 5 through the calls of devicetree.resource 2.0 and a fake
+interrupt.library."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -26,8 +27,8 @@ def steps(logic_program, tree_blobs):
     blobs = tree_blobs(*BOARDS, *(path.stem for path in OWN.glob("*.dts")), own=OWN)
     program = logic_program("LogicOpen")
 
-    def run(tree: str, *given: str) -> list[dict[str, str]]:
-        _, *found = program.run(f"tree=TREES:{tree}.dtb", *given, volumes={"TREES": blobs}).steps()
+    def run(tree: str, *given: str, version: int = 2) -> list[dict[str, str]]:
+        _, _, *found = program.run(f"resource={version}", f"tree=TREES:{tree}.dtb", *given, volumes={"TREES": blobs}).steps()
         assert len(found) == len(given)
         return found
 
@@ -69,7 +70,7 @@ def test_the_dma_window_of_the_board_s_controller(steps, tree, expected, reached
     assert (step["error"], offset(step), window(step)) == ("0", expected, reached)
 
 
-@pytest.mark.parametrize("tree", ["disabled", "reserved", "no-reach", "no-interrupt", "pi3-guest", "pi5", "pi5-guest"])
+@pytest.mark.parametrize("tree", ["disabled", "reserved", "no-reach", "no-interrupt", "pi3-guest"])
 def test_a_controller_the_driver_may_not_or_cannot_use(steps, tree):
     (step,) = steps(tree, "open=0")
     assert_refused(step)
@@ -135,4 +136,76 @@ def test_a_failed_start_gives_the_board_back(steps):
 
 def test_the_second_board_does_not_exist(steps):
     (step,) = steps("cm4-guest", "open=2")
+    assert_refused(step)
+
+
+# ---- The Pi 5's, in its RP1 ----
+
+PI5_RAM = (0x01000000, 0x78000000)
+RP1_OFFSET = 0x10_00000000
+EDGE = "1"          # INTF_EDGE
+
+
+@pytest.mark.parametrize("tree", ["pi5-guest", "pi5-dma-order", "pi5-usb-order"])
+@pytest.mark.parametrize("unit, registers, line", [(0, 0xF3200000, 31), (1, 0xF3300000, 36)])
+def test_the_pi_5_s_controllers(steps, tree, unit, registers, line):
+    """In the order of their registers, whichever the resource finds first. The RP1 has the RAM at two offsets."""
+    (step,) = steps(tree, f"open={unit}")
+    assert (step["error"], step["claimed"]) == ("0", f"bcm2712-xhci-{unit}")
+    assert (step["interrupt"], step["flags"]) == (str(1000 + line), EDGE)
+    assert (int(step["registers"], 16), int(step["operational"], 16)) == (registers, registers + CAPLENGTH)
+    assert (offset(step), window(step)) == (RP1_OFFSET, PI5_RAM)
+
+
+@pytest.mark.parametrize("unit, registers, node", [(0, 0xF3200000, "usb@200000"), (1, 0xF3300000, "usb@300000")])
+def test_a_pi_5_controller_s_usb_core_is_set_up_before_it_starts(steps, unit, registers, node):
+    """As its own node asks. The one on PCIe is no such core."""
+    (step,) = steps("pi5-guest", f"open={unit}")
+    assert (int(step["core"], 16), step["core_node"]) == (registers, node)
+    (step,) = steps("pi5-guest", "open=2")
+    assert (int(step["core"], 16), step["core_node"]) == (0, "")
+
+
+def test_a_pi_5_controller_with_32_address_bits(steps):
+    """The higher addresses are out of its reach, the RAM's own are not."""
+    _, step = steps("pi5-guest", "narrow", "open=0")
+    assert (step["error"], offset(step), window(step)) == ("0", 0, PI5_RAM)
+
+
+def test_the_pi_5_s_pcie_controllers_follow(steps):
+    (step,) = steps("pi5-guest", "open=2")
+    assert (step["error"], step["owned"]) == ("0", "yes")
+
+
+def test_a_controller_that_is_not_for_drivers_has_no_unit(steps):
+    (step,) = steps("pi5-one-usb", "open=0")
+    assert (step["error"], int(step["registers"], 16)) == ("0", 0xF3300000)
+    (step,) = steps("pi5-one-usb", "open=1")
+    assert (step["error"], step["owned"]) == ("0", "yes")
+
+
+def test_an_emu68_without_interrupt_library(steps):
+    _, refused, _, opened = steps("pi5-guest", "interrupts=0", "open=0", "interrupts=1", "open=0")
+    assert_refused(refused)
+    assert opened["error"] == "0"
+
+
+def test_a_failed_start_gives_the_pi_5_s_controller_back(steps):
+    _, failed, _, opened, closed = steps("pi5-guest", "failing=1", "open=1", "failing=0", "open=1", "close")
+    assert_refused(failed)
+    assert opened["error"] == "0"
+    assert (closed["running"], closed["claimed"]) == ("0", "")
+
+
+@pytest.mark.parametrize("tree", ["pi5-no-dma", "pi5-no-line", "pi5-other-line"])
+def test_a_pi_5_controller_without_ram_or_interrupt(steps, tree):
+    """None of the RAM in reach, no interrupt in the tree, or one that interrupt.library refuses."""
+    (step,) = steps(tree, "open=0")
+    assert_refused(step)
+
+
+@pytest.mark.parametrize("tree, version", [("pi5", 2), ("pi5-guest", 1)])
+def test_an_older_emu68_on_a_pi_5(steps, tree, version):
+    """No 68k addresses in the tree, or a resource without the calls: no unit of the RP1's."""
+    (step,) = steps(tree, "open=0", version=version)
     assert_refused(step)

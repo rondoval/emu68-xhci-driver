@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * open.c - LogicOpen: how a unit finds its controller and the RAM that reaches
- * (UnitOpen() of unit.c), on a device tree and against a fake pcie.library.
+ * (UnitOpen() of unit.c, and rp1.c), on a device tree and against a fake
+ * pcie.library and interrupt.library.
  *
  * Steps. The first ones set something up, which stays:
  *   tree=<file>          the device tree
@@ -14,12 +15,14 @@
  *   vendor=<id>          its PCI IDs; 0xffff when it does not answer
  *   claim|unclaim        another driver takes the controller on the board, or gives it back
  *   failing=<0|1>        whether xhci_register() fails
+ *   resource=<version>   the version of devicetree.resource, 2 without it; before tree=
+ *   interrupts=<0|1>     whether there is an interrupt.library
  * And the unit's:
  *   open=<unit>, close
  *
  * Exec's list has the two blocks of Fast RAM a CM4 has, with no memory behind
- * them. Nothing is behind the controllers' registers either: unit.c reads them
- * through read_register().
+ * them. Nothing is behind the controllers' registers either: the driver reads
+ * them through read_register().
  */
 
 #include <iomem.h>
@@ -30,9 +33,11 @@ static ULONG read_register(const volatile void *address);
 #define mmio_read32(address) read_register(address)
 
 #include <xhci.device/src/unit.c>
+#include <xhci.device/src/rp1.c>
 
 #include <exec/memory.h>
 #include <exec/semaphores.h>
+#include <strutil.h>
 
 #include <emu68test/kv.h>
 #include <emu68test/logic.h>
@@ -42,6 +47,10 @@ static ULONG read_register(const volatile void *address);
 #define HCCPARAMS1 0x10u
 #define CAPLENGTH 0x20u
 #define PCIE_SLOTS 60u /* more functions than pcie.library has */
+#define INTERRUPT_SLOTS 50u /* more functions than interrupt.library has */
+#define RP1_NUMBER 1000u    /* the fake library's number of an RP1's line 0 */
+#define RP1_NODE "rp1"
+#define RP1_CELLS 2u /* <line type> */
 #define RAM_BLOCKS 2u
 #define TAG_COUNT 2u /* PRM_DMAOffset and PRM_DMAWindow */
 #define ONBOARD_NAME "xhci@7e9c0000"
@@ -52,6 +61,11 @@ enum PcieLvo : LONG
     LVO_PCI_SET_MASTER = -0x90,
     LVO_GET_BOARD_ATTRS = -0xd2,
     LVO_SET_BOARD_ATTRS = -0xd8,
+};
+
+enum InterruptLvo : LONG
+{
+    LVO_RESOLVE_INTERRUPT = -198,
 };
 
 /* The driver, the board, the library's side of it, and what the driver did. */
@@ -67,6 +81,8 @@ static struct
     ULONG tags;            /* how many of the tags it knows */
     BOOL taken;            /* another driver owns the board */
     BOOL failing;          /* xhci_register() fails */
+    BOOL interrupts;       /* there is an interrupt.library */
+    struct Library *interruptBase;
     ULONG owner;           /* PRM_BoardOwner as last set */
     ULONG masters;         /* pci_set_master() calls in this step */
     s32 error;             /* what UnitOpen() returned */
@@ -74,6 +90,8 @@ static struct
     ULONG registers;       /* what xhci_register() was given, its last call */
     ULONG operational;
     struct dt_dma_window given;
+    ULONG core;            /* the USB core whose settings were made before xhci_register() */
+    const char *coreNode;  /* and the node they came from, "" for none */
 } test;
 
 /**
@@ -142,6 +160,18 @@ s32 xhci_open_pcie_library(struct XHCIDevice *device)
 }
 
 /**
+ * xhci_open_interrupt_library() - Open interrupt.library, if there is one.
+ * @device: the driver.
+ *
+ * Return: 0, or -1.
+ */
+s32 xhci_open_interrupt_library(struct XHCIDevice *device)
+{
+    device->interruptBase = test.interrupts ? test.interruptBase : NULL;
+    return device->interruptBase != NULL ? 0 : -1;
+}
+
+/**
  * UnitTaskStart() - No unit task.
  * @unit: unused.
  *
@@ -181,6 +211,20 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 void xhci_int_shutdown(struct XHCIUnit *unit)
 {
     (void)unit;
+}
+
+/**
+ * dwc3_apply_settings() - Note which core is set up; after xhci_register() it is too late.
+ * @DeviceTreeBase: the resource.
+ * @node: the core's node.
+ * @regs: its registers.
+ */
+void dwc3_apply_settings(APTR DeviceTreeBase, APTR node, UBYTE *regs)
+{
+    if (test.registers != 0)
+        return;
+    test.core = (ULONG)regs;
+    test.coreNode = (const char *)DT_GetKeyName(node);
 }
 
 /* ---- pcie.library ---- */
@@ -251,6 +295,30 @@ static BOOL stub_set_attributes(struct pci_dev *board asm("a0"), struct TagItem 
         return FALSE;
     test.owner = tags->ti_Data;
     return TRUE;
+}
+
+/* ---- interrupt.library ---- */
+
+/**
+ * stub_resolve_interrupt() - ResolveInterrupt(): the lines of an RP1, and no other controller's.
+ * @controller: the controller's node.
+ * @specifier: <line type>.
+ * @cells: how many there are.
+ * @route: receives the number and the flags.
+ *
+ * Return: INTERR_OK, or INTERR_NO_CONTROLLER.
+ */
+static LONG stub_resolve_interrupt(APTR controller asm("a0"), CONST ULONG *specifier asm("a1"), ULONG cells asm("d0"),
+                                   struct InterruptRoute *route asm("a2"))
+{
+    struct ExecBase *SysBase = logic_exec();
+    APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+
+    if (cells != RP1_CELLS || strcmp((const char *)DT_GetKeyName(controller), RP1_NODE) != 0)
+        return INTERR_NO_CONTROLLER;
+    route->ir_Number = RP1_NUMBER + specifier[0];
+    route->ir_Flags = specifier[1] == 1 ? INTF_EDGE : 0; /* 1: a rising edge */
+    return INTERR_OK;
 }
 
 /* ---- Steps ---- */
@@ -456,6 +524,41 @@ static BOOL step_failing(void *context, const char *prefix, const char *operands
 }
 
 /**
+ * step_resource() - The version of devicetree.resource.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the version.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_resource(void *context, const char *prefix, const char *operands)
+{
+    ULONG version;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &version, 1))
+        return FALSE;
+    logic_devicetree_version((UWORD)version);
+    return TRUE;
+}
+
+/**
+ * step_interrupts() - There is an interrupt.library, or not.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: 0 or 1.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_interrupts(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    return read_flag(operands, &test.interrupts);
+}
+
+/**
  * step_open() - Open a unit.
  * @context: unused.
  * @prefix: unused.
@@ -474,7 +577,10 @@ static BOOL step_open(void *context, const char *prefix, const char *operands)
     test.registers = 0;
     test.operational = 0;
     test.given = (struct dt_dma_window){0};
+    test.core = 0;
+    test.coreNode = "";
     test.unit.irq_line = 0;
+    test.unit.irq_flags = 0;
     test.masters = 0;
     test.error = UnitOpen(&test.unit, (LONG)number, 0);
     if (test.error != ERR_NO_ERROR)
@@ -532,7 +638,10 @@ static void print_state(const void *context, const char *prefix)
     print_hex(prefix, ".offset_low", u64_lo32(test.given.offset));
     print_hex(prefix, ".start", test.given.start);
     print_hex(prefix, ".end", test.given.end);
+    print_hex(prefix, ".core", test.core);
+    logic_print_text(prefix, ".core_node", test.coreNode);
     logic_print_number(prefix, ".interrupt", test.unit.irq_line);
+    logic_print_number(prefix, ".flags", test.unit.irq_flags);
     logic_print_number(prefix, ".masters", test.masters);
     logic_print_number(prefix, ".running", test.running);
     logic_print_flag(prefix, ".owned", test.owner == (ULONG)&test.device.device.dd_Library.lib_Node);
@@ -546,7 +655,12 @@ static const struct FakeFunction functions[] = {
     {LVO_SET_BOARD_ATTRS, (APTR)stub_set_attributes},
 };
 
+static const struct FakeFunction interruptFunctions[] = {
+    {LVO_RESOLVE_INTERRUPT, (APTR)stub_resolve_interrupt},
+};
+
 static const struct LogicStep steps[] = {
+    {"resource", step_resource},
     {"tree", step_tree},
     {"narrow", step_narrow},
     {"offset", step_offset},
@@ -558,6 +672,7 @@ static const struct LogicStep steps[] = {
     {"claim", step_claim},
     {"unclaim", step_unclaim},
     {"failing", step_failing},
+    {"interrupts", step_interrupts},
     {"open", step_open},
     {"close", step_close},
 };
@@ -592,12 +707,16 @@ int main(int argc, char **argv)
     add_ram();
     test.tags = TAG_COUNT;
     test.window[1] = ~0u;
+    test.coreNode = "";
     test.board.vendor = 1;
     test.board.device = 1;
     test.board.base_address[0] = TEST_BAR0;
     test.device.sysBase = logic_exec();
     test.device.pcieBase = fake_library_create("pcie.library", PCIE_SLOTS, sizeof(struct Library), NULL, functions,
                                                LOGIC_COUNT_OF(functions));
+    test.interrupts = TRUE;
+    test.interruptBase = fake_library_create(INTERRUPTNAME, INTERRUPT_SLOTS, sizeof(struct Library), NULL,
+                                             interruptFunctions, LOGIC_COUNT_OF(interruptFunctions));
     test.unit.device = &test.device;
     test.unit.sysBase = logic_exec();
     return logic_main(&program, NULL, argc, argv);

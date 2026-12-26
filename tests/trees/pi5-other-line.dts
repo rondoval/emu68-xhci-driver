@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * pi5-other-line.dts - no board: the Pi 5 with "guest-ranges", where the first USB controller's interrupt goes to
+ * the GIC, which the test's interrupt.library does not serve.
+ */
+/include/ "pi5-guest.dts"
+
+/ {
+	axi {
+		pcie@1000120000 {       /* #address-cells = <3>, #size-cells = <2> */
+			rp1 {   /* #address-cells = <2>, #size-cells = <2> */
+				usb@200000 {
+					interrupt-parent = <&{/soc@107c000000/interrupt-controller@7fff9000}>;
+					interrupts = <0 100 4>;         /* SPI 100, active high */
+				};
+			};
+		};
+	};
+};
