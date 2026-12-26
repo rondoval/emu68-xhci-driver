@@ -57,8 +57,9 @@ controllers of the Raspberry Pi 4B, CM4 and Pi 5, for use with PiStorm32-lite an
 - [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B, CM4 or Pi 5.
 - On a Pi 4B or CM4: Emu68 1.1.0-beta.1 or later. It carries `gic400.library`, which the driver
   needs, and maps the PCIe BAR window into the lower 4 GB.
-- On a Pi 5: an Emu68 for the Pi 5 that hands the USB controllers over to AmigaOS (it has a
-  `bcm2712-xhci` node under `/emu68` in the device tree).
+- On a Pi 5: an Emu68 for the Pi 5 with `devicetree.resource` 2.0 and `interrupt.library` 2.0
+  (`Version devicetree.resource`, `Version interrupt.library`). The Pi 5 betas up to 0.2.7 have
+  neither.
 - `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library), part of Emu68.
 - `pcie.library` 3.0 with the Pi's host-bridge module — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
   **required for the units on PCIe (the VL805 and any USB card)**. The USB ports of a Pi 5 do
@@ -93,8 +94,8 @@ Add both units on a Pi 5, or half of its ports stay dead.
 
 `xhci.device/src/` is the AmigaOS device and unit layer — device entry points, unit
 lifecycle and hardware bring-up, the per-unit task and its watchdog, and the interrupt
-service routine, and the settings of the Pi 5's USB cores (`dwc3.c`, from their device tree
-nodes). `xhci.device/src/xhci/` is the xHCI core: controller init, ring
+service routine, the Pi 5's controllers (`rp1.c`) and the settings of their USB cores (`dwc3.c`),
+both from the device tree. `xhci.device/src/xhci/` is the xHCI core: controller init, ring
 mechanics and TD submission, device/slot/endpoint contexts, the context-ABI ingress and
 direct transfer path, event and command processing, root-hub emulation, link power
 management and the endpoint state machine. Headers live in `xhci.device/include/`.
@@ -103,7 +104,7 @@ management and the endpoint state machine. Headers live in `xhci.device/include/
 
 Built through the **emu68-driver-stack** superproject, which supplies the Bebbo
 cross-toolchain and the companion CMake packages (`emu68-common`, `emu68-pcie-library`,
-`emu68-gic400-library`). From a superproject checkout:
+`emu68-gic400-library`, `emu68-interrupt-library`). From a superproject checkout:
 
 ```sh
 ./scripts/docker-build.sh --target emu68-xhci-driver-context   # no local toolchain needed

@@ -24,6 +24,7 @@
 #include <devices/usbhcd_context.h>
 
 #include <device.h>
+#include <libraries/interrupt.h>
 #include <config.h>
 #include <emu68_features.h>
 #include <minlist.h>
@@ -132,6 +133,23 @@ s32 xhci_open_pcie_library(struct XHCIDevice *base)
     return 0;
 }
 
+s32 xhci_open_interrupt_library(struct XHCIDevice *base)
+{
+    struct ExecBase *SysBase = base->sysBase;
+    /* As for pcie.library: opened once, closed by xhci_close_libraries() */
+    if (base->interruptBase != NULL)
+        return 0;
+
+    base->interruptBase = OpenLibrary((CONST_STRPTR)INTERRUPTNAME, INTERRUPT_VERSION);
+    if (base->interruptBase == NULL)
+    {
+        Kprintf("[xhci] %s: no %s %ld: this Emu68 is too old for the USB ports of a Pi 5\n", __func__,
+                INTERRUPTNAME, (LONG)INTERRUPT_VERSION);
+        return -1;
+    }
+    return 0;
+}
+
 static void xhci_close_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
@@ -139,6 +157,12 @@ static void xhci_close_libraries(struct XHCIDevice *base)
     {
         CloseLibrary(base->pcieBase);
         base->pcieBase = NULL;
+    }
+
+    if (base->interruptBase != NULL)
+    {
+        CloseLibrary(base->interruptBase);
+        base->interruptBase = NULL;
     }
 
     if (base->gic400Base != NULL)
@@ -263,6 +287,7 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     base->utilityBase = NULL;
     base->gic400Base = NULL;
     base->pcieBase = NULL;
+    base->interruptBase = NULL;
 
     base->resetWarned = 0;
     base->resetPendingUnits = 0;

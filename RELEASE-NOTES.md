@@ -34,7 +34,8 @@ Changes since v6.8.
 
 - **The USB ports of the Raspberry Pi 5 work,** at USB 3.0 speed in the blue ones. The Pi 5 has
   two USB controllers with one USB 3.0 and one USB 2.0 port each: add **both unit 0 and unit 1**
-  in Neptune USB. It needs an Emu68 for the Pi 5 that hands them over to AmigaOS.
+  in Neptune USB. It needs an Emu68 for the Pi 5 with `devicetree.resource` 2.0 and
+  `interrupt.library` 2.0; the Pi 5 betas up to 0.2.7 have neither.
   On a Pi 4 or CM4 the units are the same as before.
 - **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new way.
   On today's Emu68 nothing changes.

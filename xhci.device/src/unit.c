@@ -31,7 +31,7 @@
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
 #include <xhci/xhci-direct.h>
-#include <dwc3.h>
+#include <rp1.h>
 #include <config.h>
 
 /* The BCM2711's own controller, on the OTG port */
@@ -102,142 +102,6 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	Kprintf("[bcm-xhci] %s: %s: hccr %lx hcor %lx irq %lu, DMA %08lx..%08lx at offset %08lx_%08lx\n",
 			__func__, DT_GetKeyName(key), *hccr, *hcor, (ULONG)unit->irq_line, window->start, window->end,
 			(ULONG)u64_hi32(window->offset), (ULONG)u64_lo32(window->offset));
-	return 0;
-}
-
-/*
- * The Pi 5's I/O chip, the RP1, holds two xHCI controllers.  Emu68 lists them in
- * this node: "reg" has <68k address, size> for each, "gic-irqs" the GIC
- * interrupt of each, and "dma-hi" the high half of the addresses at which both
- * reach the Pi's RAM.
- */
-#define EMU68_RP1_XHCI_NODE "/emu68/bcm2712-xhci"
-#define EMU68_RP1_XHCI_REG_CELLS 2
-
-/* The span Emu68 maps the RP1's peripherals into, from their start:
- * <CPU address (two cells)> <68k address> <size> */
-#define EMU68_MMIO_NODE "/emu68/bcm2712-mmio"
-#define EMU68_MMIO_RP1 "rp1"
-#define EMU68_MMIO_CELLS 4
-
-/* The RP1 sends its interrupt n as PCIe message n, which reaches the GIC as
- * interrupt RP1_GIC_IRQ_BASE + n.  A register for each says how it is sent. */
-#define RP1_IRQ_CONFIG(n) (0x108008UL + 4UL * (n))
-#define RP1_IRQ_BLOCK_END 0x109000UL /* of the registers and their set and clear copies */
-#define RP1_NUM_IRQS 61UL
-#define RP1_GIC_IRQ_BASE 160UL
-
-/**
- * rp1_xhci_count() - How many of the RP1's controllers there are.
- *
- * They are the first units; the PCI controllers follow.
- *
- * Return: the count, 0 on a machine without an RP1.
- */
-static LONG rp1_xhci_count(struct ExecBase *SysBase)
-{
-	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
-	if (DeviceTreeBase == NULL)
-		return 0;
-
-	APTR key = DT_OpenKey((CONST_STRPTR)EMU68_RP1_XHCI_NODE);
-	if (key == NULL)
-		return 0;
-
-	APTR reg = DT_FindProperty(key, (CONST_STRPTR) "reg");
-	LONG count = reg ? (LONG)(DT_GetPropLen(reg) / (EMU68_RP1_XHCI_REG_CELLS * sizeof(__be32))) : 0;
-	DT_CloseKey(key);
-	return count;
-}
-
-/**
- * rp1_xhci_node() - The device tree node of one of the RP1's controllers.
- * @rp1_irq: the RP1's number of the controller's interrupt, which tells the two apart
- *
- * Return: the node, NULL if there is none.
- */
-static APTR rp1_xhci_node(APTR DeviceTreeBase, u32 rp1_irq)
-{
-	APTR node = NULL;
-	while ((node = DT_FindCompatible(DeviceTreeBase, node, (CONST_STRPTR) "snps,dwc3", DT_STATUS_OKAY)) != NULL)
-	{
-		struct dt_interrupt interrupt;
-		if (DT_ResolveInterrupt(DeviceTreeBase, node, 0, &interrupt) && be32(interrupt.specifier[0]) == rp1_irq)
-			break;
-	}
-	return node;
-}
-
-/**
- * unit_init_rp1_xhci() - Find and claim one of the RP1's controllers.
- * @unit:       the unit; gets the claim, the interrupt and its RP1 register
- * @index:      which controller, below rp1_xhci_count()
- * @hccr:       gets the capability registers
- * @hcor:       gets the operational registers
- * @dma_offset: gets what the controller adds to an address in RAM
- *
- * Return: 0, or -1.
- */
-static s32 unit_init_rp1_xhci(struct XHCIUnit *unit, LONG index,
-							  struct xhci_hccr **hccr,
-							  struct xhci_hcor **hcor,
-							  bus_addr_t *dma_offset)
-{
-	struct ExecBase *SysBase = unit->sysBase;
-	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
-	if (DeviceTreeBase == NULL)
-		return -1;
-
-	APTR key = DT_OpenKey((CONST_STRPTR)EMU68_RP1_XHCI_NODE);
-	APTR reg = DT_FindProperty(key, (CONST_STRPTR) "reg");
-	APTR irqs = DT_FindProperty(key, (CONST_STRPTR) "gic-irqs");
-	APTR dma_hi = DT_FindProperty(key, (CONST_STRPTR) "dma-hi");
-	DT_CloseKey(key);
-	APTR mmio = DT_OpenKey((CONST_STRPTR)EMU68_MMIO_NODE);
-	APTR rp1 = mmio ? DT_FindProperty(mmio, (CONST_STRPTR)EMU68_MMIO_RP1) : NULL;
-	if (mmio)
-		DT_CloseKey(mmio);
-
-	if (irqs == NULL || DT_GetPropLen(irqs) < ((ULONG)index + 1) * sizeof(__be32) ||
-		dma_hi == NULL || DT_GetPropLen(dma_hi) != sizeof(__be32) ||
-		rp1 == NULL || DT_GetPropLen(rp1) != EMU68_MMIO_CELLS * sizeof(__be32))
-	{
-		Kprintf("[rp1-xhci] %s: Emu68 gives no interrupt, DMA address or RP1 registers for controller %ld\n", __func__, index);
-		return -1;
-	}
-
-	const u32 irq = be32(((const __be32 *)DT_GetPropValue(irqs))[index]);
-	const __be32 *span = DT_GetPropValue(rp1);
-	const u32 rp1_irq = irq - RP1_GIC_IRQ_BASE;
-	if (irq < RP1_GIC_IRQ_BASE || rp1_irq >= RP1_NUM_IRQS || be32(span[3]) < RP1_IRQ_BLOCK_END)
-	{
-		Kprintf("[rp1-xhci] %s: interrupt %lu is not one of the RP1's\n", __func__, (ULONG)irq);
-		return -1;
-	}
-
-	/* The names the Pi 5 beta's own xhci.device claims them by */
-	CONST_STRPTR name = (CONST_STRPTR)(index == 0 ? "bcm2712-xhci-0" : "bcm2712-xhci-1");
-	if (!hw_claim_take(SysBase, &unit->onboard_claim, name))
-	{
-		Kprintf("[rp1-xhci] %s: %s is in use by another driver\n", __func__, name);
-		return -1;
-	}
-
-	unit->irq_line = irq;
-	*dma_offset = (bus_addr_t)be32(*(const __be32 *)DT_GetPropValue(dma_hi)) << 32;
-	unit->rp1_irq_config = (UBYTE *)be32(span[2]) + RP1_IRQ_CONFIG(rp1_irq);
-	*hccr = (struct xhci_hccr *)be32(((const __be32 *)DT_GetPropValue(reg))[index * EMU68_RP1_XHCI_REG_CELLS]);
-	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
-
-	APTR node = rp1_xhci_node(DeviceTreeBase, rp1_irq);
-	if (node != NULL)
-		dwc3_apply_settings(DeviceTreeBase, node, (UBYTE *)*hccr);
-	else
-		Kprintf("[rp1-xhci] %s: no device tree node for controller %ld, its settings stay as they are\n", __func__, index);
-
-	Kprintf("[rp1-xhci] %s: controller %ld: hccr %lx hcor %lx irq %lu irq_config %lx dma offset %08lx_%08lx\n",
-			__func__, index, *hccr, *hcor, (ULONG)irq, unit->rp1_irq_config,
-			(ULONG)u64_hi32(*dma_offset), (ULONG)u64_lo32(*dma_offset));
 	return 0;
 }
 
@@ -510,7 +374,7 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber)
 	else if (rp1_count > 0)
 	{
 		unit->controller = XHCI_RP1;
-		result = unit_init_rp1_xhci(unit, unitNumber, &hccr, &hcor, &window.offset);
+		result = unit_init_rp1_xhci(unit, unitNumber, &hccr, &hcor, &window);
 	}
 	else
 	{

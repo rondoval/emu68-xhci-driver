@@ -64,13 +64,13 @@ struct XHCIUnit
 	UWORD reset_ticks;      /* unit-task ticks since the warning was seen */
 	UWORD reset_idle_ticks; /* consecutive ticks with no bulk activity */
 	u32 reset_activity;     /* xhci_ctrl->bulk_activity at the previous tick */
-	/* Unit 0's hold on the onboard controller against other drivers for it
+	/* An onboard unit's hold on its controller against other drivers for it
 	 * (a PCI controller's is its board's PRM_BoardOwner) */
 	struct hw_claim onboard_claim;
 
 	struct Interrupt irq_isr;
 	u32 irq_line;
-	UBYTE *rp1_irq_config; /* XHCI_RP1: the RP1's register that says how irq_line is sent */
+	ULONG irq_flags; /* XHCI_RP1: how irq_line rings, interrupt.library's INTF_ flags */
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
 	char vendor_str[5];
@@ -84,6 +84,7 @@ struct XHCIDevice
 	struct ExecBase *sysBase; /* cached: $4 is an Amiga-bus read on PiStorm */
 	struct Library *utilityBase;
 	struct Library *gic400Base;
+	struct Library *interruptBase; /* NULL until the first of the RP1's units opens */
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
 	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */
@@ -109,6 +110,9 @@ LONG abortIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 
 /* Lazy-open pcie.library (v3+) on first PCIe unit access */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
+
+/* Lazy-open interrupt.library (v2+) on first access to a unit of the RP1's */
+s32 xhci_open_interrupt_library(struct XHCIDevice *base);
 
 /* Unit interface */
 s32 UnitTaskStart(struct XHCIUnit *unit);

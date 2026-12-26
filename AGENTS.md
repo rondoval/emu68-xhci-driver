@@ -12,9 +12,10 @@ cd ../..    # emu68-driver-stack root
 ./scripts/docker-build.sh --target emu68-xhci-driver-context
 ```
 
-- The prefix must already carry `emu68-common` and `emu68-pcie-library`; gic400
-  headers arrive transitively via `Emu68PCIe::pcie_headers`, and
-  `gic400.library` must be present at runtime.
+- The prefix must already carry `emu68-common`, `emu68-pcie-library` and
+  `emu68-interrupt-library`; gic400 headers arrive transitively via
+  `Emu68PCIe::pcie_headers`. `gic400.library` must be present at runtime, and
+  `interrupt.library` 2 for the RP1's controllers.
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (`pistorm`
   default | `serial` | `off`), chosen stack-wide via `emu68-common`. `serial`
   links `debug.lib` and is not ROM-able.
@@ -42,10 +43,11 @@ cd ../..    # emu68-driver-stack root
   PCIe from `pcie.library` (`PRM_DMAOffset`, `PRM_DMAWindow`; an old library leaves all RAM at its own
   address). `xhci_find_dma_ram()` drops the other blocks from `ctrl->dma_ctx`, by which `dmaPool` and
   the bounce decision go: no other place has to know the window.
-- **The RP1's controllers** reach the Pi's RAM at 0x10_00000000, which still comes from Emu68's own
-  nodes. They are Synopsys dwc3 cores; `src/dwc3.c`
-  applies the settings their device tree nodes ask for, before the controller starts. Their
-  interrupts run edge-triggered (`rp1_int_setup()`).
+- **The RP1's controllers** (`src/rp1.c`) are the tree's `snps,dwc3` nodes, in the order of their
+  registers. Everything about them comes from `devicetree.resource` 2.0, and their interrupts go
+  through `interrupt.library`; a machine without either has no RP1 units. `src/dwc3.c` applies the
+  settings their nodes ask for, before the controller starts. `rp1.c`, `rp1.h`, `dwc3.c` and
+  `dwc3.h` are the same files in emu68-xhci-driver-legacy: change both.
 - The unit task polls at 100 ms (`UNIT_TASK_POLL_DELAY_MS`); command-ring
   operations time out at 5 s (`CMD_TIMEOUT_MS`). The ISR only signals the task —
   event-ring draining and command completion are task context.
