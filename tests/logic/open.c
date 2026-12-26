@@ -69,7 +69,7 @@ enum PcieLvo : LONG
 
 enum InterruptLvo : LONG
 {
-    LVO_RESOLVE_INTERRUPT = -198,
+    LVO_RESOLVE_INTERRUPT = -30,
 };
 
 /* The driver, the board, the library's side of it, and what the driver did. */
