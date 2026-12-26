@@ -32,6 +32,15 @@ Changes since v5.10.
 
 ---
 
+## New features
+
+- **The USB ports of the Raspberry Pi 5 work.** The Pi 5 has two USB controllers with one USB 3.0
+  and one USB 2.0 port each: add **both unit 0 and unit 1** in your USB stack. It needs an Emu68
+  for the Pi 5 with `devicetree.resource` 2.0 and `interrupt.library` 2.0; the Pi 5 betas up to
+  0.2.7 have neither. On a Pi 4 or CM4 the units are the same as before.
+
+---
+
 ## Bug fixes
 
 - **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the

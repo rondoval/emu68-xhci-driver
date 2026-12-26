@@ -161,7 +161,9 @@ static inline u32 Do_CMD_DEVICE_QUERY(struct USBIORequest *io)
             filled++;
             break;
         case TAG_DEVICE_VENDOR:
-            if (!unit->xhci_ctrl->pci_dev)
+            if (unit->controller == XHCI_RP1)
+                *out = (ULONG)(APTR) "Raspberry Pi";
+            else if (unit->controller == XHCI_BCM2711)
                 *out = (ULONG)(APTR) "Broadcom";
             else if (unit->xhci_ctrl->pci_dev->vendor == 0x1106)
                 *out = (ULONG)(APTR) "VIA Labs";
@@ -173,7 +175,9 @@ static inline u32 Do_CMD_DEVICE_QUERY(struct USBIORequest *io)
             filled++;
             break;
         case TAG_DEVICE_PRODUCT:
-            if (!unit->xhci_ctrl->pci_dev)
+            if (unit->controller == XHCI_RP1)
+                *out = (ULONG)(APTR) "RP1 xHCI";
+            else if (unit->controller == XHCI_BCM2711)
                 *out = (ULONG)(APTR) "BCM2711 xHCI";
             else if (unit->xhci_ctrl->pci_dev->device == 0x3483)
                 *out = (ULONG)(APTR) "VL805 xHCI";

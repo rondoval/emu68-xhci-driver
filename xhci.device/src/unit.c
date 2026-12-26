@@ -31,6 +31,7 @@
 #include <libraries/pcitags.h>
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
+#include <rp1.h>
 #include <config.h>
 
 /* The BCM2711's own controller, on the OTG port */
@@ -138,26 +139,39 @@ static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *
 #define PCI_VENDOR_ID_VIA 0x1106
 #define PCI_DEVICE_ID_VIA_VL805 0x3483
 
-/* Derive controller quirks from the PCI identity (mirrors the VL805 entries in
- * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller:
- * Linux applies only system-PM quirks there, but its USB2 port goes deaf to
- * attach and detach once software disables it (measured on a CM4), so port
- * disables are ignored. */
-static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ctrl, struct pci_dev *pd)
+/**
+ * xhci_detect_quirks() - Set the quirks of a unit's controller.
+ * @unit: the unit; its controller is set already
+ * @ctrl: the controller; its pci_dev is set already
+ */
+static void xhci_detect_quirks(const struct XHCIUnit *unit, struct xhci_ctrl *ctrl)
 {
-	if (!pd)
+	struct Library *pcielibBase = unit->device->pcieBase;
+	struct pci_dev *pd = ctrl->pci_dev;
+
+	switch (unit->controller)
 	{
+	case XHCI_RP1:
+		ctrl->quirks |= XHCI_QUIRK_ERSTBA_HI_FIRST;
+		Kprintf("[xhci] %s: RP1 controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
+		break;
+	case XHCI_BCM2711:
+		/* Linux applies only system-PM quirks here, but the USB2 port goes deaf
+		 * to attach and detach once software disables it (measured on a CM4), so
+		 * port disables are ignored. */
 		ctrl->quirks |= XHCI_QUIRK_BROKEN_PORT_PED;
 		Kprintf("[xhci] %s: onboard controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
-		return;
-	}
-
-	if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
-	{
-		ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
-		ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
-		Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
-				__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		break;
+	case XHCI_PCI:
+		/* By PCI identity, as the VL805 entries in Linux xhci_pci_quirks */
+		if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
+		{
+			ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
+			ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
+			Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
+					__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		}
+		break;
 	}
 }
 
@@ -190,7 +204,8 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	return 0;
 }
 
-static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
+/* @index: which of the PCI xHCI controllers, from 0 */
+static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 							   struct xhci_hccr **ret_hccr,
 							   struct xhci_hcor **ret_hcor,
 							   struct dt_dma_window *window,
@@ -199,16 +214,15 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
-		Kprintf("[xhci] %s: No PCI library available for unit %ld\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: No PCI library available for PCI controller %ld\n", __func__, index);
 		return ERR_BAD_PARAMETERS;
 	}
 
 	struct Library *pcielibBase = device->pcieBase;
 
-	/* Find the (unitNumber)th PCIe xHCI controller (unit 0 is always onboard;
-	 * pcie.library handles bus init + VL805 firmware reload on first open). */
+	/* pcie.library handles bus init + VL805 firmware reload on first open */
 	struct pci_dev *pd = NULL;
-	for (LONG i = 0; i < unitNumber; i++)
+	for (LONG i = 0; i <= index; i++)
 	{
 		pd = pci_find_class(0x0C0330, pd);
 		if (!pd)
@@ -216,7 +230,7 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 	}
 	if (!pd)
 	{
-		Kprintf("[xhci] %s: Failed to find XHCI PCI device (unit %ld)\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: Failed to find XHCI PCI device %ld\n", __func__, index);
 		return ERR_BAD_PARAMETERS;
 	}
 
@@ -270,7 +284,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	xhci_ctrl->clock = clock;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
-	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
+	xhci_detect_quirks(unit, xhci_ctrl);
 
 	s32 result = xhci_register(xhci_ctrl, hccr, hcor, window);
 	if (result)
@@ -355,9 +369,26 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber, LONG flags)
 	struct xhci_hcor *hcor;
 	struct pci_dev *pci_dev = NULL;
 	struct dt_dma_window window = DT_DMA_WINDOW_ALL; /* the RAM the controller reaches */
-	s32 result = (unitNumber == 0)
-		? unit_init_onboard_xhci(unit, &hccr, &hcor, &window)
-		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, &window, unit->device);
+	/* The controllers on the board come first: the RP1's two on a Pi 5, else
+	 * the BCM2711's one.  The PCI ones follow. */
+	const LONG rp1_count = rp1_xhci_count(SysBase);
+	const LONG onboard_count = rp1_count > 0 ? rp1_count : 1;
+	s32 result;
+	if (unitNumber < 0 || unitNumber >= onboard_count)
+	{
+		unit->controller = XHCI_PCI;
+		result = unit_init_pcie_xhci(unitNumber - onboard_count, &pci_dev, &hccr, &hcor, &window, unit->device);
+	}
+	else if (rp1_count > 0)
+	{
+		unit->controller = XHCI_RP1;
+		result = unit_init_rp1_xhci(unit, unitNumber, &hccr, &hcor, &window);
+	}
+	else
+	{
+		unit->controller = XHCI_BCM2711;
+		result = unit_init_onboard_xhci(unit, &hccr, &hcor, &window);
+	}
 	if (result != ERR_NO_ERROR)
 		goto err_release;
 

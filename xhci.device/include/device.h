@@ -32,6 +32,14 @@
 
 struct XHCIDevice;
 
+/* Where a unit's controller is */
+enum xhci_controller
+{
+	XHCI_BCM2711, /* on board: the OTG port of a Pi 4 or CM4 */
+	XHCI_RP1,     /* on board: one of the two in the RP1, a Pi 5's I/O chip */
+	XHCI_PCI,     /* on PCI(e): a Pi 4's VL805, a USB card */
+};
+
 struct XHCIUnit
 {
 	struct Unit unit;
@@ -42,6 +50,7 @@ struct XHCIUnit
 	/* config */
 	LONG unitNumber;
 	LONG flags;
+	enum xhci_controller controller;
 
 	/* state */
 	struct Task *task;
@@ -52,12 +61,13 @@ struct XHCIUnit
 	UWORD reset_ticks;      /* unit-task ticks since the warning was seen */
 	UWORD reset_idle_ticks; /* consecutive ticks with no bulk activity */
 	u32 reset_activity;     /* xhci_ctrl->bulk_activity at the previous tick */
-	/* Unit 0's hold on the onboard controller against other drivers for it
+	/* An onboard unit's hold on its controller against other drivers for it
 	 * (a PCI controller's is its board's PRM_BoardOwner) */
 	struct hw_claim onboard_claim;
 
 	struct Interrupt irq_isr;
 	u32 irq_line;
+	ULONG irq_flags; /* XHCI_RP1: how irq_line rings, interrupt.library's INTF_ flags */
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
 	u16 driver_state; /* DRIVER_STATE_*, reported via TAG_DRIVER_STATE/io->state */
@@ -72,6 +82,7 @@ struct XHCIDevice
 	struct ExecBase *sysBase; /* from initFunction's a6; every other struct copies it */
 	struct Library *utilityBase;
 	struct Library *gic400Base;
+	struct Library *interruptBase; /* NULL until the first of the RP1's units opens */
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
 	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */
@@ -97,6 +108,9 @@ LONG abortIO(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"
 
 /* PCI library: lazy-open on first PCIe unit, pcie.library */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
+
+/* Lazy-open interrupt.library (v2+) on first access to a unit of the RP1's */
+s32 xhci_open_interrupt_library(struct XHCIDevice *base);
 
 /* Unit interface */
 s32 UnitTaskStart(struct XHCIUnit *unit);

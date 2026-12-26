@@ -109,8 +109,8 @@ struct xhci_scratchpad
 
 #define CTX_SIZE(_hcc) (HCC_64BYTE_CONTEXT(_hcc) ? 64 : 32)
 
-/* Controller quirks: set once at probe from the PCI identity, or for the
- * onboard BCM2711 controller (no PCI identity), checked as a bitmask.  Only
+/* Controller quirks: set once at probe from the PCI identity, or for an
+ * onboard controller (no PCI identity) from which it is, checked as a bitmask.  Only
  * bits with an implementation behind them are defined. */
 #define XHCI_QUIRK_TRB_OVERFETCH   BIT(0) /* VL805: HC prefetches past segment end; pad ring segment allocations */
 #define XHCI_QUIRK_SS_BULK_OUT     BIT(1) /* VL805: SS bulk OUT bursts corrupt for mass-storage behind a hub */
@@ -118,6 +118,10 @@ struct xhci_scratchpad
  * attach or detach until its power is cycled, so port disables are ignored
  * (Linux XHCI_BROKEN_PORT_PED). */
 #define XHCI_QUIRK_BROKEN_PORT_PED BIT(2)
+/* RP1 (a Synopsys dwc3): writing ERSTBA's low half makes it read the event ring
+ * segment table, so the high half has to be there first (Linux
+ * XHCI_WRITE_64_HI_LO, set for every dwc3) */
+#define XHCI_QUIRK_ERSTBA_HI_FIRST BIT(3)
 
 struct xhci_ctrl
 {

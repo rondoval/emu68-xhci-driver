@@ -2,3 +2,4 @@
 # Read by emu68-common/scripts/address-literal-check.py, which the stack's build runs.
 
 xhci.device/include/xhci/xhci-regs.h 0xFFFFFFFE  a mask: all but the pending bit
+xhci.device/src/dwc3.c 0xFFFF0000                a field of a register

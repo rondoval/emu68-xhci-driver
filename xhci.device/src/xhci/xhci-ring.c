@@ -430,7 +430,14 @@ void xhci_ring_setup_erst(const struct xhci_ctrl *ctrl)
 	val_64 &= ERST_PTR_MASK;
 	val_64 |= xhci_bus_addr(ctrl, erst->entries) & ~(bus_addr_t)ERST_PTR_MASK;
 
-	xhci_writeq(&ir_set->erst_base, val_64);
+	/* The RP1 reads the table as soon as the low half is written: high half first */
+	if (ctrl->quirks & XHCI_QUIRK_ERSTBA_HI_FIRST)
+	{
+		mmio_write32(u64_hi32(val_64), (volatile u32 *)&ir_set->erst_base + 1);
+		mmio_write32(u64_lo32(val_64), &ir_set->erst_base);
+	}
+	else
+		xhci_writeq(&ir_set->erst_base, val_64);
 }
 
 /**

@@ -12,7 +12,7 @@ cd ../..    # emu68-driver-stack root
 ./scripts/docker-build.sh --target emu68-xhci-driver-legacy
 ```
 
-- The prefix must already carry `emu68-common` and `emu68-pcie-library`; gic400 headers arrive transitively via `Emu68PCIe::pcie_headers`, and `gic400.library` must be present at runtime.
+- The prefix must already carry `emu68-common`, `emu68-pcie-library` and `emu68-interrupt-library`; gic400 headers arrive transitively via `Emu68PCIe::pcie_headers`. `gic400.library` must be present at runtime, and `interrupt.library` 2 for the RP1's controllers.
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (default `pistorm` | `serial` | `off`); selected stack-wide via `emu68-common`, `serial` links `debug.lib` and is not ROM-able.
 - The driver is `xhci-legacy.device` (since 5.6; the source drawer is still `xhci.device/`) and lands in `install/DEVS/USBHardware/xhci-legacy.device`, next to the context flavor's `install/DEVS/USBHardware/xhci.device`.
 
@@ -20,6 +20,8 @@ cd ../..    # emu68-driver-stack root
 
 - **Addresses:** RAM is a pointer, what a controller uses is a `bus_addr_t` (emu68-common's `types.h`), and what it reads from memory is a `__le64`: `xhci_bus_addr()` makes the bus address, for a register, TRB or context, and `xhci_ram_ptr()` gives the pointer back. A TD keeps pointers to its TRBs.
 - **Which RAM a controller reaches, and at which offset,** `unit.c` finds out: for the BCM2711's own from its device tree node (`dma_mem_find_window()`; the node by compatible and status), for one on PCIe from `pcie.library` (`PRM_DMAOffset`, `PRM_DMAWindow`; an old library leaves all RAM at its own address). `xhci_find_dma_ram()` drops the other blocks from `ctrl->dma_ctx`, by which `dmaPool` and the bounce decision go: no other place has to know the window.
+- **The controllers on the board come first:** unit 0 is the OTG port on a Pi 4B / CM4, units 0 and 1 are the RP1's two on a Pi 5. The PCIe ones follow.
+- **The RP1's controllers** (`src/rp1.c`) are the tree's `snps,dwc3` nodes, in the order of their registers. Everything about them comes from `devicetree.resource` 2.0, and their interrupts go through `interrupt.library`; a machine without either has no RP1 units. `src/dwc3.c` applies the settings their nodes ask for. `rp1.c`, `rp1.h`, `dwc3.c` and `dwc3.h` are the same files in emu68-xhci-driver-context: change both.
 - Treat `unit_task.c` as the owner of ongoing controller work, watchdog handling, and queued command submission.
 - Treat UnitTask as the owner of command-ring submission and `pending_commands` mutation.
 - Do not issue xHCI recovery commands directly from arbitrary caller context when the UnitTask path exists.
