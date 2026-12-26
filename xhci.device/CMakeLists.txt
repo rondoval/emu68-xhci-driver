@@ -74,6 +74,7 @@ target_link_libraries(xhci.device
         Emu68Common::common
         Emu68PCIe::pcie_headers
         InterruptLibrary::interrupt_headers
+        GIC400::gic400_headers
 )
 
 # ROM-able: no writable .data/.bss may sneak in (see driver-stack TODO.md). For the

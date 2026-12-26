@@ -13,9 +13,11 @@ cd ../..    # emu68-driver-stack root
 ```
 
 - The prefix must already carry `emu68-common`, `emu68-pcie-library` and
-  `emu68-interrupt-library`; gic400 headers arrive transitively via
-  `Emu68PCIe::pcie_headers`. `gic400.library` must be present at runtime, and
-  `interrupt.library` 2 for the RP1's controllers.
+  `emu68-interrupt-library`, and `emu68-gic400-library` for its headers. The interrupt of
+  a controller that is no PCI board goes through emu68-common's `intline.h`:
+  `interrupt.library` 2 where Emu68 carries it, `gic400.library` otherwise, opened when
+  the first such unit opens. The RP1's controllers need `interrupt.library`; a board on
+  PCIe needs neither, as `pcie.library` has its interrupt.
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (`pistorm`
   default | `serial` | `off`), chosen stack-wide via `emu68-common`. `serial`
   links `debug.lib` and is not ROM-able.

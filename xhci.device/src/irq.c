@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/gic400_protos.h>
-#include <clib/interrupt_protos.h>
 #include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define GIC400_BASE_NAME unit->device->gic400Base
-#include <proto/gic400.h>
-#define INTERRUPT_BASE_NAME unit->device->interruptBase
-#include <proto/interrupt.h>
 #define PCIE_BASE_NAME pcielibBase
 #include <proto/pcie.h>
 #endif
@@ -200,12 +194,11 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 	switch (unit->controller)
 	{
 	case XHCI_RP1:
-		/* An edge of the RP1's.  Closing the gate (IMAN.IE) drops the line, and
-		 * opening it over a pending interrupt raises it again. */
-		result = AddInterruptServer(unit->irq_line, unit->irq_flags, &unit->irq_isr);
-		break;
 	case XHCI_BCM2711:
-		result = AddIntServerEx((ULONG)unit->irq_line, 0, FALSE, &unit->irq_isr);
+		/* The RP1's line rings on an edge, the BCM2711's on a level: the device tree
+		 * says which.  For the edge: closing the gate (IMAN.IE) drops the line, and
+		 * opening it over a pending interrupt raises it again. */
+		result = int_line_add_server(&unit->device->interrupts, &unit->irq_line, &unit->irq_isr);
 		break;
 	case XHCI_PCI:
 		result = xhci_pci_int_enable(unit);
@@ -229,10 +222,8 @@ void xhci_int_shutdown(struct XHCIUnit *unit)
 	switch (unit->controller)
 	{
 	case XHCI_RP1:
-		RemInterruptServer(unit->irq_line, &unit->irq_isr);
-		break;
 	case XHCI_BCM2711:
-		RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
+		int_line_rem_server(&unit->device->interrupts, &unit->irq_line, &unit->irq_isr);
 		break;
 	case XHCI_PCI:
 		pci_irq_detach(pcielibBase, unit->xhci_ctrl->pci_dev, &unit->irq_isr);

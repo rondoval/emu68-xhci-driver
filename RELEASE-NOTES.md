@@ -39,6 +39,9 @@ Changes since v6.8.
   On a Pi 4 or CM4 the units are the same as before.
 - **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new way.
   On today's Emu68 nothing changes.
+- **A controller on PCIe (the VL805, a USB card) no longer needs `gic400.library`.** The driver
+  refused to open any unit without it. The Pi 4's own controller takes its interrupt from
+  `interrupt.library` on an Emu68 that carries it, and from `gic400.library` on every other.
 
 ---
 

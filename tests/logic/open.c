@@ -2,7 +2,7 @@
 /*
  * open.c - LogicOpen: how a unit finds its controller and the RAM that reaches
  * (UnitOpen() of unit.c, and rp1.c), on a device tree and against a fake
- * pcie.library and interrupt.library.
+ * pcie.library and interrupt.library, or with gic400.library alone.
  *
  * Steps. The first ones set something up, which stays:
  *   tree=<file>          the device tree
@@ -17,6 +17,7 @@
  *   failing=<0|1>        whether xhci_register() fails
  *   resource=<version>   the version of devicetree.resource, 2 without it; before tree=
  *   interrupts=<0|1>     whether there is an interrupt.library
+ *   gic400=<0|1>         whether there is a gic400.library, which serves where interrupt.library is missing
  * And the unit's:
  *   open=<unit>, close
  *
@@ -51,6 +52,9 @@ static ULONG read_register(const volatile void *address);
 #define RP1_NUMBER 1000u    /* the fake library's number of an RP1's line 0 */
 #define RP1_NODE "rp1"
 #define RP1_CELLS 2u /* <line type> */
+#define GIC_CELLS 3u /* <type number trigger> */
+#define GIC_SPI_FIRST 32u /* the GIC's number of shared interrupt 0, in either library */
+#define GIC_TRIGGER_EDGE 1u /* the third cell of a line that rings on a rising edge */
 #define RAM_BLOCKS 2u
 #define TAG_COUNT 2u /* PRM_DMAOffset and PRM_DMAWindow */
 #define ONBOARD_NAME "xhci@7e9c0000"
@@ -82,7 +86,9 @@ static struct
     BOOL taken;            /* another driver owns the board */
     BOOL failing;          /* xhci_register() fails */
     BOOL interrupts;       /* there is an interrupt.library */
+    BOOL gic400;           /* there is a gic400.library */
     struct Library *interruptBase;
+    struct Library *gic400Base;
     ULONG owner;           /* PRM_BoardOwner as last set */
     ULONG masters;         /* pci_set_master() calls in this step */
     s32 error;             /* what UnitOpen() returned */
@@ -160,15 +166,16 @@ s32 xhci_open_pcie_library(struct XHCIDevice *device)
 }
 
 /**
- * xhci_open_interrupt_library() - Open interrupt.library, if there is one.
+ * xhci_open_interrupts() - Open the library that serves interrupts, as int_service_open() does.
  * @device: the driver.
  *
- * Return: 0, or -1.
+ * Return: 0, or -1 with neither library.
  */
-s32 xhci_open_interrupt_library(struct XHCIDevice *device)
+s32 xhci_open_interrupts(struct XHCIDevice *device)
 {
-    device->interruptBase = test.interrupts ? test.interruptBase : NULL;
-    return device->interruptBase != NULL ? 0 : -1;
+    device->interrupts.interruptBase = test.interrupts ? test.interruptBase : NULL;
+    device->interrupts.gic400Base = !test.interrupts && test.gic400 ? test.gic400Base : NULL;
+    return device->interrupts.interruptBase != NULL || device->interrupts.gic400Base != NULL ? 0 : -1;
 }
 
 /**
@@ -309,9 +316,9 @@ static BOOL stub_set_attributes(struct pci_dev *board asm("a0"), struct TagItem 
 /* ---- interrupt.library ---- */
 
 /**
- * stub_resolve_interrupt() - ResolveInterrupt(): the lines of an RP1, and no other controller's.
+ * stub_resolve_interrupt() - ResolveInterrupt(): the lines of an RP1 and the shared interrupts of a GIC.
  * @controller: the controller's node.
- * @specifier: <line type>.
+ * @specifier: <line type> of an RP1, <type number trigger> of a GIC.
  * @cells: how many there are.
  * @route: receives the number and the flags.
  *
@@ -323,6 +330,12 @@ static LONG stub_resolve_interrupt(APTR controller asm("a0"), CONST ULONG *speci
     struct ExecBase *SysBase = logic_exec();
     APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
 
+    if (cells == GIC_CELLS && specifier[0] == 0)
+    {
+        route->ir_Number = GIC_SPI_FIRST + specifier[1];
+        route->ir_Flags = specifier[2] == GIC_TRIGGER_EDGE ? INTF_EDGE : 0;
+        return INTERR_OK;
+    }
     if (cells != RP1_CELLS || strcmp((const char *)DT_GetKeyName(controller), RP1_NODE) != 0)
         return INTERR_NO_CONTROLLER;
     route->ir_Number = RP1_NUMBER + specifier[0];
@@ -568,6 +581,21 @@ static BOOL step_interrupts(void *context, const char *prefix, const char *opera
 }
 
 /**
+ * step_gic400() - There is a gic400.library, or not.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: 0 or 1.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_gic400(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    return read_flag(operands, &test.gic400);
+}
+
+/**
  * step_open() - Open a unit.
  * @context: unused.
  * @prefix: unused.
@@ -588,8 +616,7 @@ static BOOL step_open(void *context, const char *prefix, const char *operands)
     test.given = (struct dt_dma_window){0};
     test.core = 0;
     test.coreNode = "";
-    test.unit.irq_line = 0;
-    test.unit.irq_flags = 0;
+    test.unit.irq_line = (struct int_line){0};
     test.masters = 0;
     test.error = UnitOpen(&test.unit, (LONG)number);
     return TRUE;
@@ -647,8 +674,8 @@ static void print_state(const void *context, const char *prefix)
     print_hex(prefix, ".end", test.given.end);
     print_hex(prefix, ".core", test.core);
     logic_print_text(prefix, ".core_node", test.coreNode);
-    logic_print_number(prefix, ".interrupt", test.unit.irq_line);
-    logic_print_number(prefix, ".flags", test.unit.irq_flags);
+    logic_print_number(prefix, ".interrupt", test.unit.irq_line.number);
+    logic_print_number(prefix, ".flags", test.unit.irq_line.flags);
     logic_print_number(prefix, ".masters", test.masters);
     logic_print_number(prefix, ".running", test.running);
     logic_print_flag(prefix, ".owned", test.owner == (ULONG)&test.device.device.dd_Library.lib_Node);
@@ -680,6 +707,7 @@ static const struct LogicStep steps[] = {
     {"unclaim", step_unclaim},
     {"failing", step_failing},
     {"interrupts", step_interrupts},
+    {"gic400", step_gic400},
     {"open", step_open},
     {"close", step_close},
 };
@@ -699,6 +727,9 @@ static void add_ram(void)
     for (ULONG i = 0; i < RAM_BLOCKS; i++)
         AddTail(&SysBase->MemList, &blocks[i].mh_Node);
 }
+
+/* gic400.library: a base alone, as opening a unit calls none of its functions */
+static struct Library gic400Library;
 
 /**
  * main() - Run the steps of the command line.
@@ -722,6 +753,8 @@ int main(int argc, char **argv)
     test.device.pcieBase = fake_library_create("pcie.library", PCIE_SLOTS, sizeof(struct Library), NULL, functions,
                                                LOGIC_COUNT_OF(functions));
     test.interrupts = TRUE;
+    test.gic400 = TRUE;
+    test.gic400Base = &gic400Library;
     test.interruptBase = fake_library_create(INTERRUPTNAME, INTERRUPT_SLOTS, sizeof(struct Library), NULL,
                                              interruptFunctions, LOGIC_COUNT_OF(interruptFunctions));
     test.unit.device = &test.device;

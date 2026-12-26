@@ -9,7 +9,8 @@ set(VERSTRING "$VER: ${PROJECT_NAME} ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_
 
 find_package(Emu68Common 3.0 REQUIRED) # 3.0: the major version; 2.8: PERF_T0_IF(), PERF_ADD_IF(); 2.7: reset_guard_remove() refuses during a reset; 2.6: reset_guard_set_defer(); 2.1: DT_OpenSymbol
 find_package(Emu68PCIe 3.0 REQUIRED) # 3.0: pcie.library (bcmpcie.library before), proto/pcie.h
-find_package(InterruptLibrary 2.0 REQUIRED) # headers only: interrupt.library is in Emu68's ROM, on a Pi 5
+find_package(InterruptLibrary 2.0 REQUIRED) # headers only: interrupt.library is in Emu68's ROM
+find_package(GIC400 1.3 REQUIRED) # headers only: gic400.library serves the BCM2711's controller where there is no interrupt.library
 
 # Set default install prefix to ./install subdirectory
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
