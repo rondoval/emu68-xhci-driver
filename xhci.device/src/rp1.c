@@ -12,14 +12,11 @@
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
 #include <clib/devicetree_protos.h>
-#include <clib/interrupt_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
 #include <proto/devicetree.h>
-#define INTERRUPT_BASE_NAME unit->device->interruptBase
-#include <proto/interrupt.h>
 #endif
 
 #include <exec/libraries.h>
@@ -143,34 +140,43 @@ static BOOL rp1_find_window(APTR DeviceTreeBase, APTR node, const struct dma_mem
 
 /**
  * rp1_find_interrupt() - Find a controller's interrupt.
- * @unit:           the unit; gets the number and the flags for interrupt.library
+ * @unit:           the unit; gets the interrupt's line
  * @DeviceTreeBase: devicetree.resource, version 2
  * @node:           the controller's node
+ *
+ * Only interrupt.library has the RP1's lines: on an Emu68 with gic400.library alone there
+ * is none.
  *
  * Return: 0, or -1.
  */
 static s32 rp1_find_interrupt(struct XHCIUnit *unit, APTR DeviceTreeBase, APTR node)
 {
-	struct DTInterrupt interrupt;
-	struct InterruptRoute route;
+	struct DTInterrupt found;
 
-	if (xhci_open_interrupt_library(unit->device) != 0)
+	if (xhci_open_interrupts(unit->device) != 0)
 		return -1;
-	if (DT_GetKeyInterrupt(node, 0, &interrupt) != DTERR_OK)
+	if (unit->device->interrupts.interruptBase == NULL)
+	{
+		Kprintf("[rp1-xhci] %s: no %s %ld: this Emu68 is too old for the USB ports of a Pi 5\n", __func__,
+				INTERRUPTNAME, (LONG)INTERRUPT_VERSION);
+		return -1;
+	}
+	if (DT_GetKeyInterrupt(node, 0, &found) != DTERR_OK)
 	{
 		Kprintf("[rp1-xhci] %s: %s has no interrupt\n", __func__, DT_GetKeyName(node));
 		return -1;
 	}
 
-	const LONG error = ResolveInterrupt(interrupt.controller, interrupt.specifier, interrupt.cells, &route);
+	/* The resource's answer, in the form emu68-common's helpers take */
+	const struct dt_interrupt interrupt = {
+		.controller = found.controller, .specifier = (const __be32 *)found.specifier, .cells = found.cells};
+	const LONG error = int_line_resolve(&unit->device->interrupts, DeviceTreeBase, &interrupt, &unit->irq_line);
 	if (error != INTERR_OK)
 	{
 		Kprintf("[rp1-xhci] %s: interrupt.library does not know the interrupt of %s: error %ld\n", __func__,
 				DT_GetKeyName(node), error);
 		return -1;
 	}
-	unit->irq_line = route.ir_Number;
-	unit->irq_flags = route.ir_Flags;
 	return 0;
 }
 
@@ -208,7 +214,7 @@ s32 unit_init_rp1_xhci(struct XHCIUnit *unit, LONG index, struct xhci_hccr **hcc
 	dwc3_apply_settings(DeviceTreeBase, node, found[index].registers);
 
 	Kprintf("[rp1-xhci] %s: %s: hccr %lx hcor %lx interrupt %lu, DMA %08lx..%08lx at offset %08lx_%08lx\n", __func__,
-			DT_GetKeyName(node), *hccr, *hcor, (ULONG)unit->irq_line, window->start, window->end,
+			DT_GetKeyName(node), *hccr, *hcor, unit->irq_line.number, window->start, window->end,
 			(ULONG)u64_hi32(window->offset), (ULONG)u64_lo32(window->offset));
 	return 0;
 }

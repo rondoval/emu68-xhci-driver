@@ -120,6 +120,20 @@ def test_an_older_pcie_library(steps, tags, expected):
     assert (step["error"], offset(step), window(step)) == ("0", expected, ALL)
 
 
+@pytest.mark.parametrize("libraries", [(), ("interrupts=0",)])
+def test_the_cm4_s_controller_takes_its_line_from_either_interrupt_library(steps, libraries):
+    """interrupt.library, or gic400.library on an Emu68 without it: the same number, a level as the tree says."""
+    *_, step = steps("cm4-guest", *libraries, "open=0")
+    assert (step["error"], step["interrupt"], step["flags"]) == ("0", "208", "0")
+
+
+def test_without_an_interrupt_library_only_a_board_on_pcie_opens(steps):
+    """The board's interrupt is pcie.library's, so the driver asks for no interrupt library there."""
+    _, _, onboard, board = steps("cm4-guest", "interrupts=0", "gic400=0", "open=0", PCIE)
+    assert_refused(onboard)
+    assert (board["error"], board["owned"]) == ("0", "yes")
+
+
 @pytest.mark.parametrize("board", ["taken=1", "mapped=0", "vendor=0xffff"])
 def test_a_board_the_driver_cannot_use(steps, board):
     _, step = steps("cm4-guest", board, PCIE)

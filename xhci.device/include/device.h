@@ -13,7 +13,9 @@
 #include <exec/interrupts.h>
 
 #include <reset_guard.h>
+#include <devtree.h>
 #include <hw_claim.h>
+#include <intline.h>
 
 #include <devices/hcd_api.h>
 
@@ -66,8 +68,7 @@ struct XHCIUnit
 	struct hw_claim onboard_claim;
 
 	struct Interrupt irq_isr;
-	u32 irq_line;
-	ULONG irq_flags; /* XHCI_RP1: how irq_line rings, interrupt.library's INTF_ flags */
+	struct int_line irq_line; /* XHCI_BCM2711, XHCI_RP1: the controller's line at the device's interrupt library (intline.h) */
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
 	u16 driver_state; /* DRIVER_STATE_*, reported via TAG_DRIVER_STATE/io->state */
@@ -81,8 +82,7 @@ struct XHCIDevice
 	ULONG segList;
 	struct ExecBase *sysBase; /* from initFunction's a6; every other struct copies it */
 	struct Library *utilityBase;
-	struct Library *gic400Base;
-	struct Library *interruptBase; /* NULL until the first of the RP1's units opens */
+	struct int_service interrupts; /* intline.h: interrupt.library, or gic400.library where there is none. Not open until the first unit of a controller that is no PCI board opens */
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
 	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */
@@ -109,8 +109,9 @@ LONG abortIO(struct USBIORequest *io asm("a1"), struct XHCIDevice *base asm("a6"
 /* PCI library: lazy-open on first PCIe unit, pcie.library */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
 
-/* Lazy-open interrupt.library (v2+) on first access to a unit of the RP1's */
-s32 xhci_open_interrupt_library(struct XHCIDevice *base);
+/* Lazy-open the library that serves interrupts (intline.h) on first access to a unit of a
+ * controller that is no PCI board: a board's interrupt is pcie.library's */
+s32 xhci_open_interrupts(struct XHCIDevice *base);
 
 /* Unit interface */
 s32 UnitTaskStart(struct XHCIUnit *unit);

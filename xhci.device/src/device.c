@@ -125,18 +125,16 @@ s32 xhci_open_pcie_library(struct XHCIDevice *base)
     return 0;
 }
 
-s32 xhci_open_interrupt_library(struct XHCIDevice *base)
+s32 xhci_open_interrupts(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
     /* As for pcie.library: opened once, closed by xhci_close_libraries() */
-    if (base->interruptBase != NULL)
+    if (base->interrupts.interruptBase != NULL || base->interrupts.gic400Base != NULL)
         return 0;
 
-    base->interruptBase = OpenLibrary((CONST_STRPTR)INTERRUPTNAME, INTERRUPT_VERSION);
-    if (base->interruptBase == NULL)
+    if (!int_service_open(SysBase, &base->interrupts))
     {
-        Kprintf("[xhci] %s: no %s %ld: this Emu68 is too old for the USB ports of a Pi 5\n", __func__,
-                INTERRUPTNAME, (LONG)INTERRUPT_VERSION);
+        Kprintf("[xhci] %s: no %s and no %s\n", __func__, INTERRUPTNAME, INT_GIC400_NAME);
         return -1;
     }
     return 0;
@@ -151,17 +149,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
         base->pcieBase = NULL;
     }
 
-    if (base->interruptBase != NULL)
-    {
-        CloseLibrary(base->interruptBase);
-        base->interruptBase = NULL;
-    }
-
-    if (base->gic400Base != NULL)
-    {
-        CloseLibrary(base->gic400Base);
-        base->gic400Base = NULL;
-    }
+    int_service_close(SysBase, &base->interrupts);
 
     if (base->utilityBase != NULL)
     {
@@ -173,7 +161,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
 static s32 xhci_open_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
-    if (base->utilityBase != NULL && base->gic400Base != NULL)
+    if (base->utilityBase != NULL)
         return 0;
 
     xhci_close_libraries(base);
@@ -182,14 +170,6 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     if (base->utilityBase == NULL)
     {
         Kprintf("[xhci] %s: Failed to open utility.library\n", __func__);
-        return -1;
-    }
-
-    base->gic400Base = OpenLibrary((CONST_STRPTR) "gic400.library", 0);
-    if (base->gic400Base == NULL)
-    {
-        Kprintf("[xhci] %s: Failed to open gic400.library\n", __func__);
-        xhci_close_libraries(base);
         return -1;
     }
 
@@ -268,9 +248,8 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     base->device.dd_Library.lib_Revision = DEVICE_REVISION;
     _NewMinList(&base->units);
     base->utilityBase = NULL;
-    base->gic400Base = NULL;
+    base->interrupts = (struct int_service){0};
     base->pcieBase = NULL;
-    base->interruptBase = NULL;
 
     base->resetWarned = 0;
     base->resetPendingUnits = 0;

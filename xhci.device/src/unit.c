@@ -82,13 +82,13 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 		return -1;
 	}
 
-	s32 irq = DT_GetInterrupt(DeviceTreeBase, key, 0);
-	if (irq < 0)
+	struct dt_interrupt interrupt;
+	if (xhci_open_interrupts(unit->device) != 0 || !DT_ResolveInterrupt(DeviceTreeBase, key, 0, &interrupt) ||
+		int_line_resolve(&unit->device->interrupts, DeviceTreeBase, &interrupt, &unit->irq_line) != INTERR_OK)
 	{
-		Kprintf("[bcm-xhci] %s: Failed to get interrupt number\n", __func__);
+		Kprintf("[bcm-xhci] %s: no line for the controller's interrupt\n", __func__);
 		return -1;
 	}
-	unit->irq_line = (u32)irq;
 
 	struct dma_mem_ctx ram;
 	dma_mem_init(&ram, SysBase);
@@ -100,7 +100,7 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
 	Kprintf("[bcm-xhci] %s: %s: hccr %lx hcor %lx irq %lu, DMA %08lx..%08lx at offset %08lx_%08lx\n",
-			__func__, DT_GetKeyName(key), *hccr, *hcor, (ULONG)unit->irq_line, window->start, window->end,
+			__func__, DT_GetKeyName(key), *hccr, *hcor, unit->irq_line.number, window->start, window->end,
 			(ULONG)u64_hi32(window->offset), (ULONG)u64_lo32(window->offset));
 	return 0;
 }
@@ -313,8 +313,8 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 
 err_stop_task:
 	/* As UnitClose() does: the task first, since it works on the controller
-	 * freed below; then the interrupt (gic400.library and pcie.library
-	 * refuse to remove a server they do not hold). */
+	 * freed below; then the interrupt (the interrupt libraries and
+	 * pcie.library refuse to remove a server they do not hold). */
 	UnitTaskStop(unit);
 	xhci_int_shutdown(unit);
 err_deregister:
