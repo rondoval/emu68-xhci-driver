@@ -12,7 +12,7 @@ pytestmark = pytest.mark.logic
 
 OWN = Path(__file__).resolve().parents[1] / "trees"
 BOARDS = ("cm4", "cm4-guest", "pi3-guest", "pi5", "pi5-guest")
-LOW, HIGH = (0x01000000, 0x31A00000), (0x40000000, 0x79800000)      # a CM4's two blocks of RAM
+LOW, HIGH = (0x01000000, 0x31A00000), (0x40000000, 0x78800000)      # a CM4's two blocks of RAM
 RAM = (LOW[0], HIGH[1])
 ALL = (0, 0xFFFFFFFF)
 CAPLENGTH = 0x20

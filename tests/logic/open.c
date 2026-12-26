@@ -589,7 +589,7 @@ static void add_ram(void)
 {
     static struct MemHeader blocks[RAM_BLOCKS] = {
         {.mh_Attributes = MEMF_FAST | MEMF_PUBLIC, .mh_Lower = (APTR)0x01000000, .mh_Upper = (APTR)0x31A00000},
-        {.mh_Attributes = MEMF_FAST | MEMF_PUBLIC, .mh_Lower = (APTR)0x40000000, .mh_Upper = (APTR)0x79800000},
+        {.mh_Attributes = MEMF_FAST | MEMF_PUBLIC, .mh_Lower = (APTR)0x40000000, .mh_Upper = (APTR)0x78800000},
     };
     struct ExecBase *SysBase = logic_exec();
 
