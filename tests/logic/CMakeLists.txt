@@ -15,5 +15,5 @@ emu68_logic_program(LogicDma
 emu68_logic_program(LogicOpen
     SOURCES open.c
     INCLUDES ${PROJECT_SOURCE_DIR} ${XHCI_DRIVER_DIR}/include
-    LIBRARIES Emu68PCIe::pcie_headers
+    LIBRARIES Emu68PCIe::pcie_headers InterruptLibrary::interrupt_headers
     OPTIONS ${XHCI_TEST_WARNINGS})
