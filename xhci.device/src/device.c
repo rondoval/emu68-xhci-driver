@@ -211,8 +211,16 @@ static BOOL clear_message_enable(struct Library *pcielibBase, struct pci_dev *pd
     return clear_pci_enable(pcielibBase, pd, (UBYTE)(offset + flags), enable);
 }
 
-static void xhci_reset_pci(struct Library *pcielibBase, struct pci_dev *pd)
+static void xhci_reset_pci(struct Library *pcielibBase, struct pci_dev *pd,
+                           struct Interrupt *isr)
 {
+    /* A halted controller can still leave its INTx route enabled across
+     * reboot. Remove only this server and let the provider mask the line. */
+    if (GetIntVectorType(pd) == PCI_IRQ_INTX)
+    {
+        RemIntVectorServer(pd, 0, isr);
+    }
+
     /* Try each independently even if another bit fails to clear. */
     BOOL msi = clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSI,
                                     PCI_MSI_FLAGS, PCI_MSI_FLAGS_ENABLE);
@@ -241,7 +249,7 @@ static void xhci_reset_prepare(APTR user)
         /* PCI configuration calls may take a semaphore. Keep interrupt
          * and supervisor callers on the MMIO-only halt path. */
         if (ctrl->pci_dev && reset_guard_can_wait(&base->resetGuard))
-            xhci_reset_pci(base->pcieBase, ctrl->pci_dev);
+            xhci_reset_pci(base->pcieBase, ctrl->pci_dev, &unit->irq_isr);
     }
 }
 
