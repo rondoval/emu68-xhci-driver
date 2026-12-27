@@ -28,8 +28,8 @@ Configuration-relevant changes across all releases, newest first:
 - **PCI discovery can continue after a 68k reboot on PC.** When a task calls
   `ColdReboot()`, the driver now disables MSI, MSI-X and bus mastering after
   the PCI controller halts. It also removes its INTx server so the next
-  session can use the interrupt line again. Leaving message interrupts
-  enabled could prevent the next boot from reaching AmigaDOS. The onboard
+  session can use the interrupt line again. A final controller reset clears
+  pending USB transfers before the next session reuses their memory. The onboard
   controller and the keyboard reset sequence keep their existing behaviour.
 
 

@@ -363,7 +363,7 @@ BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl)
  * @param hcor	pointer to host controller operation registers
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(struct xhci_hcor *hcor)
+s32 xhci_reset(struct xhci_hcor *hcor)
 {
 	u32 cmd;
 

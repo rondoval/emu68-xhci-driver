@@ -327,6 +327,9 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
  */
 BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl);
 
+/* Reset the controller and wait for it to become ready. */
+s32 xhci_reset(struct xhci_hcor *hcor);
+
 /* Sleep on the unit task's persistent sleep timer with the transfer-plane
  * lock RELEASED.  Unit task only, holding xfer_lock exactly once (the port
  * handlers and the lifecycle ops).  Direct submits and aborts proceed during
