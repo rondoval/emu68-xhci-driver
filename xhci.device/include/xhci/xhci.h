@@ -323,8 +323,9 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
  * xhci_reset_quiesce() - halt the HC so all DMA stops (pre-reset quiesce)
  *
  * @ctrl:	Controller
+ * Return: TRUE once HCHalted is set.
  */
-void xhci_reset_quiesce(struct xhci_ctrl *ctrl);
+BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl);
 
 /* Sleep on the unit task's persistent sleep timer with the transfer-plane
  * lock RELEASED.  Unit task only, holding xfer_lock exactly once (the port

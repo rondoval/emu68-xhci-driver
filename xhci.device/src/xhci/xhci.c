@@ -346,10 +346,15 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
  * The pre-reset quiesce (reset_guard): the machine is about to reset and the
  * HC must stop writing into RAM the next OS session reuses.
  */
-void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
+BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 {
 	if (xhci_halt(ctrl->hcor) != 0)
+	{
 		Kprintf("xhci: HC did not halt for reset quiesce\n");
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 /**

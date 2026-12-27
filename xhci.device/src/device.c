@@ -19,6 +19,7 @@
 
 
 #include <libraries/openpci.h>
+#include <libraries/pci_constants.h>
 
 #include <devices/newstyle.h>
 #include <devices/usbhcd_context.h>
@@ -183,6 +184,46 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     return 0;
 }
 
+/* ColdReboot leaves PCI configuration intact. Clear just the enable bits
+ * on the halted function before the next PCI probe sizes its BARs. */
+static BOOL clear_pci_enable(struct Library *pcielibBase, struct pci_dev *pd,
+                             UBYTE reg, UWORD enable)
+{
+    UWORD value = pci_read_config_word(reg, pd);
+    if (value == 0xffffU)
+        return FALSE;
+    if (!(value & enable))
+        return TRUE;
+
+    pci_write_config_word(reg, (UWORD)(value & ~enable), pd);
+    return !(pci_read_config_word(reg, pd) & enable);
+}
+
+static BOOL clear_message_enable(struct Library *pcielibBase, struct pci_dev *pd,
+                                 UBYTE capability, UBYTE flags, UWORD enable)
+{
+    ULONG offset = FindCapability(pd, capability);
+    if (!offset)
+        return TRUE;
+    if (offset > 0xffU - flags - 1)
+        return FALSE;
+
+    return clear_pci_enable(pcielibBase, pd, (UBYTE)(offset + flags), enable);
+}
+
+static void xhci_reset_pci(struct Library *pcielibBase, struct pci_dev *pd)
+{
+    /* Try each independently even if another bit fails to clear. */
+    BOOL msi = clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSI,
+                                    PCI_MSI_FLAGS, PCI_MSI_FLAGS_ENABLE);
+    BOOL msix = clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSIX,
+                                     PCI_MSIX_FLAGS, PCI_MSIX_FLAGS_ENABLE);
+    BOOL master = clear_pci_enable(pcielibBase, pd, PCI_COMMAND, PCI_COMMAND_MASTER);
+
+    if (!msi || !msix || !master)
+        Kprintf("xhci: PCI reset quiesce failed\n");
+}
+
 /* reset_guard prepare: halt every controller so ring/event/MSI DMA stops
  * before the machine resets. */
 static void xhci_reset_prepare(APTR user)
@@ -193,8 +234,14 @@ static void xhci_reset_prepare(APTR user)
     {
         struct XHCIUnit *unit = (struct XHCIUnit *)node;
 
-        if (unit->xhci_ctrl)
-            xhci_reset_quiesce(unit->xhci_ctrl);
+        struct xhci_ctrl *ctrl = unit->xhci_ctrl;
+        if (!ctrl || !xhci_reset_quiesce(ctrl))
+            continue;
+
+        /* PCI configuration calls may take a semaphore. Keep interrupt
+         * and supervisor callers on the MMIO-only halt path. */
+        if (ctrl->pci_dev && reset_guard_can_wait(&base->resetGuard))
+            xhci_reset_pci(base->pcieBase, ctrl->pci_dev);
     }
 }
 
