@@ -21,6 +21,14 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci.device 6.12
+
+## Bug fixes
+
+- When memory runs low during USB setup, the driver can now free an empty
+  or partially allocated ring without crashing.
+
+
 # Release notes — xhci.device 6.8
 
 Changes since v6.7.
