@@ -21,6 +21,15 @@ Configuration-relevant changes across all releases, newest first:
   stack configuration accordingly.
 
 
+# Release notes — xhci.device 6.11
+
+## Bug fixes
+
+- On PCs, the driver now waits for firmware to release a PCI USB controller
+  before starting it. It also clears leftover MSI and MSI-X enables before
+  requesting an interrupt.
+
+
 # Release notes — xhci.device 6.8
 
 Changes since v6.7.
