@@ -66,8 +66,15 @@ void xhci_ring_free(struct xhci_ctrl *ctrl, struct xhci_ring *ring)
 	}
 
 	struct xhci_segment *first_seg = ring->first_seg;
+	if (!first_seg)
+	{
+		pool_free(ctrl->metaPool, ring);
+		return;
+	}
+
+	/* Allocation failure leaves the last segment unlinked. */
 	struct xhci_segment *seg = first_seg->next;
-	while (seg != first_seg)
+	while (seg && seg != first_seg)
 	{
 		struct xhci_segment *next = seg->next;
 		xhci_segment_free(ctrl, seg);
