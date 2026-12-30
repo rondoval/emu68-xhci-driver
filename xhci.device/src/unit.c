@@ -60,7 +60,7 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	}
 
 	/* Not one that is disabled, or reserved for something else */
-	APTR key = DT_FindCompatible(DeviceTreeBase, NULL, (CONST_STRPTR)ONBOARD_XHCI_COMPATIBLE, DT_STATUS_OKAY);
+	APTR key = CDT_FindKeyByCompatible(DeviceTreeBase, NULL, (CONST_STRPTR)ONBOARD_XHCI_COMPATIBLE, DT_STATUS_OKAY);
 	if (key == NULL)
 	{
 		Kprintf("[bcm-xhci] %s: no %s that a driver may take\n", __func__, ONBOARD_XHCI_COMPATIBLE);
@@ -75,7 +75,7 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 		return -1;
 	}
 
-	*hccr = (struct xhci_hccr *)DT_GetBaseAddressVirtual(DeviceTreeBase, key, 0);
+	*hccr = (struct xhci_hccr *)CDT_GetRegAddress(DeviceTreeBase, key, 0);
 	if (*hccr == NULL)
 	{
 		Kprintf("[bcm-xhci] %s: Failed to get base address\n", __func__);
@@ -83,7 +83,7 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	}
 
 	struct dt_interrupt interrupt;
-	if (xhci_open_interrupts(unit->device) != 0 || !DT_ResolveInterrupt(DeviceTreeBase, key, 0, &interrupt) ||
+	if (xhci_open_interrupts(unit->device) != 0 || !CDT_GetInterrupt(DeviceTreeBase, key, 0, &interrupt) ||
 		int_line_resolve(&unit->device->interrupts, DeviceTreeBase, &interrupt, &unit->irq_line) != INTERR_OK)
 	{
 		Kprintf("[bcm-xhci] %s: no line for the controller's interrupt\n", __func__);
@@ -267,7 +267,7 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
 	struct clock clock;
-	if (DeviceTreeBase == NULL || !DT_GetClock(DeviceTreeBase, &clock))
+	if (DeviceTreeBase == NULL || !CDT_GetClock(DeviceTreeBase, &clock))
 	{
 		Kprintf("[xhci] %s: no clock in the device tree\n", __func__);
 		return UHIOERR_HOSTERROR;

@@ -125,7 +125,7 @@ static BOOL rp1_find_window(APTR DeviceTreeBase, APTR node, const struct dma_mem
 		const struct dt_dma_window candidate = {
 			.start = range.start,
 			.end = range.end,
-			.offset = ((u64)range.offsetHigh << 32) | range.offsetLow,
+			.offset = DTDMA_OFFSET(&range),
 		};
 		struct dma_mem_ctx reached = *ram; /* dma_mem_limit() leaves what lies in the window */
 
@@ -161,7 +161,7 @@ static s32 rp1_find_interrupt(struct XHCIUnit *unit, APTR DeviceTreeBase, APTR n
 				INTERRUPTNAME, (LONG)INTERRUPT_VERSION);
 		return -1;
 	}
-	if (DT_GetKeyInterrupt(node, 0, &found) != DTERR_OK)
+	if (DT_GetInterrupt(node, 0, &found) != DTERR_OK)
 	{
 		Kprintf("[rp1-xhci] %s: %s has no interrupt\n", __func__, DT_GetKeyName(node));
 		return -1;
