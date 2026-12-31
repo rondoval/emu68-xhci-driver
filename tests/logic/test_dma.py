@@ -313,6 +313,20 @@ def test_a_transfer_there_is_no_memory_to_track(steps):
     assert moved(after)[:2] == ("pool", 0x30000)
 
 
+@pytest.mark.parametrize("segments", [
+    pytest.param(1, id="control", marks=pytest.mark.xfail(
+        strict=True, reason="the driver sends Address Device without a ring for the control endpoint")),
+    pytest.param(3, id="next"),
+])
+def test_a_device_there_is_no_memory_for_a_whole_ring_of(run, segments):
+    """A ring starts with two segments. The one that got only its first, the control endpoint's or the next, is freed,
+    and the device works once there is memory."""
+    _, _, failed, _, _, _, read = run("start=0,0", f"segments={segments}", "device", "segments_back", "destroy", "device",
+                                      "read=ram,0,512")
+    assert failed["error"] == ERR_ALLOC_ERROR
+    assert moved(read) == ("buffer", 512, 1)
+
+
 # ---- What the controller reaches ----
 
 @pytest.mark.parametrize("offset", OFFSETS)

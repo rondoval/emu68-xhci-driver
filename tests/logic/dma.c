@@ -35,6 +35,8 @@
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Stop Endpoint behind it
  *   exhaust|refill                     take what is left of the driver's DMA pool, give it back
+ *   segments=<count>|segments_back     leave the driver so many free ring segments and no memory for more, give the
+ *                                      others back
  *   read_untracked=<buffer>            a bulk read, with no memory left for the driver's record of it
  *
  * A buffer is <place>,<offset>,<bytes>. The places: ram, which the controller
@@ -234,6 +236,9 @@ static struct
 
     APTR chunks[CHUNKS_MAX];                /* of the driver's pool, taken away from it */
     ULONG chunkCount;
+
+    APTR *segments;                 /* ring segments taken from the driver, each points to the next */
+    ULONG segmentCapacity;          /* how many the driver allocates at a time */
 } test;
 
 static UBYTE registers[XHC_REGISTER_BYTES] __attribute__((aligned(8)));
@@ -1673,6 +1678,70 @@ static BOOL step_read_untracked(void *context, const char *prefix, const char *o
     return TRUE;
 }
 
+/**
+ * step_segments() - Leave the driver a few free ring segments and no memory for more.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: how many.
+ *
+ * The driver's next allocation of segments is made larger than the RAM there is.
+ *
+ * Return: FALSE for other operands, before a start, or when segments are taken already.
+ */
+static BOOL step_segments(void *context, const char *prefix, const char *operands)
+{
+    struct slab_cache *segments = &test.ctrl->seg_slab;
+    APTR *segment;
+    ULONG count;
+
+    (void)context;
+    (void)prefix;
+    if (test.unit.xhci_ctrl == NULL || test.segmentCapacity != 0 || !logic_numbers(operands, &count, 1))
+        return FALSE;
+    begin();
+    test.segmentCapacity = segments->slab_capacity;
+    segments->slab_capacity = POOL_BYTES / segments->obj_size + 1u;
+    while ((segment = slab_alloc(segments)) != NULL)
+    {
+        *segment = test.segments;
+        test.segments = segment;
+    }
+    for (; count > 0 && (segment = test.segments) != NULL; count--)
+    {
+        test.segments = *segment;
+        slab_free(segments, segment);
+    }
+    return count == 0;
+}
+
+/**
+ * step_segments_back() - Give the others back.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands, or none were taken.
+ */
+static BOOL step_segments_back(void *context, const char *prefix, const char *operands)
+{
+    struct slab_cache *segments = &test.ctrl->seg_slab;
+    APTR *segment;
+
+    (void)context;
+    (void)prefix;
+    if (test.segmentCapacity == 0)
+        return FALSE;
+    begin();
+    segments->slab_capacity = test.segmentCapacity;
+    test.segmentCapacity = 0;
+    while ((segment = test.segments) != NULL)
+    {
+        test.segments = *segment;
+        slab_free(segments, segment);
+    }
+    return operands == NULL;
+}
+
 /* ---- State ---- */
 
 /**
@@ -1759,6 +1828,8 @@ static const struct LogicStep steps[] = {
     {"timeout_queued", step_timeout_queued},
     {"exhaust", step_exhaust},
     {"refill", step_refill},
+    {"segments", step_segments},
+    {"segments_back", step_segments_back},
     {"read_untracked", step_read_untracked},
 };
 
