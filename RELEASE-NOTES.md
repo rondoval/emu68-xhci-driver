@@ -78,6 +78,8 @@ Changes since v6.8.
   configuration when no class takes the first. The controller kept the old configuration's
   endpoints, and the USB bandwidth set aside for them, which other devices on the same
   controller then could not use.
+- **One cause of a crash is gone when memory runs out while a USB device is being set up.** The
+  driver gave back a transfer queue it had only half made, and freed memory that was not its own.
 
 ---
 
