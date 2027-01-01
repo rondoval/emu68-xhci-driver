@@ -32,6 +32,9 @@
 static ULONG read_register(const volatile void *address);
 #undef mmio_read32
 #define mmio_read32(address) read_register(address)
+static void write_register(ULONG value, volatile void *address);
+#undef mmio_write32
+#define mmio_write32(value, address) write_register(value, address)
 
 #include <xhci.device/src/unit.c>
 #include <xhci.device/src/rp1.c>
@@ -47,6 +50,12 @@ static ULONG read_register(const volatile void *address);
 #define REGISTER_MASK 0xfffu /* of an address: which register */
 #define HCCPARAMS1 0x10u
 #define CAPLENGTH 0x20u
+#define RP1_BLOCK 0xF3108000u     /* the RP1's interrupt block */
+#define RP1_BLOCK_BYTES 0x1000u
+#define RP1_BLOCK_SET 0x800u       /* where its "set" and "clear" copies begin */
+#define RP1_BLOCK_CLEAR 0xC00u
+#define RP1_BLOCK_LINE_0 0x008u    /* the register of line 0 in each */
+#define RP1_LINE_AS_EMU68_SETS_IT 0x9u /* enabled, and waits for an acknowledge after each interrupt */
 #define PCIE_SLOTS 60u /* more functions than pcie.library has */
 #define INTERRUPT_SLOTS 50u /* more functions than interrupt.library has */
 #define RP1_NUMBER 1000u    /* the fake library's number of an RP1's line 0 */
@@ -96,6 +105,8 @@ static struct
     ULONG registers;       /* what xhci_register() was given, its last call */
     ULONG operational;
     struct dt_dma_window given;
+    LONG rp1Line;          /* the RP1's line whose register was written, -1 for none */
+    ULONG rp1Bits;         /* what the register has then */
     ULONG core;            /* the USB core whose settings were made before xhci_register() */
     const char *coreNode;  /* and the node they came from, "" for none */
 } test;
@@ -117,6 +128,23 @@ static ULONG read_register(const volatile void *address)
     default:
         return 0;
     }
+}
+
+/**
+ * write_register() - Write a register. Only the lines of the RP1's interrupt block have one behind them.
+ * @value: the bits.
+ * @address: where; in the "set" or "clear" copy, which change only these bits.
+ */
+static void write_register(ULONG value, volatile void *address)
+{
+    const ULONG offset = (ULONG)address - RP1_BLOCK;
+
+    if (offset >= RP1_BLOCK_BYTES || offset < RP1_BLOCK_SET)
+        return;
+
+    const BOOL clears = offset >= RP1_BLOCK_CLEAR;
+    test.rp1Line = (LONG)((offset - (clears ? RP1_BLOCK_CLEAR : RP1_BLOCK_SET) - RP1_BLOCK_LINE_0) / sizeof(ULONG));
+    test.rp1Bits = clears ? test.rp1Bits & ~value : test.rp1Bits | value;
 }
 
 /* ---- The rest of the driver ---- */
@@ -607,6 +635,8 @@ static BOOL step_open(void *context, const char *prefix, const char *operands)
     test.given = (struct dt_dma_window){0};
     test.core = 0;
     test.coreNode = "";
+    test.rp1Line = -1;
+    test.rp1Bits = RP1_LINE_AS_EMU68_SETS_IT;
     test.unit.irq_line = (struct int_line){0};
     test.masters = 0;
     test.error = UnitOpen(&test.unit, (LONG)number, 0);
@@ -669,6 +699,9 @@ static void print_state(const void *context, const char *prefix)
     logic_print_text(prefix, ".core_node", test.coreNode);
     logic_print_number(prefix, ".interrupt", test.unit.irq_line.number);
     logic_print_number(prefix, ".flags", test.unit.irq_line.flags);
+    logic_key(key, prefix, ".rp1_line");
+    kv_num(key, test.rp1Line);
+    logic_print_number(prefix, ".rp1_bits", test.rp1Bits);
     logic_print_number(prefix, ".masters", test.masters);
     logic_print_number(prefix, ".running", test.running);
     logic_print_flag(prefix, ".owned", test.owner == (ULONG)&test.device.device.dd_Library.lib_Node);
@@ -739,6 +772,7 @@ int main(int argc, char **argv)
     test.tags = TAG_COUNT;
     test.window[1] = ~0u;
     test.coreNode = "";
+    test.rp1Line = -1;
     test.board.vendor = 1;
     test.board.device = 1;
     test.board.base_address[0] = TEST_BAR0;

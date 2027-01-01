@@ -35,9 +35,8 @@ Changes since v5.10.
 ## New features
 
 - **The USB ports of the Raspberry Pi 5 work.** The Pi 5 has two USB controllers with one USB 3.0
-  and one USB 2.0 port each: add **both unit 0 and unit 1** in your USB stack. It needs an Emu68
-  for the Pi 5 with `devicetree.resource` 2.0 and `interrupt.library` 2.0; the Pi 5 betas up to
-  0.2.7 have neither. On a Pi 4 or CM4 the units are the same as before.
+  and one USB 2.0 port each: add **both unit 0 and unit 1** in your USB stack. It needs Emu68
+  26.0 or later. On a Pi 4 or CM4 the units are the same as before.
 - **A controller on PCIe (the VL805, a USB card) no longer needs `gic400.library`.** The driver
   refused to open any unit without it. The Pi 4's own controller takes its interrupt from
   `interrupt.library` on an Emu68 that carries it, and from `gic400.library` on every other.
