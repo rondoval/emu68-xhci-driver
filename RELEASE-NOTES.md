@@ -81,12 +81,10 @@ Changes since v6.8.
 - **When memory ran out while a USB device was being set up, the Amiga could crash.** The driver
   freed memory that was not its own, or gave the controller a transfer queue that was not there.
   Now only that device's setup fails.
-- **PCI discovery can continue after a 68k reboot on PC.** When a task calls
-  `ColdReboot()`, the driver now disables MSI, MSI-X and bus mastering after
-  the PCI controller halts. It also removes its INTx server so the next
-  session can use the interrupt line again. A final controller reset clears
-  pending USB transfers before the next session reuses their memory. The onboard
-  controller and the keyboard reset sequence keep their existing behaviour.
+- **On a PC, USB and other PCI cards are found again after a restart of the Amiga.** A restart
+  by software left the USB controller's interrupt and its access to memory switched on, and the
+  next start could stop while it looked for PCI cards. The driver now resets a controller on
+  PCI and switches both off first, also after Ctrl-Amiga-Amiga on a USB keyboard.
 
 ---
 

@@ -399,11 +399,18 @@ static inline bus_addr_t xhci_highest_bus_addr(const struct xhci_hccr *hccr)
  * xhci_reset_quiesce() - halt the HC so all DMA stops (pre-reset quiesce)
  *
  * @ctrl:	Controller
- * Return: TRUE once HCHalted is set.
  */
-BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl);
+void xhci_reset_quiesce(struct xhci_ctrl *ctrl);
 
-/* Reset the controller and wait for it to become ready. */
+/**
+ * xhci_reset() - halt and reset the HC, and wait until it is ready again
+ *
+ * @clock:	the clock (timing.h)
+ * @hcor:	the controller's operational registers
+ *
+ * Busy-waits, for about 0.5 s at most.
+ * Return: 0, -EBUSY when it does not halt, else the failed wait's error.
+ */
 s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor);
 
 /* Sleep on the unit task's persistent sleep timer with the transfer-plane

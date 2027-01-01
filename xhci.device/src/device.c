@@ -19,7 +19,6 @@
 
 
 #include <libraries/openpci.h>
-#include <libraries/pci_constants.h>
 
 #include <devices/newstyle.h>
 #include <devices/usbhcd_context.h>
@@ -185,83 +184,40 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     return 0;
 }
 
-/* ColdReboot leaves PCI configuration intact. Clear just the enable bits
- * on the halted function before the next PCI probe sizes its BARs. */
-static BOOL clear_pci_enable(struct Library *pcielibBase, struct pci_dev *pd,
-                             UBYTE reg, UWORD enable)
-{
-    UWORD value = pci_read_config_word(reg, pd);
-    if (value == 0xffffU)
-        return FALSE;
-    if (!(value & enable))
-        return TRUE;
-
-    pci_write_config_word(reg, (UWORD)(value & ~enable), pd);
-    return !(pci_read_config_word(reg, pd) & enable);
-}
-
-static BOOL clear_message_enable(struct Library *pcielibBase, struct pci_dev *pd,
-                                 UBYTE capability, UBYTE flags, UWORD enable)
-{
-    ULONG offset = FindCapability(pd, capability);
-    if (!offset)
-        return TRUE;
-    if (offset > 0xffU - flags - 1)
-        return FALSE;
-
-    return clear_pci_enable(pcielibBase, pd, (UBYTE)(offset + flags), enable);
-}
-
-static void xhci_reset_pci(struct Library *pcielibBase, struct xhci_ctrl *ctrl,
-                           struct Interrupt *isr)
-{
-    struct pci_dev *pd = ctrl->pci_dev;
-
-    /* A halted controller can still leave its INTx route enabled across
-     * reboot. Remove only this server and let the provider mask the line. */
-    if (GetIntVectorType(pd) == PCI_IRQ_INTX)
-    {
-        RemIntVectorServer(pd, 0, isr);
-    }
-
-    /* Try each independently even if another bit fails to clear. */
-    BOOL msi = clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSI,
-                                    PCI_MSI_FLAGS, PCI_MSI_FLAGS_ENABLE);
-    BOOL msix = clear_message_enable(pcielibBase, pd, PCI_CAP_ID_MSIX,
-                                     PCI_MSIX_FLAGS, PCI_MSIX_FLAGS_ENABLE);
-    BOOL master = clear_pci_enable(pcielibBase, pd, PCI_COMMAND, PCI_COMMAND_MASTER);
-
-    if (!msi || !msix || !master)
-    {
-        Kprintf("xhci: PCI reset quiesce failed\n");
-        return;
-    }
-
-    /* Halting preserves the slots and event ring. Discard them before
-     * the next OS session reuses the buffers for a different purpose. */
-    if (xhci_reset(&ctrl->clock, ctrl->hcor))
-        Kprintf("xhci: controller reset failed before reboot\n");
-}
-
-/* reset_guard prepare: halt every controller so ring/event/MSI DMA stops
- * before the machine resets. */
+/*
+ * xhci_reset_prepare - reset_guard prepare: stop every controller before the 68k restarts.
+ *
+ * Called from ColdReboot(), in whatever context that was called.  A halted
+ * controller writes no more to RAM.  A PCI one is also reset and its
+ * interrupts and bus mastering are switched off (UnitResetPci()), which may
+ * wait for pcie.library's semaphore: only a caller that may wait does it.
+ */
 static void xhci_reset_prepare(APTR user)
 {
     struct XHCIDevice *base = user;
+    struct ExecBase *SysBase = base->sysBase;
+    const BOOL may_wait = reset_guard_can_wait(&base->resetGuard);
+
+    /* Keeps the unit tasks away from a controller in reset, which only
+     * busy-waits, and the units on their list.  Not ctrl->xfer_lock: a crashed
+     * task that holds it would keep the machine from restarting. */
+    if (may_wait)
+        Forbid();
 
     for (struct MinNode *node = base->units.mlh_Head; node->mln_Succ != NULL; node = node->mln_Succ)
     {
         struct XHCIUnit *unit = (struct XHCIUnit *)node;
 
-        struct xhci_ctrl *ctrl = unit->xhci_ctrl;
-        if (!ctrl || !xhci_reset_quiesce(ctrl))
+        if (!unit->xhci_ctrl)
             continue;
-
-        /* PCI configuration calls may take a semaphore. Keep interrupt
-         * and supervisor callers on the MMIO-only halt path. */
-        if (ctrl->pci_dev && reset_guard_can_wait(&base->resetGuard))
-            xhci_reset_pci(base->pcieBase, ctrl, &unit->irq_isr);
+        if (may_wait && unit->controller == XHCI_PCI)
+            UnitResetPci(unit);
+        else
+            xhci_reset_quiesce(unit->xhci_ctrl);
     }
+
+    if (may_wait)
+        Permit();
 }
 
 /*
@@ -274,6 +230,10 @@ static void xhci_reset_prepare(APTR user)
  * controller once bulk traffic stops (xhci_reset_warn_tick).  A controller
  * with no task to drain it is halted here, as the inline path would; with no
  * unit left to wait for, the reset is reported done at once.
+ *
+ * Done is reported with reset_guard_ack(), which leaves xhci_reset_prepare()
+ * to a ColdReboot() that follows: a USB keyboard's class runs the reset
+ * handlers and then calls ColdReboot(), and the 68k restarts alone.
  */
 static void xhci_reset_defer(APTR user)
 {
@@ -295,7 +255,7 @@ static void xhci_reset_defer(APTR user)
     base->resetWarned = 1;
 
     if (draining == 0)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 /* One unit has halted its controller after the warning; the last one tells
@@ -310,7 +270,7 @@ void xhci_device_reset_unit_done(struct XHCIDevice *base)
     Permit();
 
     if (last)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), struct ExecBase *SysBase asm("a6"))
