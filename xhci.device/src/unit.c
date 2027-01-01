@@ -30,7 +30,6 @@
 #include <libraries/pcitags.h>
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
-#include <xhci/xhci-handoff.h>
 #include <xhci/xhci-direct.h>
 #include <rp1.h>
 #include <config.h>
@@ -180,7 +179,7 @@ static void xhci_detect_quirks(const struct XHCIUnit *unit, struct xhci_ctrl *ct
  * Map BAR, get register pointers, learn which RAM the controller reaches and
  * enable bus mastering
  */
-static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd, const struct clock *clock,
+static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 						  struct xhci_hccr **hccr, struct xhci_hcor **hcor,
 						  struct dt_dma_window *window)
 {
@@ -190,24 +189,6 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd, const
 		Kprintf("[xhci] %s: BAR0 not mapped\n", __func__);
 		return -EIO;
 	}
-	/* PC BIOS may still service this controller in SMM. Obtain ownership
-	 * before bus mastering, reset, DMA setup or controller start. */
-	ULONG size = 0;
-	struct TagItem tags[] = {
-		{ PRM_MemorySize0, (ULONG)&size },
-		{ TAG_DONE, 0 }
-	};
-	/* base_size[] stores the raw BAR mask in the public ABI. Ask the
-	 * library for its decoded extent instead of treating that mask as bytes. */
-	if (GetBoardAttrsA(pd, tags) != 1)
-		return -EINVAL;
-	s32 result = xhci_bios_handoff(clock, (volatile u8 *)*hccr, size);
-	if (result)
-	{
-		Kprintf("[xhci] %s: firmware handoff failed: %ld\n", __func__, result);
-		return result;
-	}
-	Kprintf("[xhci] %s: firmware handoff complete\n", __func__);
 	KprintfT("[xhci] %s: init mapped hccr %lx\n", __func__, *hccr);
 
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr +
@@ -269,14 +250,6 @@ static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 	}
 
 	struct Library *pcielibBase = device->pcieBase;
-	struct ExecBase *SysBase = device->sysBase;
-	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
-	struct clock clock;
-	if (DeviceTreeBase == NULL || !CDT_GetClock(DeviceTreeBase, &clock))
-	{
-		Kprintf("[xhci] %s: no clock in the device tree\n", __func__);
-		return UHIOERR_HOSTERROR;
-	}
 
 	/* pcie.library handles bus init + VL805 firmware reload on first open */
 	struct pci_dev *pd = NULL;
@@ -306,7 +279,7 @@ static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 		return UHIOERR_BADPARAMS;
 	}
 
-	s32 result = pcie_xhci_init(pcielibBase, pd, &clock, ret_hccr, ret_hcor, window);
+	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor, window);
 	if (result != 0)
 	{
 		Kprintf("[xhci] %s: Failed to initialize XHCI PCI device: %ld\n", __func__, result);

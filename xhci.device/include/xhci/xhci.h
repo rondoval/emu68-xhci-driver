@@ -51,6 +51,10 @@ union xhci_trb;
 
 #define XHCI_MAX_RESET_USEC (250 * 1000)
 
+/* A PC's firmware gets this long to give a controller up: the wait should not
+ * exceed 1 s (xHCI 1.2b 4.22.1) */
+#define XHCI_MAX_HANDOFF_USEC (1000 * 1000)
+
 #include <xhci/xhci-regs.h>
 
 /* USB3 LPM exit-latency timing constants (USB 3.1 Appendix C, all ns) */

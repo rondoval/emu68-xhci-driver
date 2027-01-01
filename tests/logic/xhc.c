@@ -26,6 +26,9 @@
 #define DCBAAP (XHC_OPERATIONAL + 0x30u)
 #define PORTSC(port) (XHC_OPERATIONAL + 0x3f0u + 0x10u * (port)) /* from 1 */
 #define CAPABILITIES 0x500u /* the extended ones (7) */
+#define LAST_PROTOCOL (CAPABILITIES + 0x10u)
+#define LEGACY_SUPPORT (CAPABILITIES + 0x20u) /* 7.1, with a PC's firmware */
+#define LEGACY_CONTROL (LEGACY_SUPPORT + 0x04u)
 #define RUNTIME 0x600u
 #define MFINDEX (RUNTIME + 0x00u)
 #define ERSTSZ (RUNTIME + 0x28u)
@@ -54,6 +57,15 @@
 #define PORTSC_CONNECT_CHANGE 0x20000u
 #define PORTSC_RESET_CHANGE 0x200000u
 #define MFINDEX_MASK 0x3fffu
+#define LEGACY_ID 1u
+#define LEGACY_LINK ((LEGACY_SUPPORT - LAST_PROTOCOL) / 4u << 8) /* the next capability pointer that leads to it */
+#define LEGACY_FIRMWARE_OWNED 0x00010000u
+#define LEGACY_OS_OWNED_BYTE (LEGACY_SUPPORT + 3u)
+#define LEGACY_OS_OWNED 0x01u           /* in that byte */
+#define LEGACY_RESERVED 0xa4540000u     /* some of the bits to preserve */
+#define LEGACY_INTERRUPTS 0x0000e011u   /* what raises an SMI */
+#define LEGACY_EVENTS 0xe0000000u       /* a 1 clears */
+#define LEGACY_CONTROL_BOOTED 0xe00effffu /* all of those, and all the bits to preserve */
 #define FRAME 8u /* microframes */
 
 /* ---- What is in the RAM (6) ---- */
@@ -203,6 +215,8 @@ static struct
     struct Region regions[REGIONS_MAX];
     ULONG regionCount;
     BOOL running;
+    BOOL firmware;         /* a PC's firmware started it, and it has the capability for that */
+    BOOL firmwareReleases; /* which gives it up when asked */
 
     struct Ring commands;
     BOOL commandsRunning; /* CRCR.CRR */
@@ -377,6 +391,29 @@ static void set_commands_running(BOOL running)
 }
 
 /**
+ * xhc_legacy() - Who owns the controller.
+ *
+ * Return: the two registers, 0 without the capability.
+ */
+struct XhcLegacy xhc_legacy(void)
+{
+    if (!xhc.firmware)
+        return (struct XhcLegacy){0, 0};
+    return (struct XhcLegacy){le32(*reg(LEGACY_SUPPORT)), le32(*reg(LEGACY_CONTROL))};
+}
+
+/**
+ * set_legacy() - Give the controller the USB Legacy Support Capability, the last of its list.
+ * @legacy: the two registers.
+ */
+static void set_legacy(const struct XhcLegacy *legacy)
+{
+    *reg(LAST_PROTOCOL) = le32(le32(*reg(LAST_PROTOCOL)) | LEGACY_LINK);
+    *reg(LEGACY_SUPPORT) = le32(legacy->support);
+    *reg(LEGACY_CONTROL) = le32(legacy->control);
+}
+
+/**
  * reset() - What a new controller has, and one after USBCMD.HCRST.
  */
 static void reset(void)
@@ -397,11 +434,15 @@ static void reset(void)
         {CAPABILITIES + 0x18u, 1u << 8 | 2u},
     };
 
+    const struct XhcLegacy legacy = xhc_legacy(); /* 4.22.1: HCRST leaves it as it is */
+
     memset(xhc.registers, 0, XHC_REGISTER_BYTES);
     for (ULONG i = 0; i < sizeof(values) / sizeof(values[0]); i++)
         *reg(values[i][0]) = le32(values[i][1]);
     if (xhc.wide)
         *reg(HCCPARAMS1) = le32(le32(*reg(HCCPARAMS1)) | 1u);
+    if (xhc.firmware)
+        set_legacy(&legacy);
     memset(xhc.slots, 0, sizeof(xhc.slots));
     xhc.running = FALSE;
     xhc.commandsRunning = FALSE;
@@ -421,6 +462,17 @@ void xhc_create(UBYTE *registers, bus_addr_t offset, BOOL wide)
     xhc.offset = offset;
     xhc.wide = wide;
     reset();
+}
+
+/**
+ * xhc_boot_firmware() - A PC's firmware has started the controller before the driver comes.
+ * @releases: it stops when it is asked to; FALSE for one that never does.
+ */
+void xhc_boot_firmware(BOOL releases)
+{
+    xhc.firmware = TRUE;
+    xhc.firmwareReleases = releases;
+    set_legacy(&(struct XhcLegacy){LEGACY_RESERVED | LEGACY_FIRMWARE_OWNED | LEGACY_ID, LEGACY_CONTROL_BOOTED});
 }
 
 /* ---- The event ring (4.9.4) ---- */
@@ -1414,6 +1466,10 @@ static void start(void)
  */
 static void write_command(ULONG offset, ULONG value)
 {
+    const struct XhcLegacy legacy = xhc_legacy();
+
+    if (legacy.support & LEGACY_FIRMWARE_OWNED || legacy.control & LEGACY_INTERRUPTS)
+        xhc.faults.broken++;
     if (value & USBCMD_RESET)
     {
         reset();
@@ -1473,6 +1529,35 @@ static void write_event_dequeue(ULONG offset, ULONG value)
 }
 
 /**
+ * write_legacy_control() - USBLEGCTLSTS: a 1 clears an event, the other bits are kept as written.
+ * @offset: the register.
+ * @value: what was written.
+ */
+static void write_legacy_control(ULONG offset, ULONG value)
+{
+    const ULONG events = le32(*reg(offset)) & ~value & LEGACY_EVENTS;
+
+    *reg(offset) = le32((value & ~LEGACY_EVENTS) | events);
+}
+
+/**
+ * xhc_write8() - A write to one byte of a register: the OS semaphore of USBLEGSUP, nothing else allows it.
+ * @value: what is written.
+ * @address: the byte.
+ */
+void xhc_write8(UBYTE value, volatile UBYTE *address)
+{
+    if (!xhc.firmware || (ULONG)address - (ULONG)xhc.registers != LEGACY_OS_OWNED_BYTE)
+    {
+        xhc.faults.strays++;
+        return;
+    }
+    *address = value;
+    if (value & LEGACY_OS_OWNED && xhc.firmwareReleases)
+        *reg(LEGACY_SUPPORT) = le32(le32(*reg(LEGACY_SUPPORT)) & ~LEGACY_FIRMWARE_OWNED);
+}
+
+/**
  * ring_doorbell() - A doorbell (5.6).
  * @slot: whose; 0 for the command ring.
  * @value: the endpoint, and its stream.
@@ -1513,6 +1598,7 @@ void xhc_write32(ULONG value, volatile __le32 *address)
         {CRCR, write_crcr},
         {CRCR + 4u, write_crcr},
         {ERDP + 4u, write_event_dequeue},
+        {LEGACY_CONTROL, write_legacy_control},
     };
     const ULONG offset = (ULONG)address - (ULONG)xhc.registers;
 

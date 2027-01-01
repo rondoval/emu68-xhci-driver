@@ -32,7 +32,7 @@ device, and posts the events. What would lead a real one astray makes the test f
 - `strays`: an address that leads to no RAM the controller reaches, one that lacks the offset or its high
   half for example.
 - `broken`: a structure over a page boundary (table 6-1), a buffer over a 64 KB one (6.4.1), a TD handed
-  over in part.
+  over in part, a command to a controller that a PC's firmware still runs (4.22.1).
 - `spoiled`: a device was sent other data.
 - `repeats`: only one side of an endpoint started its data toggle or sequence number anew, and a packet was
   dropped for it.

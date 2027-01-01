@@ -317,6 +317,19 @@ def test_no_start_with_an_allocation_that_fails(run):
     assert 10 < number < 99, "the start has other allocations than this test takes it to have"
 
 
+# ---- A PC's firmware ----
+
+@pytest.mark.parametrize("firmware", ["firmware=1", "firmware=0"])
+def test_a_controller_is_taken_over_from_the_firmware(run, firmware):
+    """4.22.1, 7.1: before the first command to the controller (xhc.c counts one that comes too early as broken), also
+    from a firmware that does not answer. Its interrupts are off, its events cleared, the reserved bits as they were."""
+    _, started, _, read, _, again = run(firmware, "start=0,0", "device", "read=ram,0,512", "stop", "start=0,0")
+    for step in (started, again):
+        assert step["error"] == "0"
+        assert (int(step["legacy_support"], 16), int(step["legacy_control"], 16)) == (0xA5540001, 0x000E1FEE)
+    assert moved(read) == ("buffer", 512, 1)
+
+
 # ---- What the controller reaches ----
 
 @pytest.mark.parametrize("offset", OFFSETS)

@@ -417,6 +417,11 @@ u32 *xhci_find_next_capability(struct xhci_ctrl *ctrl, u32 cap_id, u32 *init_off
 
 	struct xhci_hccr *hccr = ctrl->hccr;
 	u32 hccParams = mmio_read32(&hccr->cr_hccparams1);
+	if (hccParams == 0xffffffffU) /* the controller is gone, and so is its list */
+	{
+		*init_offset = XHCI_EXT_CAPS_SEARCH_DONE;
+		return NULL;
+	}
 
 	u32 current_offset = (*init_offset != 0) ? *init_offset : HCC_EXT_CAPS(hccParams) << 2;
 	while (current_offset != XHCI_EXT_CAPS_SEARCH_DONE)
@@ -665,6 +670,43 @@ static s32 xhci_find_dma_ram(struct xhci_ctrl *ctrl, const struct xhci_hccr *hcc
 	return dma_mem_limit(&ctrl->dma_ctx, window, xhci_highest_bus_addr(hccr)) ? 0 : -ENOMEM;
 }
 
+/**
+ * xhci_take_from_firmware() - Take a controller over from a PC's firmware (xHCI 1.2b 4.22.1, 7.1).
+ * @ctrl: the controller, on PCI; its registers and clock are set already
+ *
+ * The firmware (BIOS) may still run the controller, so that a USB keyboard works
+ * before an operating system does.  It learns of the controller's events by System
+ * Management Interrupts (SMIs), behind the operating system's back.  It is asked
+ * to stop, then its SMIs are switched off.  The specification does not say what
+ * follows when it does not stop: it is taken for broken and the controller is used
+ * anyway, as Linux does, or the PC would have no USB.
+ *
+ * A controller that no firmware runs is taken at once.  One without the capability
+ * has nothing to hand over.
+ */
+static void xhci_take_from_firmware(struct xhci_ctrl *ctrl)
+{
+	u32 next = 0;
+	u32 *support = xhci_find_next_capability(ctrl, XHCI_EXT_CAPS_LEGACY, &next);
+	if (support == NULL)
+		return;
+
+	/* One byte: the firmware may write its own semaphore, the byte before, at any time */
+	u8 *os_owned = (u8 *)support + XHCI_HC_OS_OWNED_BYTE;
+	mmio_write8((u8)(mmio_read8(os_owned) | XHCI_HC_OS_OWNED_BIT), os_owned);
+
+	if (handshake(&ctrl->clock, support, XHCI_HC_BIOS_OWNED | XHCI_HC_OS_OWNED, XHCI_HC_OS_OWNED,
+				  XHCI_MAX_HANDOFF_USEC))
+	{
+		u32 owners = mmio_read32(support);
+		Kprintf("the firmware keeps the controller (%08lx), taking it\n", owners);
+		mmio_write32((owners & ~XHCI_HC_BIOS_OWNED) | XHCI_HC_OS_OWNED, support);
+	}
+
+	u32 *control = support + XHCI_LEGACY_CONTROL_OFFSET / sizeof(u32);
+	mmio_write32((mmio_read32(control) & XHCI_LEGACY_DISABLE_SMI) | XHCI_LEGACY_SMI_EVENTS, control);
+}
+
 s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor,
 				  const struct dt_dma_window *window)
 {
@@ -679,6 +721,11 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 										 ctrl->rtReqHistBuckets, XHCI_RT_REQ_HIST_BOUNDS};
 	ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
 	lock_prof_init(&ctrl->lockProf, &ctrl->clock, "xhci");
+
+	ctrl->hccr = hccr;
+	ctrl->hcor = hcor;
+	if (ctrl->pci_dev)
+		xhci_take_from_firmware(ctrl);
 
 	s32 ret = xhci_reset(&ctrl->clock, hcor);
 	if (ret)
@@ -716,8 +763,6 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	_NewMinList(&ctrl->pending_commands);
 
-	ctrl->hccr = hccr;
-	ctrl->hcor = hcor;
 	/* Cached once: the context accessors consult this on every slot/ep access */
 	ctrl->ctx_size = (u16)CTX_SIZE(mmio_read32(&hccr->cr_hccparams1));
 	ret = xhci_lowlevel_init(ctrl);
