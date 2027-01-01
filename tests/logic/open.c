@@ -99,9 +99,10 @@ static struct
     ULONG masters;         /* pci_set_master() calls in this step */
     BOOL stuck;            /* xhci_reset() fails */
     UWORD command;         /* the board's PCI_COMMAND register */
-    ULONG calls;           /* how many of the two below were made, over all steps */
-    ULONG resetCall;       /* which of them was xhci_reset(), from 1; 0 for none */
+    ULONG calls;           /* how many of the three below were made, over all steps */
+    ULONG haltCall;        /* which of them was xhci_reset_quiesce(), from 1; 0 for none */
     ULONG shutdownCall;    /* and xhci_int_shutdown() */
+    ULONG resetCall;       /* and xhci_reset() */
     s32 error;             /* what UnitOpen() returned */
     ULONG running;         /* controllers started and not stopped */
     ULONG registers;       /* what xhci_register() was given, its last call */
@@ -162,6 +163,16 @@ void xhci_deregister(struct xhci_ctrl *ctrl)
 {
     (void)ctrl;
     test.running--;
+}
+
+/**
+ * xhci_reset_quiesce() - The controller is halted.
+ * @ctrl: unused.
+ */
+void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
+{
+    (void)ctrl;
+    test.haltCall = ++test.calls;
 }
 
 /**
@@ -765,8 +776,9 @@ static void print_state(const void *context, const char *prefix)
     logic_print_number(prefix, ".flags", test.unit.irq_line.flags);
     logic_print_number(prefix, ".masters", test.masters);
     print_hex(prefix, ".command", test.command);
-    logic_print_number(prefix, ".reset_call", test.resetCall);
+    logic_print_number(prefix, ".halt_call", test.haltCall);
     logic_print_number(prefix, ".shutdown_call", test.shutdownCall);
+    logic_print_number(prefix, ".reset_call", test.resetCall);
     logic_print_number(prefix, ".running", test.running);
     logic_print_flag(prefix, ".owned", test.owner == (ULONG)&test.device.device.dd_Library.lib_Node);
     logic_print_text(prefix, ".claimed", test.unit.onboard_claim.hc_Name);

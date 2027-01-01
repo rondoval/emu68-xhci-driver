@@ -156,13 +156,14 @@ def test_the_second_board_does_not_exist(steps):
 
 @pytest.mark.parametrize("stuck", ["stuck=0", "stuck=1"])
 def test_a_board_is_left_quiet_for_the_next_session(steps, stuck):
-    """ColdReboot() restarts the 68k alone: the controller is reset, then its interrupt and its bus mastering go off,
-    also when the reset fails. The command register's other bits stay, and nothing is freed or given back."""
+    """ColdReboot() restarts the 68k alone: the controller is halted, its interrupt goes off, it is reset (5.4.1 of the
+    xHCI Specification: no register is written meanwhile), and its bus mastering goes off, also when the reset fails.
+    The command register's other bits stay, and nothing is freed or given back."""
     _, opened, left = steps("cm4-guest", stuck, PCIE, "reset")
     before, after = (int(step["command"], 16) for step in (opened, left))
     assert before & PCI_COMMAND_MASTER
     assert after == before & ~PCI_COMMAND_MASTER
-    assert (left["reset_call"], left["shutdown_call"]) == ("1", "2")
+    assert (left["halt_call"], left["shutdown_call"], left["reset_call"]) == ("1", "2", "3")
     assert (left["running"], left["owned"]) == ("1", "yes")
 
 
