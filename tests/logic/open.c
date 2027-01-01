@@ -191,6 +191,22 @@ s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
 }
 
 /**
+ * xhci_bios_handoff() - No firmware has the controller.
+ * @clock: unused.
+ * @base: unused.
+ * @size: unused.
+ *
+ * Return: 0.
+ */
+s32 xhci_bios_handoff(const struct clock *clock, volatile u8 *base, u32 size)
+{
+    (void)clock;
+    (void)base;
+    (void)size;
+    return 0;
+}
+
+/**
  * xhci_open_pcie_library() - pcie.library is open.
  * @device: unused.
  *
@@ -351,6 +367,11 @@ static ULONG stub_get_attributes(struct pci_dev *board asm("a0"), struct TagItem
         if (tags->ti_Tag == PRM_DMAOffset && test.tags > 0)
         {
             *(bus_addr_t *)tags->ti_Data = test.offset;
+            known++;
+        }
+        if (tags->ti_Tag == PRM_MemorySize0)
+        {
+            *(ULONG *)tags->ti_Data = REGISTER_MASK + 1u;
             known++;
         }
         if (tags->ti_Tag == PRM_DMAWindow && test.tags > 1)

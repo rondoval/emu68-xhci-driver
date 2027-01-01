@@ -85,6 +85,9 @@ Changes since v6.8.
   by software left the USB controller's interrupt and its access to memory switched on, and the
   next start could stop while it looked for PCI cards. The driver now resets a controller on
   PCI and switches both off first, also after Ctrl-Amiga-Amiga on a USB keyboard.
+- On PCs, the driver now waits for firmware to release a PCI USB controller
+  before starting it. It also clears leftover MSI and MSI-X enables before
+  requesting an interrupt.
 
 ---
 
