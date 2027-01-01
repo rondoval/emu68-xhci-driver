@@ -18,6 +18,7 @@ RAM = (LOW[0], HIGH[1])
 ALL = (0, 0xFFFFFFFF)
 CAPLENGTH = 0x20
 ONBOARD = "xhci@7e9c0000"
+PCI_COMMAND_MASTER = 0x4
 PCIE = "open=1"             # unit 0 is the board's own controller
 
 
@@ -151,6 +152,19 @@ def test_a_failed_start_gives_the_board_back(steps):
 def test_the_second_board_does_not_exist(steps):
     (step,) = steps("cm4-guest", "open=2")
     assert_refused(step)
+
+
+@pytest.mark.parametrize("stuck", ["stuck=0", "stuck=1"])
+def test_a_board_is_left_quiet_for_the_next_session(steps, stuck):
+    """ColdReboot() restarts the 68k alone: the controller is halted, its interrupt goes off, it is reset (5.4.1 of the
+    xHCI Specification: no register is written meanwhile), and its bus mastering goes off, also when the reset fails.
+    The command register's other bits stay, and nothing is freed or given back."""
+    _, opened, left = steps("cm4-guest", stuck, PCIE, "reset")
+    before, after = (int(step["command"], 16) for step in (opened, left))
+    assert before & PCI_COMMAND_MASTER
+    assert after == before & ~PCI_COMMAND_MASTER
+    assert (left["halt_call"], left["shutdown_call"], left["reset_call"]) == ("1", "2", "3")
+    assert (left["running"], left["owned"]) == ("1", "yes")
 
 
 # ---- The Pi 5's, in its RP1 ----

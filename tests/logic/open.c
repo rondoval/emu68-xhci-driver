@@ -2,7 +2,8 @@
 /*
  * open.c - LogicOpen: how a unit finds its controller and the RAM that reaches
  * (UnitOpen() of unit.c, and rp1.c), on a device tree and against a fake
- * pcie.library and interrupt.library, or with gic400.library alone.
+ * pcie.library and interrupt.library, or with gic400.library alone. And how a
+ * board on PCIe is left for the next session (UnitResetPci()).
  *
  * Steps. The first ones set something up, which stays:
  *   tree=<file>          the device tree
@@ -20,6 +21,8 @@
  *   gic400=<0|1>         whether there is a gic400.library, which serves where interrupt.library is missing
  * And the unit's:
  *   open=<unit>, close
+ *   stuck=<0|1>          whether xhci_reset() fails; stays
+ *   reset                a ColdReboot() comes, for a unit on PCIe
  *
  * Exec's list has the two blocks of Fast RAM a CM4 has, with no memory behind
  * them. Nothing is behind the controllers' registers either: the driver reads
@@ -67,10 +70,13 @@ static void write_register(ULONG value, volatile void *address);
 #define RAM_BLOCKS 2u
 #define TAG_COUNT 2u /* PRM_DMAOffset and PRM_DMAWindow */
 #define ONBOARD_NAME "xhci@7e9c0000"
+#define OTHER_COMMAND_BITS (PCI_COMMAND_MEMORY | PCI_COMMAND_SERR) /* the driver leaves them alone */
 
 enum PcieLvo : LONG
 {
     LVO_PCI_FIND_CLASS = -0x60,
+    LVO_PCI_READ_CONFIG_WORD = -0x72,
+    LVO_PCI_WRITE_CONFIG_WORD = -0x84,
     LVO_PCI_SET_MASTER = -0x90,
     LVO_GET_BOARD_ATTRS = -0xd2,
     LVO_SET_BOARD_ATTRS = -0xd8,
@@ -100,6 +106,12 @@ static struct
     struct Library *gic400Base;
     ULONG owner;           /* PRM_BoardOwner as last set */
     ULONG masters;         /* pci_set_master() calls in this step */
+    BOOL stuck;            /* xhci_reset() fails */
+    UWORD command;         /* the board's PCI_COMMAND register */
+    ULONG calls;           /* how many of the three below were made, over all steps */
+    ULONG haltCall;        /* which of them was xhci_reset_quiesce(), from 1; 0 for none */
+    ULONG shutdownCall;    /* and xhci_int_shutdown() */
+    ULONG resetCall;       /* and xhci_reset() */
     s32 error;             /* what UnitOpen() returned */
     ULONG running;         /* controllers started and not stopped */
     ULONG registers;       /* what xhci_register() was given, its last call */
@@ -182,6 +194,31 @@ void xhci_deregister(struct xhci_ctrl *ctrl)
 }
 
 /**
+ * xhci_reset_quiesce() - The controller is halted.
+ * @ctrl: unused.
+ */
+void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
+{
+    (void)ctrl;
+    test.haltCall = ++test.calls;
+}
+
+/**
+ * xhci_reset() - The controller is reset.
+ * @clock: unused.
+ * @hcor: unused.
+ *
+ * Return: 0, or the failure that was asked for.
+ */
+s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
+{
+    (void)clock;
+    (void)hcor;
+    test.resetCall = ++test.calls;
+    return test.stuck ? -EBUSY : 0;
+}
+
+/**
  * xhci_open_pcie_library() - pcie.library is open.
  * @device: unused.
  *
@@ -240,12 +277,13 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 }
 
 /**
- * xhci_int_shutdown() - No interrupt.
+ * xhci_int_shutdown() - Note when it came.
  * @unit: unused.
  */
 void xhci_int_shutdown(struct XHCIUnit *unit)
 {
     (void)unit;
+    test.shutdownCall = ++test.calls;
 }
 
 /**
@@ -287,14 +325,41 @@ static struct pci_dev *stub_find_class(ULONG wanted asm("d0"), const struct pci_
 }
 
 /**
- * stub_set_master() - pci_set_master(): count it.
+ * stub_set_master() - pci_set_master(): count it, and set the board's bit.
  *
  * Return: TRUE.
  */
 static BOOL stub_set_master(void)
 {
     test.masters++;
+    test.command |= PCI_COMMAND_MASTER;
     return TRUE;
+}
+
+/**
+ * stub_read_config_word() - pci_read_config_word(): the command register.
+ * @reg: which register.
+ * @board: unused.
+ *
+ * Return: its value, or all ones for another register.
+ */
+static UWORD stub_read_config_word(UBYTE reg asm("d0"), struct pci_dev *board asm("a0"))
+{
+    (void)board;
+    return reg == PCI_COMMAND ? test.command : (UWORD)~0u;
+}
+
+/**
+ * stub_write_config_word() - pci_write_config_word(): the command register.
+ * @reg: which register.
+ * @value: what it is set to.
+ * @board: unused.
+ */
+static void stub_write_config_word(UBYTE reg asm("d0"), UWORD value asm("d1"), struct pci_dev *board asm("a0"))
+{
+    (void)board;
+    if (reg == PCI_COMMAND)
+        test.command = value;
 }
 
 /**
@@ -671,6 +736,39 @@ static BOOL step_close(void *context, const char *prefix, const char *operands)
 }
 
 /**
+ * step_stuck() - The controller does not reset, or does.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: 0 or 1.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_stuck(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    return read_flag(operands, &test.stuck);
+}
+
+/**
+ * step_reset() - The 68k is about to restart.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: none.
+ *
+ * Return: FALSE when there are operands, or no unit on PCIe is open.
+ */
+static BOOL step_reset(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    if (operands != NULL || test.unit.xhci_ctrl == NULL || test.unit.controller != XHCI_PCI)
+        return FALSE;
+    UnitResetPci(&test.unit);
+    return TRUE;
+}
+
+/**
  * print_hex() - Print a number in hexadecimal.
  * @prefix: the step's prefix.
  * @name: the key's end.
@@ -710,6 +808,10 @@ static void print_state(const void *context, const char *prefix)
     kv_num(key, test.rp1Line);
     logic_print_number(prefix, ".rp1_bits", test.rp1Bits);
     logic_print_number(prefix, ".masters", test.masters);
+    print_hex(prefix, ".command", test.command);
+    logic_print_number(prefix, ".halt_call", test.haltCall);
+    logic_print_number(prefix, ".shutdown_call", test.shutdownCall);
+    logic_print_number(prefix, ".reset_call", test.resetCall);
     logic_print_number(prefix, ".running", test.running);
     logic_print_flag(prefix, ".owned", test.owner == (ULONG)&test.device.device.dd_Library.lib_Node);
     logic_print_text(prefix, ".claimed", test.unit.onboard_claim.hc_Name);
@@ -717,6 +819,8 @@ static void print_state(const void *context, const char *prefix)
 
 static const struct FakeFunction functions[] = {
     {LVO_PCI_FIND_CLASS, (APTR)stub_find_class},
+    {LVO_PCI_READ_CONFIG_WORD, (APTR)stub_read_config_word},
+    {LVO_PCI_WRITE_CONFIG_WORD, (APTR)stub_write_config_word},
     {LVO_PCI_SET_MASTER, (APTR)stub_set_master},
     {LVO_GET_BOARD_ATTRS, (APTR)stub_get_attributes},
     {LVO_SET_BOARD_ATTRS, (APTR)stub_set_attributes},
@@ -743,6 +847,8 @@ static const struct LogicStep steps[] = {
     {"gic400", step_gic400},
     {"open", step_open},
     {"close", step_close},
+    {"stuck", step_stuck},
+    {"reset", step_reset},
 };
 
 /**
@@ -783,6 +889,7 @@ int main(int argc, char **argv)
     test.board.vendor = 1;
     test.board.device = 1;
     test.board.base_address[0] = TEST_BAR0;
+    test.command = OTHER_COMMAND_BITS;
     test.device.sysBase = logic_exec();
     test.device.pcieBase = fake_library_create("pcie.library", PCIE_SLOTS, sizeof(struct Library), NULL, functions,
                                                LOGIC_COUNT_OF(functions));

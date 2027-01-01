@@ -80,6 +80,13 @@ Changes since v6.8.
 - **When memory ran out while a USB device was being set up, the Amiga could crash.** The driver
   freed memory that was not its own, or gave the controller a transfer queue that was not there.
   Now only that device's setup fails.
+- **On a PC, USB and other PCI cards are found again after a restart of the Amiga.** A restart
+  by software left the USB controller's interrupt and its access to memory switched on, and the
+  next start could stop while it looked for PCI cards. The driver now resets a controller on
+  PCI and switches both off first, also after Ctrl-Amiga-Amiga on a USB keyboard.
+- **On a PC, the driver takes the USB controller over from the BIOS.** A BIOS that makes USB
+  keyboards work before an operating system starts could go on using the controller behind the
+  driver's back. The driver now asks it to stop and waits up to a second for that.
 
 ---
 

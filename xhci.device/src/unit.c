@@ -204,6 +204,37 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	return 0;
 }
 
+/**
+ * UnitResetPci() - Leave a PCI controller as the next session's drivers expect it.
+ * @unit: an open unit whose controller is on PCI
+ *
+ * For ColdReboot(), which restarts the 68k and leaves the PCI devices as they
+ * are.  The reset makes the controller forget its rings and the events it still
+ * has to report.  The interrupt goes off before it, as in UnitClose(): the
+ * interrupt server writes registers, which is not allowed during a reset (xHCI
+ * 1.2b 5.4.1).  Bus mastering goes off last, as the controller should be halted
+ * then (4.21.2).  No step depends on the one before having succeeded.  Nothing is
+ * freed and the unit cannot be used afterwards.
+ *
+ * Task context only, as pcie.library's semaphore may make it wait.
+ */
+void UnitResetPci(struct XHCIUnit *unit)
+{
+	struct Library *pcielibBase = unit->device->pcieBase;
+	struct xhci_ctrl *ctrl = unit->xhci_ctrl;
+	struct pci_dev *pd = ctrl->pci_dev;
+
+	xhci_reset_quiesce(ctrl);
+	xhci_int_shutdown(unit);
+
+	s32 ret = xhci_reset(&ctrl->clock, ctrl->hcor);
+	if (ret)
+		Kprintf("[xhci] %s: unit %ld: reset failed: %ld\n", __func__, unit->unitNumber, ret);
+
+	UWORD command = pci_read_config_word(PCI_COMMAND, pd);
+	pci_write_config_word(PCI_COMMAND, (UWORD)(command & ~PCI_COMMAND_MASTER), pd);
+}
+
 /* @index: which of the PCI xHCI controllers, from 0 */
 static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 							   struct xhci_hccr **ret_hccr,

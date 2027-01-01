@@ -184,19 +184,40 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
     return 0;
 }
 
-/* reset_guard prepare: halt every controller so ring/event/MSI DMA stops
- * before the machine resets. */
+/*
+ * xhci_reset_prepare - reset_guard prepare: stop every controller before the 68k restarts.
+ *
+ * Called from ColdReboot(), in whatever context that was called.  A halted
+ * controller writes no more to RAM.  A PCI one is also reset and its
+ * interrupts and bus mastering are switched off (UnitResetPci()), which may
+ * wait for pcie.library's semaphore: only a caller that may wait does it.
+ */
 static void xhci_reset_prepare(APTR user)
 {
     struct XHCIDevice *base = user;
+    struct ExecBase *SysBase = base->sysBase;
+    const BOOL may_wait = reset_guard_can_wait(&base->resetGuard);
+
+    /* Keeps the unit tasks away from a controller in reset, which only
+     * busy-waits, and the units on their list.  Not ctrl->xfer_lock: a crashed
+     * task that holds it would keep the machine from restarting. */
+    if (may_wait)
+        Forbid();
 
     for (struct MinNode *node = base->units.mlh_Head; node->mln_Succ != NULL; node = node->mln_Succ)
     {
         struct XHCIUnit *unit = (struct XHCIUnit *)node;
 
-        if (unit->xhci_ctrl)
+        if (!unit->xhci_ctrl)
+            continue;
+        if (may_wait && unit->controller == XHCI_PCI)
+            UnitResetPci(unit);
+        else
             xhci_reset_quiesce(unit->xhci_ctrl);
     }
+
+    if (may_wait)
+        Permit();
 }
 
 /*
@@ -209,6 +230,10 @@ static void xhci_reset_prepare(APTR user)
  * controller once bulk traffic stops (xhci_reset_warn_tick).  A controller
  * with no task to drain it is halted here, as the inline path would; with no
  * unit left to wait for, the reset is reported done at once.
+ *
+ * Done is reported with reset_guard_ack(), which leaves xhci_reset_prepare()
+ * to a ColdReboot() that follows: a USB keyboard's class runs the reset
+ * handlers and then calls ColdReboot(), and the 68k restarts alone.
  */
 static void xhci_reset_defer(APTR user)
 {
@@ -230,7 +255,7 @@ static void xhci_reset_defer(APTR user)
     base->resetWarned = 1;
 
     if (draining == 0)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 /* One unit has halted its controller after the warning; the last one tells
@@ -245,7 +270,7 @@ void xhci_device_reset_unit_done(struct XHCIDevice *base)
     Permit();
 
     if (last)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), struct ExecBase *SysBase asm("a6"))

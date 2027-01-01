@@ -205,7 +205,8 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 		break;
 	}
 
-	xhci_irq_start(unit->xhci_ctrl);
+	if (result >= 0) /* no server, no interrupt */
+		xhci_irq_start(unit->xhci_ctrl);
 
 	return result;
 }
