@@ -285,11 +285,7 @@ def test_a_transfer_is_refused_when_there_is_no_memory_to_copy_it_through(steps,
     assert moved(after)[0] == "pool"
 
 
-@pytest.mark.parametrize("segments", [
-    pytest.param(1, id="control", marks=pytest.mark.xfail(
-        strict=True, reason="the driver sends Address Device without a ring for the control endpoint")),
-    pytest.param(3, id="next"),
-])
+@pytest.mark.parametrize("segments", [pytest.param(1, id="control"), pytest.param(3, id="next")])
 def test_a_device_there_is_no_memory_for_a_whole_ring_of(run, segments):
     """A ring starts with two segments. The one that got only its first, the control endpoint's or the next, is freed,
     and the device works once there is memory."""
@@ -297,6 +293,28 @@ def test_a_device_there_is_no_memory_for_a_whole_ring_of(run, segments):
                                       "read=ram,0,512")
     assert failed["error"] == UHIOERR_OUTOFMEMORY
     assert moved(read) == ("buffer", 512, 1)
+
+
+@pytest.mark.parametrize("command", ["device", "reset_device"])
+@pytest.mark.parametrize("number", range(1, 13))
+def test_a_device_with_an_allocation_that_fails(run, command, number):
+    """Each in turn, up to those of the control endpoint and the first after them. The step tells, the controller gets
+    no address of a ring that is not there, and the device can be made again."""
+    before = ["device"] if command == "reset_device" else []
+    *_, failed, _, _, _, read = run("start=0,0", *before, f"fail={number}", command, "fail=0", "destroy", "device",
+                                    "read=ram,0,512")
+    assert failed["error"] != "0"
+    assert moved(read) == ("buffer", 512, 1)
+
+
+def test_no_start_with_an_allocation_that_fails(run):
+    """Each in turn, until there are no more. All of the memory comes back."""
+    for number in range(1, 100):
+        _, step = run(f"fail={number}", "start=0,0")
+        if step["error"] == "0":
+            break
+        assert (step["error"], step["taken"]) == (ENOMEM, "0"), f"allocation {number}"
+    assert 10 < number < 99, "the start has other allocations than this test takes it to have"
 
 
 # ---- What the controller reaches ----

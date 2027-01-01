@@ -419,8 +419,9 @@ static void ctx_pack_tt_info(struct usb_device *udev, struct xhci_slot_ctx *slot
 }
 
 /* EP0 is a control endpoint (burst 0, CErr 3, Average TRB Length 8 per xHCI
- * 6.2.3) at the per-speed default max packet size. */
-static void ctx_wire_ep0(struct usb_device *udev)
+ * 6.2.3) at the per-speed default max packet size.  FALSE when there is no
+ * memory for its software context. */
+static BOOL ctx_wire_ep0(struct usb_device *udev)
 {
     u16 max_packet_size = xhci_ep0_default_mps(udev->speed);
     if (max_packet_size == 0)
@@ -431,19 +432,20 @@ static void ctx_wire_ep0(struct usb_device *udev)
     if (!ep_ctx)
     {
         Kprintf("Failed to create EP0 context\n");
-        return;
+        return FALSE;
     }
     xhci_wire_ep_ctx(udev, 0, ep_ctx, CTRL_EP, max_packet_size, /*max_burst*/ 0,
                      /*err_count*/ 3, /*ep_info*/ 0, EP_AVG_TRB_LENGTH(8));
+    return TRUE;
 }
 
 /**
  * Setup an xHCI virtual device for a Set Address command
  *
  * @param udev pointer to the Device Data Structure
- * Return: returns negative value on failure else 0 on success
+ * Return: FALSE when there is no memory for the control endpoint; Address Device must not be sent then
  */
-void xhci_setup_addressable_virt_dev(struct usb_device *udev)
+BOOL xhci_setup_addressable_virt_dev(struct usb_device *udev)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ctrl *ctrl = udev->controller;
@@ -463,9 +465,10 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctx_pack_slot_speed_route(udev, slot_ctx);
     ctx_pack_tt_info(udev, slot_ctx);
 
-    /* Step 4 - the EP0 ring is already allocated; step 5 wires its context.
+    /* Steps 4 and 5 - allocate the EP0 ring and wire its context.
      * Steps 7 and 8 were done in xhci_alloc_virt_device(). */
-    ctx_wire_ep0(udev);
+    if (!ctx_wire_ep0(udev))
+        return FALSE;
 
     cache_pre_dma(ep0_ctx, sizeof(struct xhci_ep_ctx), DMA_ReadFromRAM);
     cache_pre_dma(slot_ctx, sizeof(struct xhci_slot_ctx), DMA_ReadFromRAM);
@@ -478,6 +481,7 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctrl_ctx->drop_flags = 0;
 
     cache_pre_dma(ctrl_ctx, sizeof(struct xhci_input_control_ctx), DMA_ReadFromRAM);
+    return TRUE;
 }
 
 static void xhci_update_hub_tt(struct usb_device *udev, struct xhci_container_ctx *in_ctx)

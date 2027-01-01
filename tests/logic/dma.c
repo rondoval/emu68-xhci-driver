@@ -34,6 +34,7 @@
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Reset Device behind it
  *   exhaust|refill                     take what is left of the DMA pool's RAM, give it back
+ *   fail=<number>                      the driver's allocation of that number from now on fails, the first is 1, 0 for none
  *   segments=<count>|segments_back     leave the driver so many free ring segments and no memory for more, give the
  *                                      others back
  *
@@ -79,6 +80,8 @@
 #define US_PER_MS 1000u
 #define TRANSFER_TIMEOUT_MS 0u /* none */
 #define HOOK_ENTRY(function) ((HOOKFUNC)(void (*)(void))(function)) /* its registers are the hook's */
+
+#define LVO_ALLOC_POOLED (-708)
 
 #define ROOT_PORT 1u
 #define EP_BULK_IN 0x81u
@@ -158,6 +161,8 @@ struct Chunk
     ULONG bytes;
 };
 
+typedef APTR (*AllocPooledEntry)(APTR pool asm("a0"), ULONG size asm("d0"));
+
 static struct
 {
     struct XHCIUnit unit;
@@ -191,6 +196,9 @@ static struct
 
     APTR *segments;                 /* ring segments taken from the driver, each points to the next */
     ULONG segmentCapacity;          /* how many the driver allocates at a time */
+
+    ULONG failing;                  /* the allocation to fail, counted down; 0 for none */
+    AllocPooledEntry allocPooled;   /* the harness's AllocPooled() */
 } test;
 
 static UBYTE registers[XHC_REGISTER_BYTES] __attribute__((aligned(8)));
@@ -1436,6 +1444,36 @@ static BOOL step_refill(void *context, const char *prefix, const char *operands)
 }
 
 /**
+ * stub_alloc_pooled() - AllocPooled(), the harness's unless it is the one to fail.
+ * @pool: the pool.
+ * @size: its size.
+ *
+ * Return: the memory, or NULL.
+ */
+static APTR stub_alloc_pooled(APTR pool asm("a0"), ULONG size asm("d0"))
+{
+    if (test.failing != 0 && --test.failing == 0)
+        return NULL;
+    return test.allocPooled(pool, size);
+}
+
+/**
+ * step_fail() - Let one of the driver's next allocations fail.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: which, the next is 1; 0 for none.
+ *
+ * Return: FALSE for other operands.
+ */
+static BOOL step_fail(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    begin();
+    return logic_numbers(operands, &test.failing, 1);
+}
+
+/**
  * step_segments() - Leave the driver a few free ring segments and no memory for more.
  * @context: unused.
  * @prefix: unused.
@@ -1585,6 +1623,7 @@ static const struct LogicStep steps[] = {
     {"timeout_queued", step_timeout_queued},
     {"exhaust", step_exhaust},
     {"refill", step_refill},
+    {"fail", step_fail},
     {"segments", step_segments},
     {"segments_back", step_segments_back},
 };
@@ -1627,6 +1666,10 @@ int main(int argc, char **argv)
 
     add_ram();
     logic_dma_exec(&(struct LogicDevice){work, xhc_reaches});
+    /* the vector is a jmp, its target behind the opcode */
+    test.allocPooled = *(AllocPooledEntry *)((UBYTE *)logic_exec() + LVO_ALLOC_POOLED + sizeof(UWORD));
+    fake_library_model((struct Library *)logic_exec(),
+                       &(struct FakeFunction){LVO_ALLOC_POOLED, (APTR)stub_alloc_pooled}, 1);
     test.unit.sysBase = logic_exec();
     return logic_main(&program, NULL, argc, argv);
 }

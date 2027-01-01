@@ -894,7 +894,14 @@ static void xhci_set_address(struct usb_device *udev, struct xhci_xfer *req)
      * This is the first Set Address since device plug-in
      * so setting up the slot context.
      */
-    xhci_setup_addressable_virt_dev(udev);
+    if (!xhci_setup_addressable_virt_dev(udev))
+    {
+        /* no EP0 ring to give the controller: the slot goes, as after an
+         * Address Device that failed */
+        xhci_disable_slot(udev);
+        xhci_xfer_complete(udev, req, UHIOERR_OUTOFMEMORY, 0);
+        return;
+    }
 
     KprintfT("queue ADDR_DEV cmd, in_ctx->bytes=%lx slot=%lu parent_slot=%lu parent_port=%lu route=0x%lx, depth=%lu\n",
              (ULONG)udev->in_ctx->bytes,

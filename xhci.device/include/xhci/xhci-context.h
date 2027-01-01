@@ -235,7 +235,7 @@ u32 xhci_read_hw_ep_type(struct usb_device *udev, u8 ep_index);
 u32 xhci_read_hw_ep_interval(struct usb_device *udev, u8 ep_index);
 bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
 
-void xhci_setup_addressable_virt_dev(struct usb_device *udev);
+BOOL xhci_setup_addressable_virt_dev(struct usb_device *udev);
 
 /* Walk the device tree to the root-hub port this device hangs off. */
 u32 xhci_find_root_port(struct usb_device *udev);
