@@ -348,10 +348,15 @@ static s32 xhci_halt(const struct clock *clock, struct xhci_hcor *hcor)
  * The pre-reset quiesce (reset_guard): the machine is about to reset and the
  * HC must stop writing into RAM the next OS session reuses.
  */
-void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
+BOOL xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 {
 	if (xhci_halt(&ctrl->clock, ctrl->hcor) != 0)
+	{
 		Kprintf("xhci: HC did not halt for reset quiesce\n");
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 /**
@@ -361,7 +366,7 @@ void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
  * @param hcor	pointer to host controller operation registers
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
+s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
 {
 	u32 cmd;
 
