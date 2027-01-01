@@ -13,8 +13,8 @@ struct dt_dma_window;
 
 /*
  * The USB controllers of a Pi 5: the RP1, its I/O chip, holds two.  Everything about
- * them comes from the device tree, through the calls of devicetree.resource 2.0.  An
- * Emu68 without those calls, or whose tree has no 68k addresses, has none for us.
+ * them comes from the device tree.  It works with the tree of Emu68 26.0 and with the one
+ * that has "guest-ranges", and with interrupt.library or gic400.library.
  *
  * emu68-xhci-driver-context and -legacy have the same rp1.c and rp1.h: change both.
  */

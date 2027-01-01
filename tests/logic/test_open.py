@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """How a unit finds its controller and the RAM that reaches (UnitOpen() under vamos): the BCM2711's own from the
 device tree, by the contract's rules (emu68-driver-stack/docs/devicetree-contract.md, 5.2 and 8.1), one on
-PCIe through a fake pcie.library, the RP1's two in a Pi 5 through the calls of devicetree.resource 2.0 and a fake
-interrupt.library."""
+PCIe through a fake pcie.library, the RP1's two in a Pi 5 with a fake interrupt.library or with
+gic400.library alone, as on Emu68 26.0."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +12,7 @@ import pytest
 pytestmark = pytest.mark.logic
 
 OWN = Path(__file__).resolve().parents[1] / "trees"
-BOARDS = ("cm4", "cm4-guest", "pi3-guest", "pi5", "pi5-guest")
+BOARDS = ("cm4", "cm4-guest", "pi3-guest", "pi5", "pi5-v26", "pi5-guest")
 LOW, HIGH = (0x01000000, 0x31A00000), (0x40000000, 0x78800000)      # a CM4's two blocks of RAM
 RAM = (LOW[0], HIGH[1])
 ALL = (0, 0xFFFFFFFF)
@@ -198,10 +198,42 @@ def test_a_controller_that_is_not_for_drivers_has_no_unit(steps):
     assert (step["error"], step["owned"]) == ("0", "yes")
 
 
-def test_an_emu68_without_interrupt_library(steps):
-    _, refused, _, opened = steps("pi5-guest", "interrupts=0", "open=0", "interrupts=1", "open=0")
+# Emu68 26.0 and the tree of the later ones, with gic400.library alone
+WITHOUT_INTERRUPT_LIBRARY = ("interrupts=0", "gic400=1")
+ENABLE, ACKNOWLEDGE, WAITS = 0x1, 0x4, 0x8      # the bits of a line's register in the RP1's interrupt block
+
+
+@pytest.mark.parametrize("tree, version", [("pi5-v26", 1), ("pi5-guest", 1), ("pi5-guest", 2)])
+@pytest.mark.parametrize("unit, registers, line, number", [(0, 0xF3200000, 31, 191), (1, 0xF3300000, 36, 196)])
+def test_a_pi_5_without_interrupt_library(steps, tree, version, unit, registers, line, number):
+    """The controller has the GIC's interrupt that Emu68 connected its line to. Emu68 set the line up to wait for an
+    acknowledge after each interrupt, which nobody gives there: that is off, and the line sends."""
+    *_, step = steps(tree, *WITHOUT_INTERRUPT_LIBRARY, f"open={unit}", version=version)
+    assert (step["error"], step["claimed"]) == ("0", f"bcm2712-xhci-{unit}")
+    assert (step["interrupt"], step["flags"]) == (str(number), EDGE)
+    assert int(step["rp1_line"]) == line
+    assert int(step["rp1_bits"]) & (ENABLE | ACKNOWLEDGE | WAITS) == ENABLE | ACKNOWLEDGE
+    assert (int(step["registers"], 16), int(step["operational"], 16)) == (registers, registers + CAPLENGTH)
+    assert (offset(step), window(step)) == (RP1_OFFSET, PI5_RAM)
+
+
+def test_with_interrupt_library_the_line_is_left_to_it(steps):
+    (step,) = steps("pi5-guest", "open=0")
+    assert (step["error"], step["rp1_line"]) == ("0", "-1")
+
+
+def test_a_pi_5_without_any_interrupt_library(steps):
+    *_, refused, _, opened = steps("pi5-guest", "interrupts=0", "gic400=0", "open=0", "interrupts=1", "open=0")
     assert_refused(refused)
     assert opened["error"] == "0"
+
+
+@pytest.mark.parametrize("tree", ["pi5-v26-no-usb-node", "pi5-v26-other-usb-node"])
+def test_an_emu68_that_does_not_give_the_gic_s_interrupt(steps, tree):
+    """The line is not touched either."""
+    *_, step = steps(tree, *WITHOUT_INTERRUPT_LIBRARY, "open=0", version=1)
+    assert_refused(step)
+    assert step["rp1_line"] == "-1"
 
 
 def test_a_failed_start_gives_the_pi_5_s_controller_back(steps):
@@ -211,15 +243,9 @@ def test_a_failed_start_gives_the_pi_5_s_controller_back(steps):
     assert (closed["running"], closed["claimed"]) == ("0", "")
 
 
+@pytest.mark.parametrize("libraries", [(), WITHOUT_INTERRUPT_LIBRARY])
 @pytest.mark.parametrize("tree", ["pi5-no-dma", "pi5-no-line", "pi5-other-line"])
-def test_a_pi_5_controller_without_ram_or_interrupt(steps, tree):
-    """None of the RAM in reach, no interrupt in the tree, or one that interrupt.library refuses."""
-    (step,) = steps(tree, "open=0")
-    assert_refused(step)
-
-
-@pytest.mark.parametrize("tree, version", [("pi5", 2), ("pi5-guest", 1)])
-def test_an_older_emu68_on_a_pi_5(steps, tree, version):
-    """No 68k addresses in the tree, or a resource without the calls: no unit of the RP1's."""
-    (step,) = steps(tree, "open=0", version=version)
+def test_a_pi_5_controller_without_ram_or_interrupt(steps, tree, libraries):
+    """None of the RAM in reach, no interrupt in the tree, or one that is not the RP1's or interrupt.library refuses."""
+    *_, step = steps(tree, *libraries, "open=0")
     assert_refused(step)

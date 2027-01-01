@@ -16,7 +16,7 @@ cd ../..    # emu68-driver-stack root
   `emu68-interrupt-library`, and `emu68-gic400-library` for its headers. The interrupt of
   a controller that is no PCI board goes through emu68-common's `intline.h`:
   `interrupt.library` 2 where Emu68 carries it, `gic400.library` otherwise, opened when
-  the first such unit opens. The RP1's controllers need `interrupt.library`; a board on
+  the first such unit opens. A board on
   PCIe needs neither, as `pcie.library` has its interrupt.
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (`pistorm`
   default | `serial` | `off`), chosen stack-wide via `emu68-common`. `serial`
@@ -46,8 +46,10 @@ cd ../..    # emu68-driver-stack root
   address). `xhci_find_dma_ram()` drops the other blocks from `ctrl->dma_ctx`, by which `dmaPool` and
   the bounce decision go: no other place has to know the window.
 - **The RP1's controllers** (`src/rp1.c`) are the tree's `snps,dwc3` nodes, in the order of their
-  registers. Everything about them comes from `devicetree.resource` 2.0, and their interrupts go
-  through `interrupt.library`; a machine without either has no RP1 units. `src/dwc3.c` applies the
+  registers. `interrupt.library` knows the RP1's lines. Emu68 26.0 has `gic400.library` alone: there
+  `/emu68/bcm2712-xhci` gives the GIC's interrupt of each controller, and `rp1_free_line()` takes
+  the RP1's line out of the mode in which every interrupt waits for an acknowledge, as nothing
+  acknowledges it. `src/dwc3.c` applies the
   settings their nodes ask for, before the controller starts. `rp1.c`, `rp1.h`, `dwc3.c` and
   `dwc3.h` are the same files in emu68-xhci-driver-legacy: change both.
 - The unit task polls at 100 ms (`UNIT_TASK_POLL_DELAY_MS`); command-ring

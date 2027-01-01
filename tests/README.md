@@ -18,7 +18,7 @@ run makes `tests/.venv`. For a build in other folders set `EMU68_TESTING` to
 | Part | What it covers |
 |---|---|
 | `logic/dma.c`, `test_dma.py` | `LogicDma`: every address the controller gets, from the rings and contexts to the transfers' data, and the way back from its events |
-| `logic/open.c`, `test_open.py` | `LogicOpen`: how a unit finds its controller, on the boards' device trees, those in `trees/`, a fake `pcie.library` and a fake `interrupt.library`, and the RAM it reaches |
+| `logic/open.c`, `test_open.py` | `LogicOpen`: how a unit finds its controller, on the boards' device trees, those in `trees/`, a fake `pcie.library` and a fake `interrupt.library`, or with `gic400.library` alone, and the RAM it reaches |
 | `logic/xhc.c`, `xhc.h` | The controller that `LogicDma` runs against |
 | `logic/registers.h` | Leads the driver's register writes to it |
 | `trees/` | Device trees of no real board, each the CM4's or the PI5's with one thing changed |
