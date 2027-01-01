@@ -53,9 +53,8 @@ controllers of the Raspberry Pi 4B, CM4 and Pi 5, for use with PiStorm32-lite an
 - **Classic Poseidon 4.x**, or **Neptune 6.x** — this line works with both, though on
   Neptune the 6.x driver line is faster. See the note above.
 - [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B, CM4 or Pi 5.
-- On a Pi 4B or CM4: Emu68 1.1.0-beta.1 or later. It carries `gic400.library`, which the Pi's own controller needs where there is no `interrupt.library`, and maps the PCIe BAR window into the lower 4 GB.
-- On a Pi 5: Emu68 26.0 or later.
-- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library), part of Emu68.
+- Emu68 26.0 or later. The library that serves interrupts (`interrupt.library` or `gic400.library`)
+  is part of it.
 - `pcie.library` 3.0 with the Pi's host-bridge module — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
   **required for the units on PCIe (the VL805 and any USB card)**. The USB ports of a Pi 5 do
   not need it.

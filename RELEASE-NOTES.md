@@ -34,116 +34,58 @@ Changes since v5.10.
 
 ## New features
 
-- **The USB ports of the Raspberry Pi 5 work.** The Pi 5 has two USB controllers with one USB 3.0
-  and one USB 2.0 port each: add **both unit 0 and unit 1** in your USB stack. It needs Emu68
-  26.0 or later. On a Pi 4 or CM4 the units are the same as before.
-- **A controller on PCIe (the VL805, a USB card) no longer needs `gic400.library`.** The driver
-  refused to open any unit without it. The Pi 4's own controller takes its interrupt from
-  `interrupt.library` on an Emu68 that carries it, and from `gic400.library` on every other.
+- **The USB ports of the Raspberry Pi 5 work.** Add **both unit 0 and unit 1** in your USB stack:
+  each has one USB 3.0 and one USB 2.0 port.
+- **Ready for later Emu68 versions.** On today's nothing changes.
 
 ---
 
 ## Bug fixes
 
-- **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the
-  Amiga was restarted. It happened now and then when the device was pulled while in use: the
-  hub's translator for slow devices locked up, and the controller waited for it forever. The
-  driver now resets the translator; the other devices may pause for a second or so.
-- **After a device did not answer when it was plugged in, the next attempts could fail too.** When
-  the driver gave up on one command it could lose the one after it, and then waited 5 seconds for
-  that. A controller that does not confirm the giving up no longer blocks USB for good either.
-- **After a USB controller has been stuck, it no longer repeats older commands.** When the driver
-  got it going again, the controller could carry out up to three commands a second time.
-- **Keyboards, mice, serial adapters and other slow devices on a hub recover better from an
-  error.** The request that clears a failed transfer out of the hub went out late, and on hubs
-  with a single translator it could name the wrong port. The driver also sent the device its next
-  request without waiting for that, and the hub could answer it with the old error.
-- **Recording from a USB audio device no longer loses memory each time it starts again.** A
-  program that stopped recording and started it again without closing its audio lost the
-  buffers of the take before: about 42 KB of Fast RAM each time on a UMC204HD, until the Amiga
-  was restarted.
-- **Opening a USB audio or video stream again lost memory each time**: about 14 KB for each
-  recording started on a UMC204HD, until the Amiga was restarted or the driver closed. When a
-  program switched a device to another setting, the driver kept the endpoints of the setting it
-  left.
-- **A USB device lost memory each time the USB stack switched it to another configuration**, as
-  it does when it starts some network adapters, until the Amiga was restarted or the driver
-  closed. The driver kept the endpoints of the configuration the device left, and told the
-  controller to add the new ones without removing the old.
-- **Each USB device lost about 63 KB of memory for each of its configurations every time it was
-  plugged in**, until the Amiga was restarted or the driver closed. The USB stack reads the
-  first bytes of a configuration's description before the whole of it, and the driver set aside
-  room for all of it before it looked at how much had come.
-- **A USB 3 device that starts streaming no longer keeps power-saving settings that do not suit
-  the stream.** The driver set up a USB 3 device's link power saving once, for its first
-  configuration. When a program then switched the device to a setting that streams audio or
-  video, its link could still enter power-saving states that take longer to leave than the
-  stream allows between packets, which USB 3 does not permit.
-- **USB could stop until the Amiga was restarted.** When the driver looked for the
-  controller's news and found none yet, the controller sent no further interrupt, and nothing
-  else made the driver look again.
-- **A program recording from a USB audio device could hang for good when it stopped.** When
-  a program switched the device to another rate or format, the driver confirmed the switch
-  before the controller had taken it, and a recording started at once never ran: its stop
-  then waited forever. Seen with a UMC204HD, recording while playing.
-- **Stopping a USB audio stream could wait forever on a busy Amiga.** The controller may skip
-  part of a stream without reporting it when the driver falls behind, and the stop waited for
-  news of that part that never came.
-- **A USB recording could hang when it stopped, depending on where its buffers landed in
-  memory.** When a buffer for incoming audio or video crossed a 64 KB boundary and the device
-  sent less than it held, the controller reported nothing for that transfer: it never completed,
-  the packet was lost, and stopping the recording waited for it forever.
-- **The Behringer UMC204HD behind a hub was not recognised once the driver had been closed
-  and opened again**, a replug included ("packet crc error" in the USB log). The driver gave a
-  new device its address and asked it something at once, before the device was ready. It now
-  asks first and gives the address after, in the order Neptune uses, which leaves the device
-  its settling time.
-- **Closing the driver gave back none of its memory.** Each close, such as switching to
-  another USB driver, left the controller's memory allocated until the Amiga was restarted.
-- **When memory ran out, a USB transfer could bring wrong data or overwrite other memory.** Data
-  in Chip RAM, for example, is copied for the controller. With no memory left for the copy, the
-  controller went to the wrong place. Such a transfer now ends with an error.
-- **After one transfer was cancelled or timed out, others to the same device could be left
-  waiting.** The driver did not tell the controller to go on with them, so they moved only when a
-  program sent the device something new, or timed out as well.
-- **A cancelled transfer could stay unanswered.** When a program cancelled a second transfer to a
-  device while the driver was still ending the first, the driver forgot the second one, and the
-  program waited until the device answered it.
-- **Cancelling a transfer could damage the data of another one, or make it fail.** When a program
-  cancelled a transfer that waited behind one in progress, the driver had the controller start a
-  part of that one again, so data could be missing or sent twice. A transfer that ended at that
-  moment was not answered, and sometimes all others to the device ended with an error.
-- **A transfer could lose its first packet, or never end, after the USB stack had started a
-  device over,** as it does with a USB drive after an error. The device starts its packet count
-  anew then, and the driver did not have the controller do the same.
-- **A device could stop answering for good when a program queued several hundred transfers to it
-  at once.** The driver made room for more in the middle of those already waiting, and the
-  controller never got to the rest.
-- **When memory ran out while a USB device was being set up, or while the driver started, the Amiga
-  could crash.** The driver freed memory that was not its own, or used a transfer queue that was
-  not there. Now only that device's setup fails, or the driver does not start.
-- **On a PC, USB and other PCI cards are found again after a restart of the Amiga.** A restart
-  by software left the USB controller's interrupt and its access to memory switched on, and the
-  next start could stop while it looked for PCI cards. The driver now resets a controller on
-  PCI and switches both off first, also after Ctrl-Amiga-Amiga on a USB keyboard. This goes for
-  the USB-A ports of a Pi 4B, too.
-- **On a PC, the driver takes the USB controller over from the BIOS.** A BIOS that makes USB
-  keyboards work before an operating system starts could go on using the controller behind the
-  driver's back. The driver now asks it to stop and waits up to a second for that.
+**Devices that stopped working**
 
----
+- **Unplugging a keyboard or mouse from a USB hub no longer stops every other USB device.** They
+  may pause for a second or so.
+- **USB no longer stops until the next restart** because the driver missed news from the
+  controller.
+- **USB recovers better after an error.** A device that did not answer when it was plugged in could
+  make the next attempts fail too, and older commands could be carried out a second time.
+- **Keyboards, mice, serial adapters and other slow devices on a hub** recover better from an error.
+- **The Behringer UMC204HD behind a hub is recognised again** after a replug.
 
-## Changes
+**Transfers**
 
-- **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new
-  way. On today's Emu68 nothing changes.
+- **Cancelling a transfer no longer damages, delays or stops others** to the same device.
+- **A transfer no longer loses its first packet or hangs** after the USB stack has started a device
+  over, as it does with a drive after an error.
+- **A device no longer stops when several hundred transfers wait for it at once.**
+- **Running out of memory no longer brings wrong data or crashes the Amiga.** The transfer or the
+  device's setup fails.
+
+**Audio and video**
+
+- **Stopping a USB recording or playback no longer hangs.**
+- **A USB 3.0 device that streams no longer enters power-saving states that are too slow for it.**
+
+**Memory**
+
+- **The driver no longer loses memory** when a device is plugged in or switched to another setting,
+  when a recording or stream starts again, or when the driver is closed.
+
+**Restart**
+
+- **A USB controller on PCI is shut down completely before the Amiga restarts:** the USB-A ports of
+  a Pi 4B, and USB on a PC. On a PC the next start could stop while it looked for PCI cards.
+  Contributed by MBeijer.
+- **On a PC, the driver takes the USB controller over from the BIOS.** Contributed by MBeijer.
 
 ---
 
 ## Requirements
 
-- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
-  driver archive. With an older `bcmpcie.library` alone the driver does not start.
+- **Needs Emu68 26.0 or later,** on every Raspberry Pi.
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`. It comes in the same driver
+  archive.
 
 ---
 
