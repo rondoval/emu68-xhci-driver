@@ -18,7 +18,7 @@ run makes `tests/.venv`. For a build in other folders set `EMU68_TESTING` to
 | Part | What it covers |
 |---|---|
 | `logic/dma.c`, `test_dma.py` | `LogicDma`: every address the controller gets, from the rings and contexts to the transfers' data, and the way back from its events. It sends a USB stack's requests to the unit task's `ProcessCommand()` |
-| `logic/open.c`, `test_open.py` | `LogicOpen`: how a unit finds its controller, on the boards' device trees, those in `trees/`, a fake `pcie.library` and a fake `interrupt.library`, or with `gic400.library` alone, and the RAM it reaches |
+| `logic/open.c`, `test_open.py` | `LogicOpen`: how a unit finds its controller, on the boards' device trees, those in `trees/`, a fake `pcie.library` and a fake `interrupt.library`, or with `gic400.library` alone, and the RAM it reaches; how one on PCIe is left when the 68k restarts |
 | `logic/xhc.c`, `xhc.h` | The controller that `LogicDma` runs against |
 | `logic/registers.h` | Leads the driver's register writes to it |
 | `trees/` | Device trees of no real board, each the CM4's or the PI5's with one thing changed |
@@ -32,7 +32,7 @@ device, and posts the events. What would lead a real one astray makes the test f
 - `strays`: an address that leads to no RAM the controller reaches, one that lacks the offset or its high
   half for example.
 - `broken`: a structure over a page boundary (table 6-1), a buffer over a 64 KB one (6.4.1), a TD handed
-  over in part.
+  over in part, a command to a controller that a PC's firmware still runs (4.22.1).
 - `spoiled`: a device was sent other data.
 - `repeats`: only one side of an endpoint started its data toggle or sequence number anew, and a packet was
   dropped for it.

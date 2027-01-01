@@ -11,6 +11,8 @@
  *   start=<high>,<low>                 a controller that sees RAM this much higher
  *   start_32bit=<high>,<low>           the same, one that ignores the high half of an address
  *   start_pool=<high>,<low>            the same as start, one that reaches the DMA pool's RAM alone
+ *   firmware=<0|1>                     the controllers from now on are on PCI in a PC, whose firmware runs them: 1, it
+ *                                      gives one up when asked; 0, it never does
  *   stop                               xhci_deregister()
  *   device                             a device on a root port, with all its endpoints
  *   destroy                            the device pulled
@@ -225,6 +227,8 @@ static struct
     ULONG poolFree;                         /* what was free in it at first */
     struct MemHeader headers[2];            /* of ram and far: nothing left for the pool */
     struct Place places[PLACE_COUNT];
+    BOOL firmware;                          /* the controllers are in a PC, whose firmware runs them */
+    BOOL firmwareReleases;                  /* until it is asked to stop */
     ULONG timeUs;                           /* the clock */
     __le32 counter;                         /* the same, as the driver reads it */
 
@@ -554,6 +558,11 @@ static BOOL attach(const char *operands, BOOL wide, BOOL pool_only)
     test.ctrl->sysBase = logic_exec();
     test.ctrl->utilityBase = logic_utility();
     test.ctrl->clock.count = &test.counter;
+    if (test.firmware)
+    {
+        xhc_boot_firmware(test.firmwareReleases);
+        test.ctrl->pci_dev = (struct pci_dev *)registers; /* there is one: the driver's core asks no more */
+    }
     begin();
     test.error = xhci_register(test.ctrl, (struct xhci_hccr *)registers,
                                (struct xhci_hcor *)(registers + XHC_OPERATIONAL), &window);
@@ -608,6 +617,27 @@ static BOOL step_start_pool(void *context, const char *prefix, const char *opera
     (void)context;
     (void)prefix;
     return attach(operands, TRUE, TRUE);
+}
+
+/**
+ * step_firmware() - Put the controllers in a PC.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: whether its firmware gives one up.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_firmware(void *context, const char *prefix, const char *operands)
+{
+    ULONG releases;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &releases, 1))
+        return FALSE;
+    test.firmware = TRUE;
+    test.firmwareReleases = releases != 0;
+    return TRUE;
 }
 
 /**
@@ -1807,6 +1837,7 @@ static void print_state(const void *context, const char *prefix)
 {
     const struct XhcMoved *moved = xhc_moved();
     const struct XhcFaults *faults = xhc_faults();
+    const struct XhcLegacy legacy = xhc_legacy();
     char key[LOGIC_KEY_TEXT];
 
     (void)context;
@@ -1828,6 +1859,10 @@ static void print_state(const void *context, const char *prefix)
     logic_print_number(prefix, ".held", logic_dma_held());
     logic_print_number(prefix, ".taken", test.poolFree - test.pool.mh_Free);
     logic_print_number(prefix, ".slots", xhc_slots());
+    logic_key(key, prefix, ".legacy_support");
+    kv_hex(key, legacy.support);
+    logic_key(key, prefix, ".legacy_control");
+    kv_hex(key, legacy.control);
     logic_print_number(prefix, ".locks", (ULONG)logic_semaphores());
 }
 
@@ -1836,6 +1871,7 @@ static const struct LogicStep steps[] = {
     {"start", step_start},
     {"start_32bit", step_start_32bit},
     {"start_pool", step_start_pool},
+    {"firmware", step_firmware},
     {"stop", step_stop},
     {"device", step_device},
     {"destroy", step_destroy},

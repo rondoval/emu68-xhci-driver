@@ -37,16 +37,27 @@ struct XhcMoved
 struct XhcFaults
 {
     ULONG strays;  /* addresses that lead to no RAM the controller reaches */
-    ULONG broken;  /* structures and buffers over a boundary, or a TD handed over in part */
+    ULONG broken;  /* structures and buffers over a boundary, a TD handed over in part, or a command (USBCMD) while
+                      the firmware runs the controller */
     ULONG spoiled; /* transfers to a device whose data was not xhc_pattern() */
     ULONG repeats; /* transfers whose first packet the other side took for one it had: only one side had started anew */
 };
 
+/* The USB Legacy Support Capability (7.1). */
+struct XhcLegacy
+{
+    ULONG support; /* USBLEGSUP: who owns the controller */
+    ULONG control; /* USBLEGCTLSTS: the firmware's interrupts */
+};
+
 void xhc_create(UBYTE *registers, bus_addr_t offset, BOOL wide);
+void xhc_boot_firmware(BOOL releases); /* a PC's, which runs the controller until the driver asks for it, or never stops */
+struct XhcLegacy xhc_legacy(void);
 void xhc_reach(ULONG start, ULONG end, BOOL memory);
 BOOL xhc_reaches(ULONG start, ULONG bytes);
 BOOL xhc_run(void);
 void xhc_write32(ULONG value, volatile __le32 *address);
+void xhc_write8(UBYTE value, volatile UBYTE *address);
 
 void xhc_plug(ULONG port, ULONG speed); /* a device on a root port, or none */
 

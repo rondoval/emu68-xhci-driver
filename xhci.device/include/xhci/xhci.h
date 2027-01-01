@@ -42,6 +42,10 @@ struct pci_dev;
 
 #define XHCI_MAX_RESET_USEC (250 * 1000)
 
+/* A PC's firmware gets this long to give a controller up: the wait should not
+ * exceed 1 s (xHCI 1.2b 4.22.1) */
+#define XHCI_MAX_HANDOFF_USEC (1000 * 1000)
+
 #include <xhci/xhci-regs.h>
 
 /* USB3 LPM exit-latency timing constants (USB 3.1 Appendix C, all ns) */
@@ -286,5 +290,16 @@ static inline bus_addr_t xhci_highest_bus_addr(const struct xhci_hccr *hccr)
  * @ctrl:	Controller
  */
 void xhci_reset_quiesce(struct xhci_ctrl *ctrl);
+
+/**
+ * xhci_reset() - halt and reset the HC, and wait until it is ready again
+ *
+ * @clock:	the clock (timing.h)
+ * @hcor:	the controller's operational registers
+ *
+ * Busy-waits, for about 0.5 s at most.
+ * Return: 0, -EBUSY when it does not halt, else the failed wait's error.
+ */
+s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor);
 
 #endif /* HOST_XHCI_H_ */

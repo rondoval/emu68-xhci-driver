@@ -119,6 +119,7 @@ void UnitTaskStop(struct XHCIUnit *unit);
 
 s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber, LONG flags);
 s32 UnitClose(struct XHCIUnit *unit);
+void UnitResetPci(struct XHCIUnit *unit);
 
 void ProcessCommand(struct USBIORequest *io);
 

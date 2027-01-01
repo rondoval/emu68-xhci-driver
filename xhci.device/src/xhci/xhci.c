@@ -257,34 +257,14 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 	dma_free(ctrl->dmaPool, ctrl->dcbaa);
 }
 
-/**
- * Waits for as per specified amount of time
- * for the "result" to match with "done"
- *
- * @param clock	the clock (timing.h)
- * @param ptr	pointer to the register to be read
- * @param mask	mask for the value read
- * @param done	value to be campared with result
- * @param usec	time to wait till
- * Return: 0 if handshake is success else < 0 on failure
- */
+/* Register handshake over mmio_poll_timeout: 0 on match, -ENODEV when the
+ * device reads as gone, -ETIMEDOUT otherwise. */
 static s32 handshake(const struct clock *clock, volatile u32 *ptr, u32 mask, u32 done, u32 usec)
 {
-	u32 result;
-	u32 deadline = get_time(clock) + usec;
-
-	for (;;)
-	{
-		result = mmio_read32(ptr);
-		if ((result & mask) == done)
-			return 0;
-		if (result == 0xffffffff)
-			return -ENODEV;
-		if (usec && time_deadline_passed(get_time(clock), deadline))
-			break;
-	}
-
-	return -ETIMEDOUT;
+	u32 result = mmio_poll_timeout(clock, ptr, mask, done, usec);
+	if ((result & mask) == done)
+		return 0;
+	return (result == 0xffffffffU) ? -ENODEV : -ETIMEDOUT;
 }
 
 /**
@@ -346,13 +326,13 @@ void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 }
 
 /**
- * Resets the XHCI Controller
+ * Halts and resets the XHCI Controller
  *
  * @param clock	the clock
  * @param hcor	pointer to host controller operation registers
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
+s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
 {
 	u32 cmd;
 
@@ -408,6 +388,11 @@ u32 *xhci_find_next_capability(struct xhci_ctrl *ctrl, u32 cap_id, u32 *init_off
 
 	struct xhci_hccr *hccr = ctrl->hccr;
 	u32 hccParams = mmio_read32(&hccr->cr_hccparams1);
+	if (hccParams == 0xffffffffU) /* the controller is gone, and so is its list */
+	{
+		*init_offset = XHCI_EXT_CAPS_SEARCH_DONE;
+		return NULL;
+	}
 
 	u32 current_offset = (*init_offset != 0) ? *init_offset : HCC_EXT_CAPS(hccParams) << 2;
 	while (current_offset != XHCI_EXT_CAPS_SEARCH_DONE)
@@ -626,11 +611,53 @@ static s32 xhci_find_dma_ram(struct xhci_ctrl *ctrl, const struct xhci_hccr *hcc
 	return dma_mem_limit(&ctrl->dma_ctx, window, xhci_highest_bus_addr(hccr)) ? 0 : -ENOMEM;
 }
 
+/**
+ * xhci_take_from_firmware() - Take a controller over from a PC's firmware (xHCI 1.2b 4.22.1, 7.1).
+ * @ctrl: the controller, on PCI; its registers and clock are set already
+ *
+ * The firmware (BIOS) may still run the controller, so that a USB keyboard works
+ * before an operating system does.  It learns of the controller's events by System
+ * Management Interrupts (SMIs), behind the operating system's back.  It is asked
+ * to stop, then its SMIs are switched off.  The specification does not say what
+ * follows when it does not stop: it is taken for broken and the controller is used
+ * anyway, as Linux does, or the PC would have no USB.
+ *
+ * A controller that no firmware runs is taken at once.  One without the capability
+ * has nothing to hand over.
+ */
+static void xhci_take_from_firmware(struct xhci_ctrl *ctrl)
+{
+	u32 next = 0;
+	u32 *support = xhci_find_next_capability(ctrl, XHCI_EXT_CAPS_LEGACY, &next);
+	if (support == NULL)
+		return;
+
+	/* One byte: the firmware may write its own semaphore, the byte before, at any time */
+	u8 *os_owned = (u8 *)support + XHCI_HC_OS_OWNED_BYTE;
+	mmio_write8((u8)(mmio_read8(os_owned) | XHCI_HC_OS_OWNED_BIT), os_owned);
+
+	if (handshake(&ctrl->clock, support, XHCI_HC_BIOS_OWNED | XHCI_HC_OS_OWNED, XHCI_HC_OS_OWNED,
+				  XHCI_MAX_HANDOFF_USEC))
+	{
+		u32 owners = mmio_read32(support);
+		Kprintf("the firmware keeps the controller (%08lx), taking it\n", owners);
+		mmio_write32((owners & ~XHCI_HC_BIOS_OWNED) | XHCI_HC_OS_OWNED, support);
+	}
+
+	u32 *control = support + XHCI_LEGACY_CONTROL_OFFSET / sizeof(u32);
+	mmio_write32((mmio_read32(control) & XHCI_LEGACY_DISABLE_SMI) | XHCI_LEGACY_SMI_EVENTS, control);
+}
+
 s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor,
 				  const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	KprintfT("ctrl=%lx, hccr=%lx, hcor=%lx\n", ctrl, hccr, hcor);
+
+	ctrl->hccr = hccr;
+	ctrl->hcor = hcor;
+	if (ctrl->pci_dev)
+		xhci_take_from_firmware(ctrl);
 
 	s32 ret = xhci_reset(&ctrl->clock, hcor);
 	if (ret)
@@ -669,8 +696,6 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	_NewMinList(&ctrl->pending_commands);
 
-	ctrl->hccr = hccr;
-	ctrl->hcor = hcor;
 	ret = xhci_lowlevel_init(ctrl);
 	if (ret)
 		goto err_pool;
