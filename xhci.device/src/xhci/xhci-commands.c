@@ -1156,7 +1156,15 @@ static void xhci_set_address(struct usb_device *udev, struct USBIORequest *req)
          * This is the first Set Address since device plug-in
          * so setting up the slot context.
          */
-        xhci_setup_addressable_virt_dev(udev);
+        if (!xhci_setup_addressable_virt_dev(udev))
+        {
+            /* no EP0 ring to give the controller: the slot goes, as after an
+             * Address Device that failed */
+            xhci_disable_slot(udev);
+            if (req)
+                xhci_udev_io_reply_failed(ctrl, req, ERR_ALLOC_ERROR);
+            return;
+        }
 
         /* Neptune reads the device descriptor at address 0 before it sends
          * SET_ADDRESS, and waits out the device's recovery interval after it

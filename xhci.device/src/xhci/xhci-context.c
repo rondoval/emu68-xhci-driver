@@ -332,9 +332,9 @@ struct usb_device *xhci_tt_hub(struct usb_device *udev, u8 *tt_port)
  * Setup an xHCI virtual device for a Set Address command
  *
  * @param udev pointer to the Device Data Structure
- * Return: returns negative value on failure else 0 on success
+ * Return: FALSE when there is no memory for the control endpoint; Address Device must not be sent then
  */
-void xhci_setup_addressable_virt_dev(struct usb_device *udev)
+BOOL xhci_setup_addressable_virt_dev(struct usb_device *udev)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ctrl *ctrl = udev->controller;
@@ -424,8 +424,7 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
 
     slot_ctx->tt_info = le32(tt_info);
 
-    /* Step 4 - ring already allocated */
-    /* Step 5 */
+    /* Steps 4 and 5 - the EP0 ring is allocated below */
     ep0_ctx->ep_info2 = le32(EP_TYPE(CTRL_EP));
     KprintfT("xhci_setup_addressable_virt_dev: SPEED=%lu\n", (ULONG)udev->speed);
 
@@ -458,9 +457,11 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     /* EP 0 can handle "burst" sizes of 1, so Max Burst Size field is 0 */
     ep0_ctx->ep_info2 |= le32(MAX_BURST(0) | ERROR_COUNT(3));
 
-    BOOL result = xhci_ep_create_context(udev, 0, max_packet_size, /*max_burst*/ 0);
-    if (!result)
+    if (!xhci_ep_create_context(udev, 0, max_packet_size, /*max_burst*/ 0))
+    {
         Kprintf("Failed to create EP0 context\n");
+        return FALSE;
+    }
 
     struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, 0);
     struct xhci_ring *ring = xhci_ep_get_ring(ep_ctx);
@@ -485,6 +486,7 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctrl_ctx->drop_flags = 0;
 
     xhci_flush_cache(ctrl_ctx, sizeof(struct xhci_input_control_ctx), 0);
+    return TRUE;
 }
 
 /**

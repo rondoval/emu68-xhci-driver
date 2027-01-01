@@ -166,6 +166,11 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 
 	/* Command ring control pointer register initialization */
 	ctrl->cmd_ring = xhci_ring_alloc(ctrl, 1, TRUE, FALSE, 0, 0);
+	if (!ctrl->cmd_ring)
+	{
+		Kprintf("unable to allocate command ring\n");
+		return -ENOMEM;
+	}
 
 	/* Set the address in the Command Ring Control register */
 	const bus_addr_t cmd_deq = xhci_ring_get_new_dequeue_ptr(ctrl, ctrl->cmd_ring);
@@ -535,6 +540,8 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 		return -ENOMEM;
 
 	ctrl->devices_by_virtual_address[0] = xhci_udev_alloc(ctrl, 0);
+	if (!ctrl->devices_by_virtual_address[0])
+		return -ENOMEM;
 	ctrl->root_hub = xhci_roothub_create(ctrl->devices_by_virtual_address[0], xhci_udev_io_reply_data);
 	if (!ctrl->root_hub)
 		return -ENOMEM;

@@ -120,8 +120,9 @@ Changes since v5.10.
 - **A device could stop answering for good when a program queued several hundred transfers to it
   at once.** The driver made room for more in the middle of those already waiting, and the
   controller never got to the rest.
-- **One cause of a crash is gone when memory runs out while a USB device is being set up.** The
-  driver gave back a transfer queue it had only half made, and freed memory that was not its own.
+- **When memory ran out while a USB device was being set up, or while the driver started, the Amiga
+  could crash.** The driver freed memory that was not its own, or used a transfer queue that was
+  not there. Now only that device's setup fails, or the driver does not start.
 
 ---
 
