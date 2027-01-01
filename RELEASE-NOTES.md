@@ -32,68 +32,40 @@ Changes since v6.8.
 
 ## New features
 
-- **The USB ports of the Raspberry Pi 5 work,** at USB 3.0 speed in the blue ones. The Pi 5 has
-  two USB controllers with one USB 3.0 and one USB 2.0 port each: add **both unit 0 and unit 1**
-  in Neptune USB. It needs Emu68 26.0 or later.
-  On a Pi 4 or CM4 the units are the same as before.
-- **Ready for coming Emu68 versions,** which describe the Pi's memory to the drivers in a new way.
-  On today's Emu68 nothing changes.
-- **A controller on PCIe (the VL805, a USB card) no longer needs `gic400.library`.** The driver
-  refused to open any unit without it. The Pi 4's own controller takes its interrupt from
-  `interrupt.library` on an Emu68 that carries it, and from `gic400.library` on every other.
+- **The USB ports of the Raspberry Pi 5 work,** at USB 3.0 speed in the blue ones. Add **both unit
+  0 and unit 1** in Neptune USB: each has one USB 3.0 and one USB 2.0 port.
+- **Ready for later Emu68 versions.** On today's nothing changes.
 
 ---
 
 ## Bug fixes
 
-- **Unplugging a keyboard or mouse from a USB hub could stop every other USB device** until the
-  Amiga was restarted. It happened now and then when the device was pulled while in use: the
-  hub's translator for slow devices locked up, and the controller waited for it forever. The
-  driver now resets the translator; the other devices may pause for a second or so.
-- **After a USB controller has been stuck, the other devices go on sooner.** If it answered
-  after the driver had given up on a command, USB could stand still for another 5 seconds.
-- **After a USB controller has been stuck, it no longer repeats older commands.** When the driver
-  got it going again, the controller could carry out up to three commands a second time.
-- **A fast USB 3.0 drive (UAS) no longer stays dead after a bad connection.** When several
-  packets in a row were lost, the driver gave up part of the drive for good: every read failed
-  or never came back, and so did a restart. Now the transfers in progress fail and the drive
-  goes on.
-- **Recording from a USB audio device no longer loses memory each time it starts again.** A
-  program that stopped recording and started it again without closing its audio lost the
-  buffers of the take before: about 44 KB of Fast RAM each time on a UMC204HD, until the Amiga
-  was restarted.
-- **A USB device with very many transfers waiting at once could stop for good.** The driver
-  makes the device's queue longer then, and the controller could get stuck in the new part. It
-  took several hundred waiting transfers.
-- **A USB device no longer goes dead when it refuses a request that is being cancelled.** When
-  a program cancelled a transfer, or it timed out, at the moment the device answered with an
-  error, the driver gave up that part of the device: every later request to it failed until the
-  device was plugged in again.
-- **USB no longer stands still for up to a tenth of a second now and then.** When the driver
-  looked for the controller's news and found none yet, the controller sent no further
-  interrupt until the driver's next periodic look.
-- **A USB device switched to another of its configurations no longer keeps the endpoints of
-  the one before** (with Neptune 6.6). Neptune USB switches a device to its next
-  configuration when no class takes the first. The controller kept the old configuration's
-  endpoints, and the USB bandwidth set aside for them, which other devices on the same
-  controller then could not use.
-- **When memory ran out while a USB device was being set up, the Amiga could crash.** The driver
-  freed memory that was not its own, or gave the controller a transfer queue that was not there.
-  Now only that device's setup fails.
-- **On a PC, USB and other PCI cards are found again after a restart of the Amiga.** A restart
-  by software left the USB controller's interrupt and its access to memory switched on, and the
-  next start could stop while it looked for PCI cards. The driver now resets a controller on
-  PCI and switches both off first, also after Ctrl-Amiga-Amiga on a USB keyboard.
-- **On a PC, the driver takes the USB controller over from the BIOS.** A BIOS that makes USB
-  keyboards work before an operating system starts could go on using the controller behind the
-  driver's back. The driver now asks it to stop and waits up to a second for that.
+- **Unplugging a keyboard or mouse from a USB hub no longer stops every other USB device.** They
+  may pause for a second or so.
+- **USB recovers better after an error.** It could stand still for another 5 seconds, or carry out
+  older commands a second time.
+- **A fast USB 3.0 drive (UAS) no longer stays dead after a bad connection.** The transfers in
+  progress fail, and the drive goes on.
+- **A device no longer goes dead when a program cancels a transfer,** or when several hundred
+  transfers wait for it at once.
+- **Recording from a USB audio device no longer loses memory** each time it starts again.
+- **USB no longer pauses for up to a tenth of a second** now and then.
+- **A device that Neptune switches to another configuration** no longer keeps the USB bandwidth of
+  the one before (with Neptune 6.6).
+- **Running out of memory while a USB device is set up no longer crashes the Amiga.** Only that
+  device fails.
+- **A USB controller on PCI is shut down completely before the Amiga restarts:** the USB-A ports of
+  a Pi 4B, and USB on a PC. On a PC the next start could stop while it looked for PCI cards.
+  Contributed by MBeijer.
+- **On a PC, the driver takes the USB controller over from the BIOS.** Contributed by MBeijer.
 
 ---
 
 ## Requirements
 
-- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`, which comes with the same
-  driver archive. With an older `bcmpcie.library` alone the driver does not start.
+- **Needs Emu68 26.0 or later,** on every Raspberry Pi.
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`. It comes in the same driver
+  archive.
 
 ---
 
