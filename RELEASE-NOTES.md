@@ -46,6 +46,8 @@ Changes since v6.8.
   older commands a second time.
 - **A fast USB 3.0 drive (UAS) no longer stays dead after a bad connection.** The transfers in
   progress fail, and the drive goes on.
+- **A USB 3.0 device with a bad connection no longer disturbs the others.** Sound from a USB audio
+  device broke up each time the driver tried to get such a device going again.
 - **A device no longer goes dead when a program cancels a transfer,** or when several hundred
   transfers wait for it at once.
 - **Recording from a USB audio device no longer loses memory** each time it starts again.

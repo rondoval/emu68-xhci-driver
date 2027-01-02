@@ -24,6 +24,12 @@ OFFSETS = [
 ]
 EINVAL, ENOMEM = "-1", "-7"        # errors.h of emu68-common
 UHIOERR_STALL, UHIOERR_TIMEOUT, UHIOERR_OUTOFMEMORY = "4", "6", "12"
+USB2, USB3 = 1, 3                  # root ports of xhc.c; the device has another one
+HIGH, SUPER = 3, 4                 # speeds (xhc.h)
+CONNECTION, ENABLE, RESET = 0x1, 0x2, 0x10              # wPortStatus (USB 3.2 10.16.2.6, USB 2.0 11.24.2.7)
+PORT_STATES = CONNECTION | ENABLE | RESET
+C_CONNECTION, C_RESET, C_WARM_RESET = 0x1, 0x10, 0x20   # wPortChange
+CLEAR_C_RESET = 20                 # its feature selector
 
 
 @pytest.fixture
@@ -67,6 +73,11 @@ def moved(step: dict[str, str]) -> tuple[str, int, int]:
     assert (step["error"], step["completed"], step["transfers"], step["data"]) == ("0", "1", "1", "yes")
     assert step["actual"] == step["bytes"]
     return step["place"], int(step["bytes"]), int(step["buffers"])
+
+
+def status(step: dict[str, str]) -> int:
+    """wPortStatus, of a step that reads it."""
+    return int(step["port_status"], 16)
 
 
 # ---- Transfers ----
@@ -315,6 +326,50 @@ def test_no_start_with_an_allocation_that_fails(run):
             break
         assert (step["error"], step["taken"]) == (ENOMEM, "0"), f"allocation {number}"
     assert 10 < number < 99, "the start has other allocations than this test takes it to have"
+
+
+# ---- The root hub ----
+
+@pytest.mark.parametrize("feature,port,speed,change", [
+    pytest.param("port_reset", USB2, HIGH, C_RESET, id="usb2"),
+    pytest.param("port_reset", USB3, SUPER, C_RESET | C_WARM_RESET, id="usb3"),
+    pytest.param("port_warm_reset", USB3, SUPER, C_RESET | C_WARM_RESET, id="usb3-warm"),
+])
+def test_a_port_reset_holds_nothing_up(run, feature, port, speed, change):
+    """4.19.5: the request is answered while the reset runs (a wait for its end would end the run, see ask_port()), and
+    the transfers of a device on another port go on. The hub class learns of the end as a change of the port."""
+    *_, asked, during, waits, read, ended, after = run(
+        "start=0,0", "device", f"port_plug={port},{speed}", f"port_clear={port},{CLEAR_C_RESET}", f"{feature}={port}",
+        f"port_status={port}", f"port_watch={port}", "read=ram,0,512", f"port_end={port},{speed}", f"port_status={port}")
+    assert (asked["error"], asked["resets"]) == ("0", "1")
+    assert (status(during) & PORT_STATES, int(during["port_change"], 16)) == (CONNECTION | RESET, 0)
+    assert (waits["error"], waits["completed"]) == ("0", "0")
+    assert moved(read) == ("buffer", 512, 1)
+    assert (ended["error"], ended["completed"]) == ("0", "1")
+    assert (status(after) & PORT_STATES, int(after["port_change"], 16)) == (CONNECTION | ENABLE, change)
+
+
+def test_a_port_whose_link_does_not_come_up(run):
+    """The Error state, and a reset that does not help: that is a change as well. The one from before is cleared as the
+    reset starts: still set, it would keep the event for the end away (4.19.2)."""
+    *_, asked, waits, read, ended, after = run(
+        "start=0,0", "device", f"port_break={USB3}", f"port_reset={USB3}", f"port_watch={USB3}", "read=ram,0,512",
+        f"port_end={USB3},0", f"port_status={USB3}")
+    assert (asked["error"], asked["resets"]) == ("0", "1")
+    assert (waits["error"], waits["completed"]) == ("0", "0")
+    assert moved(read) == ("buffer", 512, 1)
+    assert (ended["error"], ended["completed"]) == ("0", "1")
+    assert status(after) & PORT_STATES == 0
+    assert int(after["port_change"], 16) == C_CONNECTION | C_RESET | C_WARM_RESET
+
+
+@pytest.mark.parametrize("port,speed", [pytest.param(USB2, HIGH, id="usb2"), pytest.param(USB3, SUPER, id="usb3")])
+def test_a_port_reset_asked_for_again(run, port, speed):
+    """While the first one runs it is the same one; afterwards it is another."""
+    *_, asked, again, _, later = run(
+        "start=0,0", "device", f"port_plug={port},{speed}", f"port_reset={port}", f"port_reset={port}",
+        f"port_end={port},{speed}", f"port_reset={port}")
+    assert [(step["error"], step["resets"]) for step in (asked, again, later)] == [("0", "1"), ("0", "1"), ("0", "2")]
 
 
 # ---- A PC's firmware ----

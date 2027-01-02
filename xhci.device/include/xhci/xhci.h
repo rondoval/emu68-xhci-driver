@@ -420,10 +420,11 @@ s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor);
 /* Sleep on the unit task's persistent sleep timer with the transfer-plane
  * lock RELEASED.  Unit task only, holding xfer_lock exactly once (the port
  * handlers and the lifecycle ops).  Direct submits and aborts proceed during
- * the wait - which is the point: a port reset or resume does not stall the
- * whole transfer plane - so whatever the caller read from the hardware
- * before is read again after.  Nothing the unit task does itself can happen
- * meanwhile: no event is processed, no device comes or goes.  (The timer is
+ * the wait, so whatever the caller read from the hardware before is read
+ * again after.  Nothing the unit task does itself can happen meanwhile: no
+ * event is processed, so no transfer of any device ends, and no device comes
+ * or goes.  That is for the short waits of a port's suspend and resume only:
+ * a port reset takes too long and is not waited for.  (The timer is
  * task-bound, which is why the unit task owns it - see ctrl->sleep_timer;
  * without one the wait degrades to no wait.) */
 void xhci_sleep_unlocked(struct xhci_ctrl *ctrl, u32 milliseconds);

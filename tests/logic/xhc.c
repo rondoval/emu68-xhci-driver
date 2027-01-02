@@ -24,7 +24,9 @@
 #define PAGESIZE (XHC_OPERATIONAL + 0x08u)
 #define CRCR (XHC_OPERATIONAL + 0x18u)
 #define DCBAAP (XHC_OPERATIONAL + 0x30u)
-#define PORTSC(port) (XHC_OPERATIONAL + 0x3f0u + 0x10u * (port)) /* from 1 */
+#define PORTSC(port) (XHC_OPERATIONAL + PORTSC_OFFSET + PORT_BYTES * (port)) /* from 1 */
+#define PORTSC_OFFSET 0x3f0u
+#define PORT_BYTES 0x10u
 #define CAPABILITIES 0x500u /* the extended ones (7) */
 #define LAST_PROTOCOL (CAPABILITIES + 0x10u)
 #define LEGACY_SUPPORT (CAPABILITIES + 0x20u) /* 7.1, with a PC's firmware */
@@ -38,7 +40,7 @@
 
 #define XHCI_VERSION 0x0110u
 #define SLOTS 8u
-#define PORTS 2u               /* one of USB 2, one of USB 3 */
+#define PORTS 3u               /* one of USB 2, two of USB 3 */
 #define EVENT_SEGMENTS_LOG2 3u /* ERST Max */
 #define SCRATCHPADS 2u
 #define STREAMS_LOG2 3u        /* MaxPSASize: arrays of 2^(n+1) */
@@ -52,10 +54,20 @@
 #define CRCR_RUNNING 0x8u
 #define PORTSC_CONNECTED 0x1u
 #define PORTSC_ENABLED 0x2u
+#define PORTSC_RESET 0x10u
+#define PORTSC_LINK_MASK 0x1e0u
+#define PORTSC_LINK_RX_DETECT 0xa0u
+#define PORTSC_LINK_INACTIVE 0xc0u
+#define PORTSC_LINK_RESUME 0x1e0u
 #define PORTSC_POWER 0x200u
 #define PORTSC_SPEED_SHIFT 10
+#define PORTSC_WRITABLE 0x0e00c200u /* and not acted on: power, the indicator, the wake enables */
 #define PORTSC_CONNECT_CHANGE 0x20000u
+#define PORTSC_WARM_RESET_CHANGE 0x80000u
 #define PORTSC_RESET_CHANGE 0x200000u
+#define PORTSC_LINK_CHANGE 0x400000u
+#define PORTSC_CHANGES 0xfe0000u /* a 1 clears them */
+#define PORTSC_WARM_RESET 0x80000000u
 #define MFINDEX_MASK 0x3fffu
 #define LEGACY_ID 1u
 #define LEGACY_LINK ((LEGACY_SUPPORT - LAST_PROTOCOL) / 4u << 8) /* the next capability pointer that leads to it */
@@ -113,6 +125,7 @@ enum TrbType : ULONG
     TYPE_NO_OP_COMMAND = 23,
     TYPE_TRANSFER_EVENT = 32,
     TYPE_COMMAND_EVENT = 33,
+    TYPE_PORT_EVENT = 34,
 };
 
 /* The requests a device's endpoints notice (USB 2.0 9.4): bmRequestType, and bRequest above it. */
@@ -231,6 +244,8 @@ static struct
     ULONG posted; /* events so far */
 
     struct Slot slots[SLOTS + 1u];
+    BOOL warm[PORTS + 1u]; /* a port's reset is a warm one */
+    ULONG resets;          /* port resets asked for */
     BOOL devicesHeld;
     ULONG bytesLeft;     /* data the devices still move before they are held, 0 for no limit */
     BOOL stall;          /* of the next transfer */
@@ -427,11 +442,11 @@ static void reset(void)
         {RTSOFF, RUNTIME},
         {USBSTS, USBSTS_HALTED},
         {PAGESIZE, 1},
-        /* 7.2: port 1 is a USB 2 one, port 2 a USB 3 one */
+        /* 7.2: port 1 is a USB 2 one, ports 2 and 3 are USB 3 ones */
         {CAPABILITIES + 0x00u, 0x02000000u | (0x10u / 4u) << 8 | 2u},
         {CAPABILITIES + 0x08u, 1u << 8 | 1u},
         {CAPABILITIES + 0x10u, 0x03000000u | 2u},
-        {CAPABILITIES + 0x18u, 1u << 8 | 2u},
+        {CAPABILITIES + 0x18u, 2u << 8 | 2u},
     };
 
     const struct XhcLegacy legacy = xhc_legacy(); /* 4.22.1: HCRST leaves it as it is */
@@ -558,6 +573,21 @@ static void post(bus_addr_t pointer, ULONG status, ULONG control)
 static void post_transfer(ULONG slot, ULONG endpoint, bus_addr_t trb, ULONG code, ULONG left)
 {
     post(trb, code << 24 | left, slot << 24 | endpoint << 16 | TYPE_TRANSFER_EVENT << 10);
+}
+
+/**
+ * change_port() - Give PORTSC a new value, and post a Port Status Change Event (6.4.2.3) for the first change bit
+ * that is set: with one set before there is none (4.19.2).
+ * @port: the port.
+ * @state: the value.
+ */
+static void change_port(ULONG port, ULONG state)
+{
+    const ULONG before = le32(*reg(PORTSC(port)));
+
+    *reg(PORTSC(port)) = le32(state);
+    if (state & PORTSC_CHANGES && !(before & PORTSC_CHANGES))
+        post(port << 24, CODE_SUCCESS << 24, TYPE_PORT_EVENT << 10);
 }
 
 /* ---- Rings ---- */
@@ -1541,6 +1571,35 @@ static void write_legacy_control(ULONG offset, ULONG value)
 }
 
 /**
+ * write_port() - PORTSC (5.4.8): a 1 clears a change bit or disables the port, and a reset starts on a port with a
+ * device or one in the Error state (4.19.1.2.6). It runs until xhc_end_reset(). The link state says nothing
+ * meanwhile (4.19.1.1.4, 4.19.1.2.5): here it reads as Resume, which the driver must not act on. A link state the
+ * driver asks for is not modelled.
+ * @offset: the register.
+ * @value: what was written.
+ */
+static void write_port(ULONG offset, ULONG value)
+{
+    const ULONG port = (offset - PORTSC(0)) / PORT_BYTES;
+    ULONG state = le32(*reg(offset)) & ~PORTSC_WRITABLE & ~(value & (PORTSC_CHANGES | PORTSC_ENABLED));
+
+    state |= value & PORTSC_WRITABLE;
+    if (value & (PORTSC_RESET | PORTSC_WARM_RESET))
+    {
+        const BOOL broken = (state & PORTSC_LINK_MASK) == PORTSC_LINK_INACTIVE;
+
+        xhc.resets++;
+        if (state & PORTSC_POWER && (state & PORTSC_CONNECTED || broken))
+        {
+            xhc.warm[port] = (value & PORTSC_WARM_RESET) != 0;
+            state &= ~(PORTSC_ENABLED | PORTSC_LINK_MASK);
+            state |= PORTSC_CONNECTED | PORTSC_RESET | PORTSC_LINK_RESUME;
+        }
+    }
+    *reg(offset) = le32(state);
+}
+
+/**
  * xhc_write8() - A write to one byte of a register: the OS semaphore of USBLEGSUP, nothing else allows it.
  * @value: what is written.
  * @address: the byte.
@@ -1599,6 +1658,9 @@ void xhc_write32(ULONG value, volatile __le32 *address)
         {CRCR + 4u, write_crcr},
         {ERDP + 4u, write_event_dequeue},
         {LEGACY_CONTROL, write_legacy_control},
+        {PORTSC(1), write_port},
+        {PORTSC(2), write_port},
+        {PORTSC(3), write_port},
     };
     const ULONG offset = (ULONG)address - (ULONG)xhc.registers;
 
@@ -1634,6 +1696,46 @@ void xhc_plug(ULONG port, ULONG speed)
     const ULONG device = PORTSC_CONNECTED | PORTSC_ENABLED | speed << PORTSC_SPEED_SHIFT | PORTSC_RESET_CHANGE;
 
     *reg(PORTSC(port)) = le32(PORTSC_POWER | (speed != 0 ? device : PORTSC_CONNECT_CHANGE));
+}
+
+/**
+ * xhc_break_link() - A USB 3 port's link fails: the port goes to the Error state (4.19.1.2.6).
+ * @port: the port.
+ */
+void xhc_break_link(ULONG port)
+{
+    *reg(PORTSC(port)) = le32(PORTSC_POWER | PORTSC_LINK_INACTIVE | PORTSC_LINK_CHANGE);
+}
+
+/**
+ * xhc_end_reset() - The reset of a root port ends (4.19.5).
+ * @port: the port.
+ * @speed: the speed of the device that is there now, an XHC_SPEED_ one; 0 when the link did not come up.
+ *
+ * Return: FALSE when no reset was running.
+ */
+BOOL xhc_end_reset(ULONG port, ULONG speed)
+{
+    const ULONG before = le32(*reg(PORTSC(port)));
+    ULONG state = (before & (PORTSC_WRITABLE | PORTSC_CHANGES)) | PORTSC_RESET_CHANGE;
+
+    if (!(before & PORTSC_RESET))
+        return FALSE;
+    state |= xhc.warm[port] ? PORTSC_WARM_RESET_CHANGE : 0u;
+    state |= speed != 0 ? PORTSC_CONNECTED | PORTSC_ENABLED | speed << PORTSC_SPEED_SHIFT
+                        : PORTSC_LINK_RX_DETECT | PORTSC_CONNECT_CHANGE;
+    change_port(port, state);
+    return TRUE;
+}
+
+/**
+ * xhc_resets() - Count the port resets the driver asked for.
+ *
+ * Return: how many, also of ports with nothing to reset.
+ */
+ULONG xhc_resets(void)
+{
+    return xhc.resets;
 }
 
 /**
