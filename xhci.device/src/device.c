@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <exec/types.h>
@@ -22,6 +22,7 @@
 #include <libraries/openpci.h>
 
 #include <device.h>
+#include <libraries/interrupt.h>
 #include <config.h>
 #include <minlist.h>
 #include <debug.h>
@@ -103,27 +104,39 @@ static const APTR funcTable[] = {
 s32 xhci_open_pcie_library(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
-    /* v2: the typed multi-vector interrupt API (AllocIntVectors, LVO -342…) is
-     * only present in bcmpcie.library 2.0.  Requesting v2 makes the open fail
-     * cleanly against an older 1.x library rather than crashing on a call that
-     * lands past its function table. */
-    base->pcieBase = OpenLibrary((CONST_STRPTR) "bcmpcie.library", 2);
+    /* The library has this name since its version 3 (bcmpcie.library before);
+     * it finds the machine's PCIe host bridge by itself. */
+    base->pcieBase = OpenLibrary((CONST_STRPTR) "pcie.library", 3);
     if (base->pcieBase == NULL)
     {
-        Kprintf("[xhci] %s: Failed to open %s\n", __func__, "bcmpcie.library");
+        Kprintf("[xhci] %s: Failed to open %s\n", __func__, "pcie.library 3");
         return -1;
     }
 
     struct Library *pcielibBase = base->pcieBase;
-    UWORD flags = pci_bus();
-    if (!(flags & BCM2711PCIeBus))
+    if (!pci_bus()) /* non-zero while a bus is up */
     {
-        Kprintf("[xhci] %s: %s bus flags=0x%04lx, BCM2711PCIeBus not set\n", __func__, "bcmpcie.library", (ULONG)flags);
+        Kprintf("[xhci] %s: pcie.library has no PCIe bus\n", __func__);
         CloseLibrary(pcielibBase);
         base->pcieBase = NULL;
         return -1;
     }
 
+    return 0;
+}
+
+s32 xhci_open_interrupts(struct XHCIDevice *base)
+{
+    struct ExecBase *SysBase = base->sysBase;
+    /* As for pcie.library: opened once, closed by xhci_close_libraries() */
+    if (base->interrupts.interruptBase != NULL || base->interrupts.gic400Base != NULL)
+        return 0;
+
+    if (!int_service_open(SysBase, &base->interrupts))
+    {
+        Kprintf("[xhci] %s: no %s and no %s\n", __func__, INTERRUPTNAME, INT_GIC400_NAME);
+        return -1;
+    }
     return 0;
 }
 
@@ -136,11 +149,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
         base->pcieBase = NULL;
     }
 
-    if (base->gic400Base != NULL)
-    {
-        CloseLibrary(base->gic400Base);
-        base->gic400Base = NULL;
-    }
+    int_service_close(SysBase, &base->interrupts);
 
     if (base->utilityBase != NULL)
     {
@@ -152,7 +161,7 @@ static void xhci_close_libraries(struct XHCIDevice *base)
 static s32 xhci_open_libraries(struct XHCIDevice *base)
 {
     struct ExecBase *SysBase = base->sysBase;
-    if (base->utilityBase != NULL && base->gic400Base != NULL)
+    if (base->utilityBase != NULL)
         return 0;
 
     xhci_close_libraries(base);
@@ -164,30 +173,42 @@ static s32 xhci_open_libraries(struct XHCIDevice *base)
         return -1;
     }
 
-    base->gic400Base = OpenLibrary((CONST_STRPTR) "gic400.library", 0);
-    if (base->gic400Base == NULL)
-    {
-        Kprintf("[xhci] %s: Failed to open gic400.library\n", __func__);
-        xhci_close_libraries(base);
-        return -1;
-    }
-
     return 0;
 }
 
-/* reset_guard prepare: halt every controller so ring/event/MSI DMA stops
- * before the machine resets. */
+/*
+ * xhci_reset_prepare - reset_guard prepare: stop every controller before the 68k restarts.
+ *
+ * Called from ColdReboot(), in whatever context that was called.  A halted
+ * controller writes no more to RAM.  A PCI one is also reset and its
+ * interrupts and bus mastering are switched off (UnitResetPci()), which may
+ * wait for pcie.library's semaphore: only a caller that may wait does it.
+ */
 static void xhci_reset_prepare(APTR user)
 {
     struct XHCIDevice *base = user;
+    struct ExecBase *SysBase = base->sysBase;
+    const BOOL may_wait = reset_guard_can_wait(&base->resetGuard);
+
+    /* Keeps the unit tasks away from a controller in reset, which only
+     * busy-waits, and the units on their list. */
+    if (may_wait)
+        Forbid();
 
     for (struct MinNode *node = base->units.mlh_Head; node->mln_Succ != NULL; node = node->mln_Succ)
     {
         struct XHCIUnit *unit = (struct XHCIUnit *)node;
 
-        if (unit->xhci_ctrl)
+        if (!unit->xhci_ctrl)
+            continue;
+        if (may_wait && unit->controller == XHCI_PCI)
+            UnitResetPci(unit);
+        else
             xhci_reset_quiesce(unit->xhci_ctrl);
     }
+
+    if (may_wait)
+        Permit();
 }
 
 /*
@@ -200,6 +221,10 @@ static void xhci_reset_prepare(APTR user)
  * controller once bulk traffic stops (xhci_reset_warn_tick).  A controller
  * with no task to drain it is halted here, as the inline path would; with no
  * unit left to wait for, the reset is reported done at once.
+ *
+ * Done is reported with reset_guard_ack(), which leaves xhci_reset_prepare()
+ * to a ColdReboot() that follows: a USB keyboard's class runs the reset
+ * handlers and then calls ColdReboot(), and the 68k restarts alone.
  */
 static void xhci_reset_defer(APTR user)
 {
@@ -221,7 +246,7 @@ static void xhci_reset_defer(APTR user)
     base->resetWarned = 1;
 
     if (draining == 0)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 /* One unit has halted its controller after the warning; the last one tells
@@ -236,7 +261,7 @@ void xhci_device_reset_unit_done(struct XHCIDevice *base)
     Permit();
 
     if (last)
-        reset_guard_done(&base->resetGuard);
+        reset_guard_ack(&base->resetGuard);
 }
 
 APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), struct ExecBase *SysBase asm("a6"))
@@ -247,7 +272,7 @@ APTR initFunction(struct XHCIDevice *base asm("d0"), ULONG segList asm("a0"), st
     base->device.dd_Library.lib_Revision = DEVICE_REVISION;
     _NewMinList(&base->units);
     base->utilityBase = NULL;
-    base->gic400Base = NULL;
+    base->interrupts = (struct int_service){0};
     base->pcieBase = NULL;
 
     base->resetWarned = 0;

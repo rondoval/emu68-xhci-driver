@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/gic400_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define GIC400_BASE_NAME unit->device->gic400Base
-#include <proto/gic400.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <iomem.h>
@@ -194,12 +191,22 @@ s32 xhci_int_enable(struct XHCIUnit *unit)
 
 	s32 result = 0;
 	unit->msi_enabled = FALSE;
-	if (!unit->xhci_ctrl->pci_dev)
-		result = AddIntServerEx((ULONG)unit->irq_line, 0, FALSE, &unit->irq_isr);
-	else
+	switch (unit->controller)
+	{
+	case XHCI_RP1:
+	case XHCI_BCM2711:
+		/* The RP1's line rings on an edge, the BCM2711's on a level: the device tree
+		 * says which.  For the edge: closing the gate (IMAN.IE) drops the line, and
+		 * opening it over a pending interrupt raises it again. */
+		result = int_line_add_server(&unit->device->interrupts, &unit->irq_line, &unit->irq_isr);
+		break;
+	case XHCI_PCI:
 		result = xhci_pci_int_enable(unit);
+		break;
+	}
 
-	xhci_irq_start(unit->xhci_ctrl);
+	if (result >= 0) /* no server, no interrupt */
+		xhci_irq_start(unit->xhci_ctrl);
 
 	return result;
 }
@@ -213,11 +220,15 @@ void xhci_int_shutdown(struct XHCIUnit *unit)
 
 	xhci_irq_stop(unit->xhci_ctrl);
 
-	if (!unit->xhci_ctrl->pci_dev)
-		RemIntServerEx((ULONG)unit->irq_line, &unit->irq_isr);
-	else
+	switch (unit->controller)
 	{
+	case XHCI_RP1:
+	case XHCI_BCM2711:
+		int_line_rem_server(&unit->device->interrupts, &unit->irq_line, &unit->irq_isr);
+		break;
+	case XHCI_PCI:
 		RemIntVectorServer(unit->xhci_ctrl->pci_dev, 0, &unit->irq_isr);
 		FreeIntVectors(unit->xhci_ctrl->pci_dev);
+		break;
 	}
 }

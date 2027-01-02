@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **5.11 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **5.6 renames the driver to `xhci-legacy.device`.**  The 6.x line keeps
   `xhci.device`, so the two can be installed side by side.  To use 5.6 with
   Poseidon 4.x, select `xhci-legacy.device` in Trident and save; the old
@@ -22,6 +25,71 @@ Configuration-relevant changes across all releases, newest first:
   is now the onboard OTG port; unit 1 is now the VL805.  Update your USB
   stack configuration accordingly.
 
+
+# Release notes — xhci-legacy.device 5.11
+
+Changes since v5.10.
+
+---
+
+## New features
+
+- **The USB ports of the Raspberry Pi 5 work.** Add **both unit 0 and unit 1** in your USB stack:
+  each has one USB 3.0 and one USB 2.0 port.
+- **Ready for later Emu68 versions.** On today's nothing changes.
+
+---
+
+## Bug fixes
+
+**Devices that stopped working**
+
+- **Unplugging a keyboard or mouse from a USB hub no longer stops every other USB device.** They
+  may pause for a second or so.
+- **USB no longer stops until the next restart** because the driver missed news from the
+  controller.
+- **A USB 3.0 device with a bad connection no longer disturbs the others.** Sound from a USB audio
+  device broke up each time the driver tried to get such a device going again.
+- **USB recovers better after an error.** A device that did not answer when it was plugged in could
+  make the next attempts fail too, and older commands could be carried out a second time.
+- **Keyboards, mice, serial adapters and other slow devices on a hub** recover better from an error.
+- **The Behringer UMC204HD behind a hub is recognised again** after a replug.
+
+**Transfers**
+
+- **Cancelling a transfer no longer damages, delays or stops others** to the same device.
+- **A transfer no longer loses its first packet or hangs** after the USB stack has started a device
+  over, as it does with a drive after an error.
+- **A device no longer stops when several hundred transfers wait for it at once.**
+- **Running out of memory no longer brings wrong data or crashes the Amiga.** The transfer or the
+  device's setup fails.
+
+**Audio and video**
+
+- **Stopping a USB recording or playback no longer hangs.**
+- **A USB 3.0 device that streams no longer enters power-saving states that are too slow for it.**
+
+**Memory**
+
+- **The driver no longer loses memory** when a device is plugged in or switched to another setting,
+  when a recording or stream starts again, or when the driver is closed.
+
+**Restart**
+
+- **A USB controller on PCI is shut down completely before the Amiga restarts:** the USB-A ports of
+  a Pi 4B, and USB on a PC. On a PC the next start could stop while it looked for PCI cards.
+  Contributed by MBeijer.
+- **On a PC, the driver takes the USB controller over from the BIOS.** Contributed by MBeijer.
+
+---
+
+## Requirements
+
+- **Needs Emu68 26.0 or later,** on every Raspberry Pi.
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`. It comes in the same driver
+  archive.
+
+---
 
 # Release notes — xhci-legacy.device 5.10
 

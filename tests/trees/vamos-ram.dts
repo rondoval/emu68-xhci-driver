@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * vamos-ram.dts - no board: the CM4 with the RAM of LogicDma (tests/logic/dma.c), the 8 MiB of vamos and
+ * the made-up "far" place.
+ */
+/include/ "cm4-guest.dts"
+
+/ {     /* #address-cells = <2>, #size-cells = <1> */
+	memory@0 {
+		reg = <0x0 0x00000000 0x00800000>, <0x0 0x50000000 0x04000000>;
+	};
+};

@@ -85,6 +85,7 @@
 
 /* class requests from the USB 2.0 hub spec, table 11-15 */
 #define HUB_CLEAR_TT_BUFFER 8
+#define TT_DEVINFO_IN BIT(15) /* in its wValue: the transfer went to the host */
 #define HUB_RESET_TT 9
 #define HUB_GET_TT_STATE 10
 #define HUB_STOP_TT 11

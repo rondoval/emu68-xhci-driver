@@ -444,18 +444,26 @@ static BOOL xhci_udev_send_set_sel(struct usb_device *udev)
     return TRUE;
 }
 
-/* Enable device-initiated U1 or U2 transitions via SET_FEATURE.  Fire-and-forget. */
-static void xhci_udev_set_device_lpm(struct usb_device *udev, BOOL u2)
+/**
+ * xhci_udev_set_device_lpm() - Let a device start U1 or U2, or stop it.
+ * @udev: the device, in the Configured state (USB 3.2 9.4.9)
+ * @u2: U2_ENABLE, else U1_ENABLE
+ * @enable: SET_FEATURE, else CLEAR_FEATURE
+ *
+ * Fire-and-forget, sent at once.
+ */
+static void xhci_udev_set_device_lpm(struct usb_device *udev, BOOL u2, BOOL enable)
 {
     u8 feature = u2 ? USB_DEVICE_U2_ENABLE : USB_DEVICE_U1_ENABLE;
     xhci_udev_send_control_request(udev, 0,
                                    USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-                                   USB_REQ_SET_FEATURE,
+                                   enable ? USB_REQ_SET_FEATURE : USB_REQ_CLEAR_FEATURE,
                                    feature /* wValue */,
                                    0 /* wIndex */,
                                    0 /* wLength */,
                                    FALSE /* send now */);
-    KprintfT("SET_FEATURE %s_ENABLE addr %lu\n", u2 ? "U2" : "U1", (ULONG)udev->virtual_address);
+    KprintfT("%s %s_ENABLE addr %lu\n", enable ? "SET_FEATURE" : "CLEAR_FEATURE",
+             u2 ? "U2" : "U1", (ULONG)udev->virtual_address);
 }
 
 /* Enable device-initiated Latency Tolerance Messaging via SET_FEATURE.
@@ -543,13 +551,14 @@ static void xhci_usb2_set_hw_lpm(struct usb_device *udev)
              (ULONG)root_port, (ULONG)udev->slot_id, (ULONG)hird, (LONG)besl_mode);
 }
 
-/* Orchestrate the LPM enable sequence (mirror usb_enable_lpm).  Run once, after
- * the SET_CONFIGURATION control transfer has completed on the wire: the device
- * must be in the Configured state or it rejects SET_FEATURE(U1/U2_ENABLE) with
- * a Request Error (USB 3.2 9.4.9).  The sequence continues in
- * xhci_lpm_enable_stage2() once the MEL Evaluate Context completes, and
- * device-initiated enable chains from the SET_SEL completion
- * (xhci_lpm_devinit_enable). */
+/* Orchestrate the LPM enable sequence (mirror usb_enable_lpm).  Run at the end
+ * of each endpoint switch that leaves the device configured
+ * (xhci_ep_switch_end()), for the settings then in effect: the device must be
+ * in the Configured state or it rejects SET_FEATURE(U1/U2_ENABLE) with a
+ * Request Error (USB 3.2 9.4.9).  Does nothing while LPM is set up already.
+ * The sequence continues in xhci_lpm_enable_stage2() once the MEL Evaluate
+ * Context completes, and device-initiated enable chains from the SET_SEL
+ * completion (xhci_lpm_devinit_enable). */
 void xhci_lpm_enable(struct usb_device *udev)
 {
     if (!udev)
@@ -621,18 +630,50 @@ void xhci_lpm_devinit_enable(struct usb_device *udev)
         return;
 
     if (udev->u1_timeout != USB3_LPM_DISABLED && xhci_lpm_may_initiate(udev, FALSE))
-        xhci_udev_set_device_lpm(udev, FALSE);
+        xhci_udev_set_device_lpm(udev, FALSE, TRUE);
 
     if (udev->u2_timeout != USB3_LPM_DISABLED && xhci_lpm_may_initiate(udev, TRUE))
-        xhci_udev_set_device_lpm(udev, TRUE);
+        xhci_udev_set_device_lpm(udev, TRUE, TRUE);
 }
 
-/* Tear down LPM when a device disconnects.  Mirrors usb_disable_device(): on a
- * physical disconnect Linux clears only USB2 hardware LPM (a direct root-port
- * register write via usb_disable_usb2_hardware_lpm()).  USB3 timeout teardown
- * short-circuits in usb_disable_lpm() because the device is already NOTATTACHED
- * (state < CONFIGURED), so we likewise leave USB3 PORTPMSC timeouts alone - they
- * are inert without a link and are overwritten on the next enumerate - and never
+/**
+ * xhci_lpm_off() - Take LPM off a configured device ahead of an endpoint
+ * switch.
+ * @udev: the device; no LPM enable is in flight (xhci_udev_switch_waits())
+ *
+ * Mirrors usb_disable_lpm(): U1 and U2 depend on the device's periodic
+ * endpoints (USB 3.2 9.4.9), and the device keeps U1_ENABLE and U2_ENABLE
+ * until it is reset (9.4.5).  The parent port's U1 and U2 timeouts go to 0, so
+ * that it refuses both states, and the device is told not to start them; the
+ * requests are sent at once, ahead of the switch's own.  USB2 hardware LPM is
+ * cleared as on a disconnect (xhci_lpm_disable()).  The switch's end sets LPM
+ * up again (xhci_lpm_enable()).  MEL stays: with both states refused it has
+ * nothing to delay.
+ */
+void xhci_lpm_off(struct usb_device *udev)
+{
+    if (!udev->lpm_setup_done)
+        return;
+
+    if (udev->u1_timeout != USB3_LPM_DISABLED || udev->u2_timeout != USB3_LPM_DISABLED)
+    {
+        xhci_udev_set_port_lpm_timeout(udev, FALSE, USB3_LPM_DISABLED);
+        xhci_udev_set_port_lpm_timeout(udev, TRUE, USB3_LPM_DISABLED);
+        xhci_udev_set_device_lpm(udev, FALSE, FALSE);
+        xhci_udev_set_device_lpm(udev, TRUE, FALSE);
+        udev->u1_timeout = USB3_LPM_DISABLED;
+        udev->u2_timeout = USB3_LPM_DISABLED;
+    }
+    xhci_lpm_disable(udev);
+}
+
+/* Tear down LPM when a device disconnects, and the USB2 part of xhci_lpm_off().
+ * Mirrors usb_disable_device(): on a physical disconnect Linux clears only USB2
+ * hardware LPM (a direct root-port register write via
+ * usb_disable_usb2_hardware_lpm()).  USB3 timeout teardown short-circuits in
+ * usb_disable_lpm() because the device is already NOTATTACHED (state <
+ * CONFIGURED), so we likewise leave USB3 PORTPMSC timeouts alone - they are
+ * inert without a link and are overwritten on the next enumerate - and never
  * issue control transfers to a (possibly already-gone) external hub. */
 void xhci_lpm_disable(struct usb_device *udev)
 {

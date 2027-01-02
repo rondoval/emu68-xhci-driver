@@ -59,6 +59,7 @@ static void ep_handle_default(struct usb_device *udev, struct ep_context *ep_ctx
 #endif
 static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done);
+static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done);
 static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event);
 
@@ -71,7 +72,10 @@ static const ep_state_handler ep_state_dispatch[] = {
     [USB_DEV_EP_STATE_SUSPENDED] = ep_handle_suspended,
     [USB_DEV_EP_STATE_RT_ISO_STOPPED] = NULL,
     [USB_DEV_EP_STATE_RT_ISO_RUNNING] = ep_handle_receiving_generic,
-    [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic};
+    [USB_DEV_EP_STATE_RT_ISO_STOPPING] = ep_handle_receiving_generic,
+    [USB_DEV_EP_STATE_SETTLING] = NULL,
+    [USB_DEV_EP_STATE_DROPPING] = ep_handle_suspended,
+    [USB_DEV_EP_STATE_CLEARING_TT] = NULL};
 
 /* Endpoint event dispatcher
  * Called when a Transfer Event TRB is received
@@ -179,6 +183,15 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
         /* Acknowledge only after the handler finishes reading this TRB. */
         xhci_ring_acknowledge_event(ctrl);
     }
+
+    /* A pass that found no event writes ERDP all the same.  The interrupt
+     * that started it set Event Handler Busy, the controller raises no other
+     * while that is set, and only an ERDP write clears it (xHCI 4.17.2,
+     * 5.5.2.3.3).  A pass can find nothing - an event the controller has just
+     * posted may not be visible yet - and the events were read nowhere else:
+     * USB stood still until the next reset. */
+    if (!activity)
+        xhci_ring_ack_events(ctrl);
 
     return activity;
 }
@@ -288,7 +301,7 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 
     const u32 flags = le32(event->trans_event.flags);
     const u8 ep_index = TRB_TO_EP_INDEX(flags);
-    const u64 trb_addr = le64(event->trans_event.buffer);
+    const bus_addr_t trb_addr = le64(event->trans_event.buffer);
     const u32 transfer_len = le32(event->trans_event.transfer_len);
     const xhci_comp_code comp = GET_COMP_CODE(transfer_len);
 
@@ -303,6 +316,13 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 #endif
 
     /* RT ISO ring status events are controller/schedule feedback, not TD completion. */
+    if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
+        xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_STOPPING)
+    {
+        xhci_ep_rt_iso_ring_empty(ep_ctx);
+        return;
+    }
+
     if ((comp == COMP_UNDERRUN || comp == COMP_OVERRUN) &&
         xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RT_ISO_RUNNING)
     {
@@ -326,10 +346,17 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * events consume the TD with an exact act_len. */
     struct xhci_td_completion done;
     BOOL deferred;
-    if (!xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
-                                 EVENT_TRB_LEN(transfer_len),
-                                 comp == COMP_SHORT_TX,
-                                 &done, &deferred))
+    BOOL got;
+    /* On an iso stream the TDs the controller went past on the way to the
+     * event's own come out first, as lost intervals, so the class sees the
+     * stream in order. */
+    while ((got = xhci_ep_complete_by_trb(ep_ctx, xhci_ram_ptr(udev->controller, trb_addr),
+                                          EVENT_TRB_LEN(transfer_len),
+                                          comp == COMP_SHORT_TX,
+                                          &done, &deferred)) &&
+           done.rt && done.passed)
+        rt_iso_deliver(ep_ctx, &done);
+    if (!got)
     {
         if (!deferred)
             Kprintf("No TD found for TRB %08lx%08lx  %08lx %08lx on EP %lu\n",
@@ -345,6 +372,10 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
                     (ULONG)ep_index,
                     (ULONG)done.rt_frame,
                     (ULONG)done.rt_length);
+
+        /* a missed interval moved nothing, whatever its event's length field says */
+        if (comp == COMP_MISSED_INT)
+            done.act_len = 0;
 
         ep_handle_rt_iso(ep_ctx, &done);
         return;
@@ -372,27 +403,37 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
         return;
     }
 
-    xhci_udev_io_reply_data(udev, req, status, act_len);
-    xhci_ep_set_idle(ep_ctx);
+    /* the answer to a clear-halt may have to wait until the controller has
+     * followed; EP0 itself goes on either way */
+    if (status != ERR_NO_ERROR || !xhci_udev_clear_halt_follow(udev, req))
+        xhci_udev_io_reply_data(udev, req, status, act_len);
+
+    /* one that is being stopped goes on when that is over (handle_stop_ring()) */
+    if (xhci_ep_get_state(ep_ctx) != USB_DEV_EP_STATE_ABORTING)
+        xhci_ep_set_idle(ep_ctx);
 }
 
-static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
+/* Hand one retired RT ISO TD to the stream's hooks. */
+static void rt_iso_deliver(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
 {
     if (done->rt_dir == DIRECTION_IN)
     {
-        if (done->act_len > 0)
-            xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
-
+        xhci_ep_rt_iso_in(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
         xhci_ep_free_rt_iso_buffer(ep_ctx, done->rt_buffer);
     }
     else
         xhci_ep_rt_iso_out(ep_ctx, done->rt_buffer, done->rt_length, done->act_len, done->rt_frame);
+}
 
+static void ep_handle_rt_iso(struct ep_context *ep_ctx, const struct xhci_td_completion *done)
+{
+    rt_iso_deliver(ep_ctx, done);
     xhci_ep_schedule_rt_iso(ep_ctx);
 }
 
-/* Stop Endpoint completions ahead of a port suspend (U3): the TD stays queued
- * on the ring for the resume - drop the event quietly. */
+/* The event of a Stop Endpoint ahead of a port suspend (U3) or of the command
+ * that drops the endpoint: the TD stays queued on the ring for what comes
+ * after - drop the event quietly. */
 static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event)
 {
 #ifndef DEBUG
@@ -404,7 +445,7 @@ static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_c
 
     if (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT)
     {
-        KprintfT("addr %lu EP %lu stopped for suspend (comp=%lu)\n",
+        KprintfT("addr %lu EP %lu stopped, its TDs kept (comp=%lu)\n",
                  (ULONG)udev->virtual_address,
                  (ULONG)xhci_ep_get_ep_index(ep_ctx), (ULONG)comp);
         return;
@@ -415,8 +456,6 @@ static void ep_handle_suspended(struct usb_device *udev, struct ep_context *ep_c
 
 static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ctx, union xhci_trb *event)
 {
-    (void)ep_ctx;
-
     u32 flags = le32(event->trans_event.flags);
     if (TRB_TO_SLOT_ID(flags) != udev->slot_id)
     {
@@ -436,8 +475,21 @@ static void ep_handle_aborting(struct usb_device *udev, struct ep_context *ep_ct
         case COMP_STOP_SHORT:
             KprintfT("Transfer stopped after short packet\n");
             break;
+        case COMP_STALL:
+        case COMP_BABBLE:
+        case COMP_SPLIT_ERR:
+        case COMP_TX_ERR:
+            /* halted before the stop: handle_stop_ring() finds the endpoint so */
+        case COMP_UNDERRUN:
+        case COMP_OVERRUN:
+            Kprintf("Event with code %lu while stopping\n", (ULONG)comp);
+            break;
         default:
-            Kprintf("Expected a TRB with STOP, got %lu\n", (ULONG)comp);
+            /* A TD that ended before the stop reached the endpoint: the
+             * controller does not go back to it, and no other event names it.
+             * What a stream had in flight is given up when it has stopped. */
+            if (!xhci_ep_has_rt_iso(ep_ctx))
+                ep_handle_receiving_generic(udev, ep_ctx, event);
     }
 
     /* no state change - that is done by handle_abort_stop_ring */

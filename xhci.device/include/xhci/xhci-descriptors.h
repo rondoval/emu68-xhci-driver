@@ -26,19 +26,19 @@ inline static u8 xhci_address_to_ep_index(const struct usb_endpoint_descriptor *
     return (u8)((ep_num << 1) - (u32)(usb_endpoint_dir_in(descriptor) ? 0 : 1));
 }
 
-/* Parse a configuration descriptor blob into a usb_config and store it on the
- * device (replacing any prior config with the same bConfigurationValue). */
+/* Parse a whole configuration descriptor into a usb_config and store it on the
+ * device, unless the device has that configuration already. */
 void xhci_parse_config_descriptor(struct usb_device *udev, u8 *data, u16 len);
 
 struct usb_config *xhci_find_config(struct usb_device *udev, int config_value);
 struct usb_interface *xhci_find_interface(struct usb_config *cfg, u32 iface_number);
 struct usb_interface_altsetting *xhci_find_altsetting(struct usb_interface *iface, u8 alt_setting);
 
-struct usb_interface_altsetting *xhci_select_active_alt(struct usb_interface *iface);
+struct usb_interface_altsetting *xhci_default_altsetting(struct usb_interface *iface);
 
 u32 compute_max_ep_flag(const struct usb_config *cfg);
 u32 xhci_collect_ep_mask(const struct usb_interface_altsetting *alt, u32 *max_flag);
-u32 xhci_collect_config_masks(const struct usb_config *cfg, u32 limit, u32 *max_flag);
+u32 xhci_collect_config_masks(const struct usb_config *cfg, u32 *max_flag);
 
 u8 xhci_get_ep_index(struct usb_endpoint_descriptor *desc);
 u8 xhci_get_endpoint_interval(struct usb_device *udev, struct usb_endpoint_descriptor *endpt_desc);

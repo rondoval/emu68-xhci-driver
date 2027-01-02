@@ -43,6 +43,8 @@ add_executable(${PROJECT_NAME}
     src/unit.c
     src/unit_task.c
     src/irq.c
+    src/dwc3.c
+    src/rp1.c
     src/unit_commands.c
     src/xhci/xhci.c
     src/xhci/xhci-ring.c
@@ -67,6 +69,8 @@ target_link_libraries(${PROJECT_NAME}
     PRIVATE
         Emu68Common::common
         Emu68PCIe::pcie_headers
+        InterruptLibrary::interrupt_headers
+        GIC400::gic400_headers
 )
 
 # ROM-able: no writable .data/.bss may sneak in (see driver-stack TODO.md). For the
