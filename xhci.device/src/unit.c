@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifdef __INTELLISENSE__
 #include <clib/exec_protos.h>
-#include <clib/bcmpcie_protos.h>
+#include <clib/pcie_protos.h>
 #else
 #define __NOLIBBASE__
 #define EXEC_BASE_NAME SysBase /* a local in every function, from its context's sysBase */
 #include <proto/exec.h>
-#define BCMPCIE_BASE_NAME pcielibBase
-#include <proto/bcmpcie.h>
+#define PCIE_BASE_NAME pcielibBase
+#include <proto/pcie.h>
 #endif
 
 #include <exec/execbase.h>
 #include <exec/types.h>
 #include <errors.h>
 #include <iomem.h>
-#include <strutil.h>
 #include <timing.h>
 #include <types.h>
 
@@ -27,15 +26,30 @@
 
 #include <libraries/pci_constants.h>
 #include <libraries/openpci.h>
+#include <libraries/pcie.h> /* PRM_DMAOffset, PRM_DMAWindow */
 #include <libraries/pcitags.h>
 #include <utility/tagitem.h>
 #include <xhci/xhci.h>
 #include <xhci/xhci-direct.h>
+#include <rp1.h>
 #include <config.h>
 
+/* The BCM2711's own controller, on the OTG port */
+#define ONBOARD_XHCI_COMPATIBLE "generic-xhci"
+
+/**
+ * unit_init_onboard_xhci() - Find and claim the BCM2711's own controller.
+ * @unit:   the unit; gets the claim and the interrupt
+ * @hccr:   gets the capability registers
+ * @hcor:   gets the operational registers
+ * @window: gets the RAM the controller reaches, and at which addresses
+ *
+ * Return: 0, or -1.  The claim is the caller's to release in either case.
+ */
 static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 								  struct xhci_hccr **hccr,
-								  struct xhci_hcor **hcor)
+								  struct xhci_hcor **hcor,
+								  struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = unit->sysBase;
 	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
@@ -45,18 +59,11 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 		return -1;
 	}
 
-	APTR key = DT_OpenSymbol(DeviceTreeBase, (CONST_STRPTR) "xhci"); /* /scb/xhci@7e9c0000; no alias names it */
+	/* Not one that is disabled, or reserved for something else */
+	APTR key = CDT_FindKeyByCompatible(DeviceTreeBase, NULL, (CONST_STRPTR)ONBOARD_XHCI_COMPATIBLE, DT_STATUS_OKAY);
 	if (key == NULL)
 	{
-		Kprintf("[bcm-xhci] %s: no node labelled xhci\n", __func__);
-		return -1;
-	}
-
-	CONST_STRPTR status = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR) "status"));
-	if (status != NULL && _Stricmp(status, (CONST_STRPTR) "disabled") == 0)
-	{
-		Kprintf("[bcm-xhci] %s: Node %s is disabled\n", __func__, DT_GetKeyName(key));
-		DT_CloseKey(key);
+		Kprintf("[bcm-xhci] %s: no %s that a driver may take\n", __func__, ONBOARD_XHCI_COMPATIBLE);
 		return -1;
 	}
 
@@ -65,44 +72,36 @@ static s32 unit_init_onboard_xhci(struct XHCIUnit *unit,
 	if (!hw_claim_take(SysBase, &unit->onboard_claim, DT_GetKeyName(key)))
 	{
 		Kprintf("[bcm-xhci] %s: %s is in use by another driver\n", __func__, DT_GetKeyName(key));
-		DT_CloseKey(key);
 		return -1;
 	}
 
-#ifdef DEBUG
-	CONST_STRPTR compatible = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR) "compatible"));
-#endif
-
-	APTR base = DT_GetBaseAddressVirtual(DeviceTreeBase, key, 0);
-	if (base == NULL)
+	*hccr = (struct xhci_hccr *)CDT_GetRegAddress(DeviceTreeBase, key, 0);
+	if (*hccr == NULL)
 	{
 		Kprintf("[bcm-xhci] %s: Failed to get base address\n", __func__);
-		DT_CloseKey(key);
 		return -1;
 	}
 
-	Kprintf("[bcm-xhci] %s: compatible: %s\n", __func__, compatible);
-
-	s32 irq = DT_GetInterrupt(DeviceTreeBase, key, 0);
-	if (irq < 0)
+	struct dt_interrupt interrupt;
+	if (xhci_open_interrupts(unit->device) != 0 || !CDT_GetInterrupt(DeviceTreeBase, key, 0, &interrupt) ||
+		int_line_resolve(&unit->device->interrupts, DeviceTreeBase, &interrupt, &unit->irq_line) != INTERR_OK)
 	{
-		Kprintf("[bcm-xhci] %s: Failed to get interrupt number\n", __func__);
-		DT_CloseKey(key);
+		Kprintf("[bcm-xhci] %s: no line for the controller's interrupt\n", __func__);
 		return -1;
 	}
-	unit->irq_line = (u32)irq;
-	Kprintf("[bcm-xhci] %s: IRQ = %lu\n", __func__, (ULONG)unit->irq_line);
 
-	// We're done with the device tree
-	DT_CloseKey(key);
-
-	*hccr = (struct xhci_hccr *)base;
-	Kprintf("[bcm-xhci] %s: init mapped hccr %lx\n", __func__, *hccr);
+	struct dma_mem_ctx ram;
+	dma_mem_init(&ram, SysBase);
+	if (!dma_mem_find_window(&ram, DeviceTreeBase, key, xhci_highest_bus_addr(*hccr), window))
+	{
+		Kprintf("[bcm-xhci] %s: the controller reaches none of the RAM\n", __func__);
+		return -1;
+	}
 
 	*hcor = (struct xhci_hcor *)((uintptr_t)*hccr + HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
-	Kprintf("[bcm-xhci] %s: init hccr %lx and hcor %lx hc_length %lu\n",
-			__func__, *hccr, *hcor, (ULONG)HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
-
+	Kprintf("[bcm-xhci] %s: %s: hccr %lx hcor %lx irq %lu, DMA %08lx..%08lx at offset %08lx_%08lx\n",
+			__func__, DT_GetKeyName(key), *hccr, *hcor, unit->irq_line.number, window->start, window->end,
+			(ULONG)u64_hi32(window->offset), (ULONG)u64_lo32(window->offset));
 	return 0;
 }
 
@@ -140,34 +139,49 @@ static BOOL pcie_xhci_is_supported(struct Library *pcielibBase, struct pci_dev *
 #define PCI_VENDOR_ID_VIA 0x1106
 #define PCI_DEVICE_ID_VIA_VL805 0x3483
 
-/* Derive controller quirks from the PCI identity (mirrors the VL805 entries in
- * Linux xhci_pci_quirks).  pci_dev == NULL is the onboard BCM2711 controller:
- * Linux applies only system-PM quirks there, but its USB2 port goes deaf to
- * attach and detach once software disables it (measured on a CM4), so port
- * disables are ignored. */
-static void xhci_detect_quirks(struct Library *pcielibBase, struct xhci_ctrl *ctrl, struct pci_dev *pd)
+/**
+ * xhci_detect_quirks() - Set the quirks of a unit's controller.
+ * @unit: the unit; its controller is set already
+ * @ctrl: the controller; its pci_dev is set already
+ */
+static void xhci_detect_quirks(const struct XHCIUnit *unit, struct xhci_ctrl *ctrl)
 {
-	if (!pd)
+	struct Library *pcielibBase = unit->device->pcieBase;
+	struct pci_dev *pd = ctrl->pci_dev;
+
+	switch (unit->controller)
 	{
+	case XHCI_RP1:
+		ctrl->quirks |= XHCI_QUIRK_ERSTBA_HI_FIRST;
+		Kprintf("[xhci] %s: RP1 controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
+		break;
+	case XHCI_BCM2711:
+		/* Linux applies only system-PM quirks here, but the USB2 port goes deaf
+		 * to attach and detach once software disables it (measured on a CM4), so
+		 * port disables are ignored. */
 		ctrl->quirks |= XHCI_QUIRK_BROKEN_PORT_PED;
 		Kprintf("[xhci] %s: onboard controller quirks enabled (0x%lx)\n", __func__, (ULONG)ctrl->quirks);
-		return;
-	}
-
-	if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
-	{
-		ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
-		ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
-		Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
-				__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		break;
+	case XHCI_PCI:
+		/* By PCI identity, as the VL805 entries in Linux xhci_pci_quirks */
+		if (pd->vendor == PCI_VENDOR_ID_VIA && pd->device == PCI_DEVICE_ID_VIA_VL805)
+		{
+			ctrl->quirks |= XHCI_QUIRK_TRB_OVERFETCH | XHCI_QUIRK_SS_BULK_OUT;
+			ctrl->vl805_fw_version = pci_read_config_long((UBYTE)0x50, pd);
+			Kprintf("[xhci] %s: VL805 quirks enabled (0x%lx), fw 0x%08lx\n",
+					__func__, (ULONG)ctrl->quirks, (ULONG)ctrl->vl805_fw_version);
+		}
+		break;
 	}
 }
 
 /*
- * Map BAR, get register pointers and enable bus mastering
+ * Map BAR, get register pointers, learn which RAM the controller reaches and
+ * enable bus mastering
  */
 static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
-						  struct xhci_hccr **hccr, struct xhci_hcor **hcor)
+						  struct xhci_hccr **hccr, struct xhci_hcor **hcor,
+						  struct dt_dma_window *window)
 {
 	*hccr = (struct xhci_hccr *)pd->base_address[0];
 	if (!*hccr)
@@ -183,29 +197,63 @@ static s32 pcie_xhci_init(struct Library *pcielibBase, struct pci_dev *pd,
 	KprintfT("[xhci] %s: init hccr %lx and hcor %lx hc_length %lu\n",
 			__func__, *hccr, *hcor, (ULONG)HC_LENGTH(mmio_read32(&(*hccr)->cr_capbase)));
 
+	/* A pcie.library that does not know the tags leaves the window as it is */
+	GetBoardAttrs(pd, PRM_DMAOffset, (ULONG)&window->offset, PRM_DMAWindow, (ULONG)&window->start, TAG_DONE);
+
 	pci_set_master(pd);
 	return 0;
 }
 
-static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
+/**
+ * UnitResetPci() - Leave a PCI controller as the next session's drivers expect it.
+ * @unit: an open unit whose controller is on PCI
+ *
+ * For ColdReboot(), which restarts the 68k and leaves the PCI devices as they
+ * are.  The reset makes the controller forget its rings and the events it still
+ * has to report.  The interrupt goes off before it, as in UnitClose(): the
+ * interrupt server writes registers, which is not allowed during a reset (xHCI
+ * 1.2b 5.4.1).  Bus mastering goes off last, as the controller should be halted
+ * then (4.21.2).  No step depends on the one before having succeeded.  Nothing is
+ * freed and the unit cannot be used afterwards.
+ *
+ * Task context only, as pcie.library's semaphore may make it wait.
+ */
+void UnitResetPci(struct XHCIUnit *unit)
+{
+	struct Library *pcielibBase = unit->device->pcieBase;
+	struct xhci_ctrl *ctrl = unit->xhci_ctrl;
+	struct pci_dev *pd = ctrl->pci_dev;
+
+	xhci_reset_quiesce(ctrl);
+	xhci_int_shutdown(unit);
+
+	s32 ret = xhci_reset(&ctrl->clock, ctrl->hcor);
+	if (ret)
+		Kprintf("[xhci] %s: unit %ld: reset failed: %ld\n", __func__, unit->unitNumber, ret);
+
+	UWORD command = pci_read_config_word(PCI_COMMAND, pd);
+	pci_write_config_word(PCI_COMMAND, (UWORD)(command & ~PCI_COMMAND_MASTER), pd);
+}
+
+/* @index: which of the PCI xHCI controllers, from 0 */
+static s32 unit_init_pcie_xhci(LONG index, struct pci_dev **ret_pci_dev,
 							   struct xhci_hccr **ret_hccr,
 							   struct xhci_hcor **ret_hcor,
+							   struct dt_dma_window *window,
 							   struct XHCIDevice *device)
 {
-	struct ExecBase *SysBase = device->sysBase;
 	/* Lazily open the PCI library on first PCIe unit access */
 	if (xhci_open_pcie_library(device) != 0)
 	{
-		Kprintf("[xhci] %s: No PCI library available for unit %ld\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: No PCI library available for PCI controller %ld\n", __func__, index);
 		return UHIOERR_BADPARAMS;
 	}
 
 	struct Library *pcielibBase = device->pcieBase;
 
-	/* Find the (unitNumber)th PCIe xHCI controller (unit 0 is always onboard;
-	 * pcie.library handles bus init + VL805 firmware reload on first open). */
+	/* pcie.library handles bus init + VL805 firmware reload on first open */
 	struct pci_dev *pd = NULL;
-	for (LONG i = 0; i < unitNumber; i++)
+	for (LONG i = 0; i <= index; i++)
 	{
 		pd = pci_find_class(0x0C0330, pd);
 		if (!pd)
@@ -213,7 +261,7 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 	}
 	if (!pd)
 	{
-		Kprintf("[xhci] %s: Failed to find XHCI PCI device (unit %ld)\n", __func__, unitNumber);
+		Kprintf("[xhci] %s: Failed to find XHCI PCI device %ld\n", __func__, index);
 		return UHIOERR_BADPARAMS;
 	}
 
@@ -223,13 +271,15 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 		return UHIOERR_BADPARAMS;
 	}
 
-	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)FindTask(NULL), TAG_DONE))
+	/* The owner is a Node that lives as long as the claim and names the
+	 * driver: the device base, not the task that happened to open the unit */
+	if (!SetBoardAttrs(pd, PRM_BoardOwner, (ULONG)&device->device.dd_Library.lib_Node, TAG_DONE))
 	{
-		Kprintf("[xhci] %s: PCI device already owned by another task\n", __func__);
+		Kprintf("[xhci] %s: PCI device already owned by another driver\n", __func__);
 		return UHIOERR_BADPARAMS;
 	}
 
-	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor);
+	s32 result = pcie_xhci_init(pcielibBase, pd, ret_hccr, ret_hcor, window);
 	if (result != 0)
 	{
 		Kprintf("[xhci] %s: Failed to initialize XHCI PCI device: %ld\n", __func__, result);
@@ -242,9 +292,18 @@ static s32 unit_init_pcie_xhci(LONG unitNumber, struct pci_dev **ret_pci_dev,
 }
 
 static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
-							struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+							struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+							const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = unit->sysBase;
+	APTR DeviceTreeBase = OpenResource((CONST_STRPTR) "devicetree.resource");
+	struct clock clock;
+	if (DeviceTreeBase == NULL || !CDT_GetClock(DeviceTreeBase, &clock))
+	{
+		Kprintf("[xhci] %s: no clock in the device tree\n", __func__);
+		return UHIOERR_HOSTERROR;
+	}
+
 	struct xhci_ctrl *xhci_ctrl = AllocMem(sizeof(struct xhci_ctrl), MEMF_CLEAR | MEMF_PUBLIC);
 	if (!xhci_ctrl)
 	{
@@ -253,11 +312,12 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	}
 
 	xhci_ctrl->sysBase = unit->sysBase;
+	xhci_ctrl->clock = clock;
 	xhci_ctrl->utilityBase = unit->device->utilityBase;
 	xhci_ctrl->pci_dev = pci_dev;
-	xhci_detect_quirks(unit->device->pcieBase, xhci_ctrl, pci_dev);
+	xhci_detect_quirks(unit, xhci_ctrl);
 
-	s32 result = xhci_register(xhci_ctrl, hccr, hcor);
+	s32 result = xhci_register(xhci_ctrl, hccr, hcor, window);
 	if (result)
 	{
 		Kprintf("[xhci] %s: xhci_register failed: %ld\n", __func__, result);
@@ -277,12 +337,16 @@ static s32 unit_attach_xhci(struct XHCIUnit *unit, struct pci_dev *pci_dev,
 	if (result < 0)
 	{
 		Kprintf("[xhci] %s: Failed to enable interrupts (%ld)\n", __func__, (LONG)result);
-		goto err_shutdown_irq;
+		goto err_stop_task;
 	}
 
 	return UHIOERR_NO_ERROR;
 
-err_shutdown_irq:
+err_stop_task:
+	/* As UnitClose() does: the task first, since its tick works on the
+	 * controller freed below; then the interrupt (the interrupt
+	 * libraries and pcie.library refuse to remove a server they do not hold). */
+	UnitTaskStop(unit);
 	xhci_int_shutdown(unit);
 err_deregister:
 	xhci_deregister(xhci_ctrl);
@@ -327,13 +391,31 @@ s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber)
 	struct xhci_hccr *hccr;
 	struct xhci_hcor *hcor;
 	struct pci_dev *pci_dev = NULL;
-	s32 result = (unitNumber == 0)
-		? unit_init_onboard_xhci(unit, &hccr, &hcor)
-		: unit_init_pcie_xhci(unitNumber, &pci_dev, &hccr, &hcor, unit->device);
+	struct dt_dma_window window = DT_DMA_WINDOW_ALL; /* the RAM the controller reaches */
+	/* The controllers on the board come first: the RP1's two on a Pi 5, else
+	 * the BCM2711's one.  The PCI ones follow. */
+	const LONG rp1_count = rp1_xhci_count(SysBase);
+	const LONG onboard_count = rp1_count > 0 ? rp1_count : 1;
+	s32 result;
+	if (unitNumber < 0 || unitNumber >= onboard_count)
+	{
+		unit->controller = XHCI_PCI;
+		result = unit_init_pcie_xhci(unitNumber - onboard_count, &pci_dev, &hccr, &hcor, &window, unit->device);
+	}
+	else if (rp1_count > 0)
+	{
+		unit->controller = XHCI_RP1;
+		result = unit_init_rp1_xhci(unit, unitNumber, &hccr, &hcor, &window);
+	}
+	else
+	{
+		unit->controller = XHCI_BCM2711;
+		result = unit_init_onboard_xhci(unit, &hccr, &hcor, &window);
+	}
 	if (result != UHIOERR_NO_ERROR)
 		goto err_release;
 
-	result = unit_attach_xhci(unit, pci_dev, hccr, hcor);
+	result = unit_attach_xhci(unit, pci_dev, hccr, hcor, &window);
 	if (result != UHIOERR_NO_ERROR)
 		goto err_release;
 
@@ -357,13 +439,19 @@ s32 UnitClose(struct XHCIUnit *unit)
 		Kprintf("[xhci] %s: Last opener closed, cleaning up unit\n", __func__);
 		/* Taken now: xhci_deregister() clears the controller, pci_dev with it,
 		 * and the board would stay owned, refusing the next open. */
-		struct pci_dev *pci_dev = unit->xhci_ctrl->pci_dev;
+		struct xhci_ctrl *ctrl = unit->xhci_ctrl;
+		struct pci_dev *pci_dev = ctrl->pci_dev;
 		UnitTaskStop(unit);
 		xhci_direct_detach(unit); /* no direct call may land in a dying controller */
 		xhci_int_shutdown(unit);
-		xhci_deregister(unit->xhci_ctrl);
+		xhci_deregister(ctrl);
+		/* The reset handlers walk the units until close_device() takes this
+		 * one off the list: they must not find the controller once it is
+		 * freed.  A handler interrupts this task, so it sees the controller
+		 * whole or not at all. */
+		unit->xhci_ctrl = NULL;
 		unit_release_controller(unit, pci_dev);
-		FreeMem(unit->xhci_ctrl, sizeof(*unit->xhci_ctrl));
+		FreeMem(ctrl, sizeof(*ctrl));
 		DeletePool(unit->memoryPool);
 		unit->memoryPool = NULL;
 	}

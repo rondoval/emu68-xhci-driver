@@ -94,7 +94,7 @@ struct xhci_dma_span
  * further at 64 KB boundaries). */
 struct xhci_dma_extent
 {
-	dma_addr_t addr;
+	UBYTE *addr;
 	u32 length;
 };
 

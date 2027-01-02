@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * disabled.dts - no board: the CM4 with its controller disabled.
+ */
+/include/ "cm4-guest.dts"
+
+/ {
+	scb {   /* #address-cells = <2>, #size-cells = <2> */
+		xhci@7e9c0000 {
+			status = "disabled";
+		};
+	};
+};

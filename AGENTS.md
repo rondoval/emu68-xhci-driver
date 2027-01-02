@@ -12,26 +12,46 @@ cd ../..    # emu68-driver-stack root
 ./scripts/docker-build.sh --target emu68-xhci-driver-context
 ```
 
-- The prefix must already carry `emu68-common` and `emu68-pcie-library`; gic400
-  headers arrive transitively via `Emu68PCIe::pcie_headers`, and
-  `gic400.library` must be present at runtime.
+- The prefix must already carry `emu68-common`, `emu68-pcie-library` and
+  `emu68-interrupt-library`, and `emu68-gic400-library` for its headers. The interrupt of
+  a controller that is no PCI board goes through emu68-common's `intline.h`:
+  `interrupt.library` 2 where Emu68 carries it, `gic400.library` otherwise, opened when
+  the first such unit opens. A board on
+  PCIe needs neither, as `pcie.library` has its interrupt.
 - Debug backend: `EMU68_CONFIGURE_ARGS="-DEMU68_DEBUG_BACKEND=serial"` (`pistorm`
   default | `serial` | `off`), chosen stack-wide via `emu68-common`. `serial`
   links `debug.lib` and is not ROM-able.
 - Target `emu68-xhci-driver-context` → `xhci.device` → `DEVS/USBHardware/xhci.device`.
 - The driver is ROM-able: the link fails on any writable data section, so no
   mutable globals.
-- Always build after C changes; it must come back clean of warnings.
+- Always build after C changes; it must come back clean of warnings. Then `tests/run.sh host`: the
+  driver's own sources under vamos, a minute, no Amiga ([`tests/README.md`](tests/README.md)). A new
+  place that hands the controller an address gets a case in `tests/logic/dma.c`.
 
 ## Layout
 
 `xhci.device/src/` is the device/unit layer, `src/xhci/` the xHCI core,
-`include/` the headers.
+`include/` the headers. `tests/` is the host suite.
 
 ## Architecture
 
-- **Unit 0** is the onboard OTG port (Pi 4B / CM4); **unit 1+** are PCIe xHCI
-  controllers (VL805 etc.).
+- **The controllers on the board come first**: unit 0 is the OTG port on a Pi 4B / CM4,
+  units 0 and 1 are the RP1's two on a Pi 5. The PCIe xHCI controllers (VL805 etc.) follow.
+- **Addresses:** RAM is a pointer, what a controller uses is a `bus_addr_t` (emu68-common's
+  `types.h`), and what it reads from memory is a `__le64`: `xhci_bus_addr()` makes the bus address,
+  for a register, TRB or context, and `xhci_ram_ptr()` gives the pointer back.
+- **Which RAM a controller reaches, and at which offset,** `unit.c` finds out: for the BCM2711's own
+  from its device tree node (`dma_mem_find_window()`; the node by compatible and status), for one on
+  PCIe from `pcie.library` (`PRM_DMAOffset`, `PRM_DMAWindow`; an old library leaves all RAM at its own
+  address). `xhci_find_dma_ram()` drops the other blocks from `ctrl->dma_ctx`, by which `dmaPool` and
+  the bounce decision go: no other place has to know the window.
+- **The RP1's controllers** (`src/rp1.c`) are the tree's `snps,dwc3` nodes, in the order of their
+  registers. `interrupt.library` knows the RP1's lines. Emu68 26.0 has `gic400.library` alone: there
+  `/emu68/bcm2712-xhci` gives the GIC's interrupt of each controller, and `rp1_free_line()` takes
+  the RP1's line out of the mode in which every interrupt waits for an acknowledge, as nothing
+  acknowledges it. `src/dwc3.c` applies the
+  settings their nodes ask for, before the controller starts. `rp1.c`, `rp1.h`, `dwc3.c` and
+  `dwc3.h` are the same files in emu68-xhci-driver-legacy: change both.
 - The unit task polls at 100 ms (`UNIT_TASK_POLL_DELAY_MS`); command-ring
   operations time out at 5 s (`CMD_TIMEOUT_MS`). The ISR only signals the task —
   event-ring draining and command completion are task context.

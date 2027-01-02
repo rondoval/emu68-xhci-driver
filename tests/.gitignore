@@ -1,0 +1,5 @@
+# the suite's venv and its runs
+.venv/
+.pytest_cache/
+__pycache__/
+runs/

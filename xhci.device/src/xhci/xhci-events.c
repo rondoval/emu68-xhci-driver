@@ -164,7 +164,7 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
             if (ctrl->prof_sample)
                 ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
 #endif
-            PERF_T0_IF(event_t0, ctrl->prof_sample);
+            PERF_T0_IF(&ctrl->perf, event_t0, ctrl->prof_sample);
             dispatch_ep_event(udev, event);
             PERF_ADD_IF(&ctrl->perf, XP_XFER_EVENT, event_t0, ctrl->prof_sample);
 #ifdef PROFILE
@@ -195,8 +195,13 @@ BOOL xhci_process_event_trb(struct xhci_ctrl *ctrl)
         xhci_ring_consume_event(ctrl);
     }
 
-    if (activity)
-        xhci_ring_ack_events(ctrl);
+    /* Written after every pass, whether it found events or not.  The
+     * interrupt that started it set Event Handler Busy, the controller raises
+     * no other while that is set, and only this write clears it (xHCI 4.17.2,
+     * 5.5.2.3.3).  A pass can find nothing - an event the controller has just
+     * posted may not be visible yet - and EHB then stayed set until the next
+     * tick found events: up to 100 ms without interrupts. */
+    xhci_ring_ack_events(ctrl);
 
     return activity;
 }
@@ -355,7 +360,7 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
 
     const u32 flags = le32(event->trans_event.flags);
     const u8 ep_index = TRB_TO_EP_INDEX(flags);
-    const u64 trb_addr = le64(event->trans_event.buffer);
+    const bus_addr_t trb_addr = le64(event->trans_event.buffer);
     const u32 transfer_len = le32(event->trans_event.transfer_len);
     const xhci_comp_code comp = GET_COMP_CODE(transfer_len);
 
@@ -364,9 +369,12 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * any other.  Two things differ.  The endpoint's state is not this
      * handler's to change then.  And the "stopped" event of the Stop Endpoint
      * itself names a TD that is still queued: what becomes of that one is
-     * for the recovery to decide. */
+     * for the recovery to decide.  So is what an iso ring that ran empty
+     * left behind: the TRB such an event names (xHCI 4.10.3.1) can be the
+     * first of a TD the controller went on to serve. */
     const BOOL recovering = xhci_ep_get_state(ep_ctx) == USB_DEV_EP_STATE_RECOVERING;
-    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT))
+    if (recovering && (comp == COMP_STOP || comp == COMP_STOP_INVAL || comp == COMP_STOP_SHORT ||
+                       comp == COMP_UNDERRUN || comp == COMP_OVERRUN))
         return;
 
 #ifdef DEBUG_CONTEXT
@@ -414,7 +422,7 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
     BOOL refill = FALSE;
     do
     {
-        if (!xhci_ep_complete_by_trb(ep_ctx, (dma_addr_t)trb_addr,
+        if (!xhci_ep_complete_by_trb(ep_ctx, xhci_ram_ptr(udev->controller, trb_addr),
                                      EVENT_TRB_LEN(transfer_len),
                                      comp == COMP_SHORT_TX,
                                      &done, &deferred))
@@ -428,16 +436,19 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
             /* A halt that no transfer of ours accounts for.  Stream protocol
              * errors are reported that way, and so is a stall or a transaction
              * error while a stream pipe is being primed: their events name no
-             * TRB (xHCI 4.17.4).  With no transfer to retire and to tell the
-             * stack through, the endpoint is given up: everything on it is
-             * answered, and the next configuration builds it anew.  (The
-             * transfer type does not matter here: the endpoint context says
-             * whether it is halted.) */
+             * TRB (xHCI 4.17.4).  A stream endpoint is recovered from it.  Any
+             * other endpoint should never get here: it is given up, everything
+             * on it is answered, and the next configuration builds it anew.
+             * (The transfer type does not matter here: the endpoint context
+             * says whether it is halted.) */
             if (comp_halts_endpoint(comp, UHCD_EPTYPE_BULK) &&
                 xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_HALTED)
             {
                 Kprintf("EP %lu halted (completion code %lu) with no transfer named\n", (ULONG)ep_index, (ULONG)comp);
-                xhci_ep_set_failed(ep_ctx);
+                if (xhci_ep_streams_active(ep_ctx))
+                    xhci_ep_halted_unnamed(ep_ctx, translate_status(comp));
+                else
+                    xhci_ep_set_failed(ep_ctx);
             }
             return;
         }
@@ -475,15 +486,6 @@ static void ep_handle_receiving_generic(struct usb_device *udev, struct ep_conte
      * reset.  A controller that carries on instead needs none. */
     const BOOL halted = comp_halts_endpoint(comp, req->type) ||
                         (comp == COMP_TRB_ERR && xhci_read_hw_ep_state(udev, ep_index) == EP_STATE_ERROR);
-    if (halted && recovering)
-    {
-        /* A halt on top of a recovery that is under way is not sorted out -
-         * it would take a reset in the middle of a stop sequence.  The
-         * transfer keeps its error and the endpoint is given up. */
-        xhci_xfer_complete(udev, req, status, act_len);
-        xhci_ep_set_failed(ep_ctx);
-        return;
-    }
     if (halted)
     {
         /* answered by the recovery, once the endpoint is ready for the

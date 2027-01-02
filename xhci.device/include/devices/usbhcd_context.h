@@ -248,10 +248,15 @@ struct UhcdEndpointDesc         /* one endpoint of a configure op */
  * endpoint's submit token back into its ceo_Add[] entry (ed_Token - the block
  * is referenced, not copied, and must stay valid for the whole op). Dropping
  * an endpoint invalidates its token and retires its in-flight transfers.
- * A plain SET_CONFIGURATION populates only ceo_Add; a SET_INTERFACE populates
- * both add and drop. AFTER this op succeeds the stack issues the wire
- * SET_CONFIGURATION/SET_INTERFACE as a normal EP0 transfer, so the device
- * enters the new state. A hub is the exception: see NSCMD_USB_UPDATE_HUB. */
+ * A SET_CONFIGURATION sets UHCD_CEF_REPLACE and populates only ceo_Add: the
+ * HCD drops every endpoint the device has besides EP0, those of the
+ * configuration before included, so that ceo_Add becomes the device's whole
+ * endpoint set. A SET_INTERFACE leaves the flag clear and populates both add
+ * and drop. The flag field was padding before, always 0: an HCD that predates
+ * it drops only what ceo_DropAddresses names. AFTER this op succeeds the
+ * stack issues the wire SET_CONFIGURATION/SET_INTERFACE as a normal EP0
+ * transfer, so the device enters the new state. A hub is the exception: see
+ * NSCMD_USB_UPDATE_HUB. */
 struct UhcdConfigureEndpoints   /* NSCMD_USB_CONFIGURE_ENDPOINTS */
 {
     ULONG   ceo_DeviceHandle;
@@ -259,9 +264,13 @@ struct UhcdConfigureEndpoints   /* NSCMD_USB_CONFIGURE_ENDPOINTS */
     UWORD   ceo_NumAdd;
     struct UhcdEndpointDesc *ceo_Add;   /* endpoints to add */
     UWORD   ceo_NumDrop;
-    UWORD   ceo_Pad;
+    UWORD   ceo_Flags;          /* UHCD_CEF_* */
     UBYTE  *ceo_DropAddresses;  /* endpoint addresses to drop (SET_INTERFACE) */
 };
+
+/* ceo_Flags */
+#define UHCD_CEF_REPLACE 0x0001 /* SET_CONFIGURATION: drop every endpoint but
+                                   EP0, then add ceo_Add */
 
 struct UhcdDeconfigure          /* NSCMD_USB_DECONFIGURE (SET_CONFIGURATION 0) */
 {

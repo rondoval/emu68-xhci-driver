@@ -1248,8 +1248,9 @@ static void xhci_roothub_handle_port_get_status(struct xhci_root_hub_view *v, st
 	 * the resume — C_SUSPEND is only synthesized at PLS==U0.  SS ports retrain
 	 * to U0 in hardware and never sit in Resume, so this is inherently
 	 * USB2-only.  Runs on the unit task (same blocking budget as the software
-	 * resume dance in the CLEAR_FEATURE handler). */
-	if ((reg & PORT_PLS_MASK) == XDEV_RESUME)
+	 * resume dance in the CLEAR_FEATURE handler).  The link state says nothing
+	 * while the port is in reset (xHCI 4.19.1.1.4, 4.19.1.2.5). */
+	if (!(reg & PORT_RESET) && (reg & PORT_PLS_MASK) == XDEV_RESUME)
 	{
 		Kprintf("port %lu: completing device-initiated resume (Resume -> U0)\n", (ULONG)portNo);
 		xhci_sleep_unlocked(rh->udev->controller, 20);
@@ -1334,63 +1335,55 @@ static void xhci_roothub_handle_get_port_error_count(struct xhci_root_hub *rh, s
 	xhci_roothub_reply(req, tmpbuf, 2);
 }
 
-/* Warm-reset a SuperSpeed root port, with the VL805 workaround.  Shared by the
- * hot-reset upgrade (SetPortFeature PORT_RESET on an SS port) and the explicit
- * warm reset (SetPortFeature BH_PORT_RESET) so both get the same robust path. */
-static void xhci_roothub_warm_reset_port(struct xhci_ctrl *ctrl, struct xhci_hcor_port_regs *port, u8 portNo)
+/*
+ * rh_port_start_reset - start the reset of a port, and leave it to run
+ * @port:   the port's registers
+ * @portNo: 1-based port number, for the debug log
+ * @warm:   a warm reset, which trains a SuperSpeed link from the start; only
+ *          on a USB3 port
+ *
+ * A reset takes the 50 ms of a USB2 bus reset up to about half a second on a
+ * SuperSpeed link that does not come up.  The unit task does not wait for it:
+ * every transfer of every device on the controller ends through that task.  As
+ * on a real hub, the port's status shows the reset while it runs, and its end
+ * is a status change (C_PORT_RESET), whether it succeeded or not (xHCI
+ * 4.19.5); the hub class waits for that.
+ *
+ * A reset that already runs is the one asked for: no other is started.
+ */
+static void rh_port_start_reset(struct xhci_hcor_port_regs *port, u8 portNo, BOOL warm)
 {
 	(void)portNo; /* debug prints only */
 	u32 reg = mmio_read32(&port->or_portsc);
-	reg = xhci_port_state_to_neutral(reg);
+	if (reg & PORT_RESET)
+	{
+		KprintfT("port %lu is in reset already (portsc=%08lx)\n", (ULONG)portNo, (ULONG)reg);
+		return;
+	}
 
-	KprintfT("SS port %lu warm reset (PLS=%lu portsc=%08lx)\n",
-			 (ULONG)portNo, (ULONG)((reg & PORT_PLS_MASK) >> 5),
-			 (ULONG)mmio_read32(&port->or_portsc));
+	KprintfT("port %lu %s reset (PLS=%lu portsc=%08lx)\n", (ULONG)portNo, warm ? "warm" : "bus",
+			 (ULONG)((reg & PORT_PLS_MASK) >> 5), (ULONG)reg);
+	if (!warm)
+	{
+		mmio_write32(xhci_port_state_to_neutral(reg) | PORT_RESET, &port->or_portsc);
+		return;
+	}
 
 	/* Clear all pending change bits before the warm reset.
 	 * Stale change bits (especially PLC from a Compliance
 	 * transition) can cause the VL805 to botch the warm reset:
 	 * the link bounces through disconnect/reconnect and recovers
 	 * via normal link training instead, leaving WRC=0 and the
-	 * device in a state where ADDRESS_DEVICE times out. */
-	mmio_write32(reg | PORT_CSC | PORT_PEC | PORT_WRC |
+	 * device in a state where ADDRESS_DEVICE times out.
+	 * Any controller posts no event for the end of the reset
+	 * while one of them is still set (xHCI 4.19.2). */
+	mmio_write32(xhci_port_state_to_neutral(reg) | PORT_CSC | PORT_PEC | PORT_WRC |
 					 PORT_OCC | PORT_RC | PORT_PLC | PORT_CEC,
 				 &port->or_portsc);
 
 	/* Re-read and re-neutralize after clearing change bits */
 	reg = mmio_read32(&port->or_portsc);
-	reg = xhci_port_state_to_neutral(reg);
-
-	/* Initiate warm reset */
-	mmio_write32(reg | PORT_WR, &port->or_portsc);
-
-	/* Poll until the warm reset completes (PORT_RESET clears)
-	 * or we time out.  Linux's hub_port_wait_reset() does the
-	 * same at the hub-driver level. */
-	{
-		int attempts;
-		u32 temp;
-		for (attempts = 0; attempts < 100; attempts++)
-		{
-			xhci_sleep_unlocked(ctrl, 10);
-			temp = mmio_read32(&port->or_portsc);
-			if (!(temp & PORT_RESET))
-				break;
-		}
-
-		if (attempts >= 100)
-		{
-			Kprintf("SS port %lu warm reset timed out after 1s "
-					"(portsc=%08lx)\n",
-					(ULONG)portNo, (ULONG)temp);
-		}
-		else
-		{
-			KprintfT("SS port %lu warm reset completed in %ld0ms "
-					 "(portsc=%08lx)\n",
-					 (ULONG)portNo, (LONG)attempts, (ULONG)temp);
-		}
-	}
+	mmio_write32(xhci_port_state_to_neutral(reg) | PORT_WR, &port->or_portsc);
 }
 
 static void xhci_roothub_handle_port_set_feature(struct xhci_root_hub *rh, struct xhci_xfer *req)
@@ -1428,20 +1421,7 @@ static void xhci_roothub_handle_port_set_feature(struct xhci_root_hub *rh, struc
 		 * A warm reset forces full link retraining and is the reliable path;
 		 * it is a superset of a hot reset, so anything that worked after a hot
 		 * reset still works after a warm reset. */
-		if (rh->ports[portNo - 1].major_revision >= 3)
-		{
-			xhci_roothub_warm_reset_port(rh->udev->controller, port, portNo);
-		}
-		else
-		{
-			KprintfT("Set port %lu PORT_RESET\n", (ULONG)portNo);
-			reg |= PORT_RESET;
-			mmio_write32(reg, &port->or_portsc);
-		}
-
-		/* Allow the link partner to stabilise before
-		 * the stack tries ADDRESS_DEVICE. */
-		xhci_sleep_unlocked(rh->udev->controller, 50);
+		rh_port_start_reset(port, portNo, rh->ports[portNo - 1].major_revision >= 3);
 		break;
 	}
 	case USB_PORT_FEAT_POWER:
@@ -1459,9 +1439,7 @@ static void xhci_roothub_handle_port_set_feature(struct xhci_root_hub *rh, struc
 	// USB3 specific features
 	case USB_SS_PORT_FEAT_BH_RESET:
 		KprintfT("Set port %lu PORT_BH_RESET\n", (ULONG)portNo);
-		xhci_roothub_warm_reset_port(rh->udev->controller, port, portNo);
-		/* stabilise before the stack re-enumerates */
-		xhci_sleep_unlocked(rh->udev->controller, 50);
+		rh_port_start_reset(port, portNo, TRUE);
 		break;
 	case USB_SS_PORT_FEAT_U1_TIMEOUT:
 		xhci_roothub_set_usb3_port_timeout(rh, portNo, /*u2*/ FALSE, (u16)(wIndex >> 8));

@@ -42,6 +42,11 @@
 #define XHCI_RESET_DEADLINE_MS 7000
 /* Command ring timeout: 5 seconds */
 #define CMD_TIMEOUT_MS 5000
+/* A Stop Endpoint waits for the transaction in progress.  Behind a hub's
+ * transaction translator (TT) that has locked up, that transaction never ends:
+ * when the stop has been the executing command for this long, the translator
+ * is reset (xhci_udev_reset_tt).  A stop normally takes well below 1 ms. */
+#define STOP_EP_TT_RESET_MS 200
 /* After a Command Abort the xHC reports the ring stopped; a controller that
  * has not within this long is taken as stopped anyway, so the aborted command
  * and those queued behind it are not left unanswered (Linux waits 2 s too). */

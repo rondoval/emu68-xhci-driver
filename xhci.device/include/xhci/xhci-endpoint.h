@@ -16,11 +16,12 @@
  *
  * IDLE and RECEIVING: the controller may work on the rings (nothing queued /
  * TDs queued).  RECOVERING and PARKED: it does not - a command that stops,
- * resets or re-arms the endpoint is in flight, or the rings are stopped and
- * something holds the endpoint (EP_HOLD_*: its port is suspended, or after a
- * halt the device's endpoint or the hub's TT buffer is not cleared yet).  In
- * both, new transfers wait in the pending queue and the TDs on the rings stay
- * where they are.
+ * resets or re-arms the endpoint is in flight, or the rings are stopped or
+ * empty and something holds the endpoint (EP_HOLD_*: its port is suspended,
+ * after a halt the device's endpoint or the hub's TT buffer is not cleared
+ * yet, or a command that drops the endpoint is in flight).  In both, new
+ * transfers wait in the pending queue and the TDs on the rings stay where they
+ * are.
  */
 enum ep_state
 {
@@ -38,6 +39,7 @@ struct usb_device;
 struct ep_context;
 struct xhci_dma_span;
 struct xhci_ring;
+struct xhci_trb_list;
 
 /*
  * What the completion of an RT ISO TD produces.  The controller writes a
@@ -100,7 +102,7 @@ u16 xhci_ep_get_max_streams(struct ep_context *ep_ctx);
 BOOL xhci_ep_streams_active(struct ep_context *ep_ctx);
 u16 xhci_ep_streams_count(struct ep_context *ep_ctx);
 u8 xhci_ep_streams_max_pstreams(struct ep_context *ep_ctx);
-dma_addr_t xhci_ep_streams_array_dma(struct ep_context *ep_ctx);
+bus_addr_t xhci_ep_streams_array_bus_addr(struct ep_context *ep_ctx);
 s8 xhci_ep_streams_build(struct ep_context *ep_ctx, u16 num_streams, u8 max_pstreams_cap);
 void xhci_ep_streams_destroy(struct ep_context *ep_ctx, s8 reply_code);
 void xhci_ep_set_max_packet_size(struct ep_context *ep_ctx, u32 max_packet_size);
@@ -113,15 +115,13 @@ u8 xhci_ep_get_hw_type(struct ep_context *ep_ctx);
 
 void xhci_ep_set_failed(struct ep_context *ep_ctx);
 void xhci_ep_set_idle(struct ep_context *ep_ctx);
-/* Both variants: FALSE = the endpoint is FAILED and trb_addrs is already
- * freed — the caller must not touch the ring or the array, and still owns
- * the request's/span's disposal.  The TD lands on ep_ring's own list.
- * trb_count TRBs were emitted into an array allocated for trb_cap. */
+/* Both variants: FALSE = the endpoint is FAILED and trbs is already
+ * freed — the caller must not touch the ring or the list, and still owns
+ * the request's/span's disposal.  The TD lands on ep_ring's own list. */
 BOOL xhci_ep_set_receiving(struct ep_context *ep_ctx, struct xhci_ring *ep_ring,
-                           struct xhci_xfer *req, dma_addr_t *trb_addrs,
-                           u32 trb_count, u32 trb_cap);
+                           struct xhci_xfer *req, const struct xhci_trb_list *trbs);
 BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_span *span,
-                              const struct xhci_rt_td_desc *desc, dma_addr_t *trb_addrs, u32 trb_count);
+                              const struct xhci_rt_td_desc *desc, const struct xhci_trb_list *trbs);
 
 /*
  * Recovery.  Whatever takes TDs off a ring that the controller may be working
@@ -139,8 +139,15 @@ BOOL xhci_ep_set_receiving_rt(struct ep_context *ep_ctx, const struct xhci_dma_s
  * CLEAR_FEATURE(ENDPOINT_HALT) has completed (xhci_ep_clear_halt_follow), a
  * control or bulk endpoint behind a transaction translator nothing until the
  * hub has cleared its buffer (xhci_ep_tt_cleared) - or until 2 seconds have
- * passed without either. */
+ * passed without either.
+ * While a Stop Endpoint is in flight the halt is only noted; the recovery
+ * starts when the controller has refused that command. */
 void xhci_ep_halted(struct ep_context *ep_ctx, struct xhci_xfer *req);
+/* A stream endpoint halted, and the event does not say on which transfer.  It
+ * can be any of them, so all that are on the rings are answered with error,
+ * which has the stack clear the halt before its next transfer.  Until then
+ * the endpoint is held as after xhci_ep_halted(). */
+void xhci_ep_halted_unnamed(struct ep_context *ep_ctx, s8 error);
 /* A transfer event said USB Transaction Error: try the same transaction again
  * without anybody hearing of it, up to three times per transfer (bulk and
  * interrupt, not behind a TT).  The event's TD is left alone.  TRUE = the
@@ -159,8 +166,9 @@ void xhci_ep_abort_cookie(struct ep_context *ep_ctx, APTR cookie);
  * their NAK deadline, and let an endpoint run on that has waited too long for
  * a halt to be cleared. */
 void xhci_ep_check_timeouts(struct ep_context *ep_ctx);
-/* CMD_FLUSH: give up every TD on the rings (IOERR_ABORTED).  The pending
- * queue is the caller's: xhci_ep_flush(). */
+/* CMD_FLUSH, and a stopping RT ISO stream with a TD left: stop the endpoint
+ * and give up every TD on the rings (IOERR_ABORTED).  The pending queue is the
+ * caller's: xhci_ep_flush(). */
 void xhci_ep_request_stop(struct ep_context *ep_ctx);
 /* The device is being torn down: nothing new reaches the rings from here on;
  * what is on them is answered when the context goes. */
@@ -170,6 +178,11 @@ void xhci_ep_quiesce(struct ep_context *ep_ctx);
  * The TDs stay on the rings and run on after xhci_ep_resume(). */
 BOOL xhci_ep_request_suspend(struct ep_context *ep_ctx);
 void xhci_ep_resume(struct ep_context *ep_ctx);
+/* A Configure Endpoint that drops the endpoint: request_drop goes right before
+ * it on the command ring, drop_done once it is answered - unless it succeeded
+ * and the context is destroyed. */
+void xhci_ep_request_drop(struct ep_context *ep_ctx);
+void xhci_ep_drop_done(struct ep_context *ep_ctx, BOOL timed_out);
 /* A successful EP0 transfer: if it was a CLEAR_FEATURE(ENDPOINT_HALT), release
  * what a halted target endpoint kept, or make the xHC's data toggle for a
  * healthy one follow the device's.  TRUE = req was handed to a Configure
@@ -180,8 +193,8 @@ enum ep_state xhci_ep_get_state(struct ep_context *ep_ctx);
 u8 xhci_ep_get_ep_index(struct ep_context *ep_ctx);
 /* Any TD on any of the endpoint's rings? */
 BOOL xhci_ep_tds_in_flight(struct ep_context *ep_ctx);
-/* First TRB of the oldest TD on ring (0: none), for the room check. */
-dma_addr_t xhci_ep_ring_oldest_trb(struct xhci_ring *ring);
+/* First TRB of the oldest TD on ring (NULL: none), for the room check. */
+union xhci_trb *xhci_ep_ring_oldest_trb(struct xhci_ring *ring);
 struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx);
 
 /* Transfer-time ring selection.  No streams: the default ring regardless of
@@ -191,7 +204,7 @@ struct xhci_ring *xhci_ep_get_ring(struct ep_context *ep_ctx);
  * (an LSA endpoint has no default ring). */
 struct xhci_ring *xhci_ep_get_ring_for_stream(struct ep_context *ep_ctx, u16 stream_id);
 
-BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, dma_addr_t trb_addr,
+BOOL xhci_ep_complete_by_trb(struct ep_context *ep_ctx, const union xhci_trb *trb,
                              u32 residue, BOOL short_packet,
                              struct xhci_td_completion *out, BOOL *deferred);
 
@@ -222,7 +235,8 @@ void xhci_ep_schedule_rt_iso(struct ep_context *ep_ctx);
  * oldest TD if the controller sent it without an event, one a call (see
  * xhci_td_take_sent_rt()).  FALSE when there is none left to take. */
 BOOL xhci_ep_rt_iso_take_sent(struct ep_context *ep_ctx, struct xhci_td_completion *out);
-/* A ring underrun / overrun event arrived for a stream that is being stopped. */
+/* A ring underrun / overrun event arrived for a stream that is being stopped:
+ * the stop ends, or the endpoint is stopped first when a TD is left. */
 void xhci_ep_rt_iso_ring_empty(struct ep_context *ep_ctx);
 
 /* Free a staging IN buffer back to the endpoint's per-endpoint slab. */

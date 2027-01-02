@@ -148,7 +148,7 @@ u32 xhci_get_hardware_address(struct usb_device *udev)
     return le32(slot_ctx->dev_state) & DEV_ADDR_MASK;
 }
 
-u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
+bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ep_ctx *ep_ctx = xhci_get_ep_ctx(udev->controller, udev->out_ctx, ep_index);
@@ -312,7 +312,7 @@ static void xhci_wire_ep_ctx(struct usb_device *udev, u8 ep_index, struct ep_con
     epc->ep_info = le32(ep_info);
     epc->ep_info2 = le32(EP_TYPE(ep_type) | MAX_PACKET((u32)max_packet_size) |
                          MAX_BURST(max_burst) | ERROR_COUNT(err_count));
-    epc->deq = le64(xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = le64(xhci_ring_get_new_dequeue_ptr(ctrl, xhci_ep_get_ring(ep_ctx)));
     epc->tx_info = le32(tx_info);
 }
 
@@ -419,8 +419,9 @@ static void ctx_pack_tt_info(struct usb_device *udev, struct xhci_slot_ctx *slot
 }
 
 /* EP0 is a control endpoint (burst 0, CErr 3, Average TRB Length 8 per xHCI
- * 6.2.3) at the per-speed default max packet size. */
-static void ctx_wire_ep0(struct usb_device *udev)
+ * 6.2.3) at the per-speed default max packet size.  FALSE when there is no
+ * memory for its software context. */
+static BOOL ctx_wire_ep0(struct usb_device *udev)
 {
     u16 max_packet_size = xhci_ep0_default_mps(udev->speed);
     if (max_packet_size == 0)
@@ -431,19 +432,20 @@ static void ctx_wire_ep0(struct usb_device *udev)
     if (!ep_ctx)
     {
         Kprintf("Failed to create EP0 context\n");
-        return;
+        return FALSE;
     }
     xhci_wire_ep_ctx(udev, 0, ep_ctx, CTRL_EP, max_packet_size, /*max_burst*/ 0,
                      /*err_count*/ 3, /*ep_info*/ 0, EP_AVG_TRB_LENGTH(8));
+    return TRUE;
 }
 
 /**
  * Setup an xHCI virtual device for a Set Address command
  *
  * @param udev pointer to the Device Data Structure
- * Return: returns negative value on failure else 0 on success
+ * Return: FALSE when there is no memory for the control endpoint; Address Device must not be sent then
  */
-void xhci_setup_addressable_virt_dev(struct usb_device *udev)
+BOOL xhci_setup_addressable_virt_dev(struct usb_device *udev)
 {
     struct ExecBase *SysBase = udev->sysBase;
     struct xhci_ctrl *ctrl = udev->controller;
@@ -463,9 +465,10 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctx_pack_slot_speed_route(udev, slot_ctx);
     ctx_pack_tt_info(udev, slot_ctx);
 
-    /* Step 4 - the EP0 ring is already allocated; step 5 wires its context.
+    /* Steps 4 and 5 - allocate the EP0 ring and wire its context.
      * Steps 7 and 8 were done in xhci_alloc_virt_device(). */
-    ctx_wire_ep0(udev);
+    if (!ctx_wire_ep0(udev))
+        return FALSE;
 
     cache_pre_dma(ep0_ctx, sizeof(struct xhci_ep_ctx), DMA_ReadFromRAM);
     cache_pre_dma(slot_ctx, sizeof(struct xhci_slot_ctx), DMA_ReadFromRAM);
@@ -478,6 +481,7 @@ void xhci_setup_addressable_virt_dev(struct usb_device *udev)
     ctrl_ctx->drop_flags = 0;
 
     cache_pre_dma(ctrl_ctx, sizeof(struct xhci_input_control_ctx), DMA_ReadFromRAM);
+    return TRUE;
 }
 
 static void xhci_update_hub_tt(struct usb_device *udev, struct xhci_container_ctx *in_ctx)
@@ -913,17 +917,61 @@ void xhci_update_mel_in_input_ctx(struct usb_device *udev)
  * list — there is no descriptor model.  The issued command's completion
  * (handle_config_ep) replies the op request via the REQ_CTX_OP path. */
 
+/**
+ * xhci_live_ep_flags() - The drop flags of every endpoint the device has, EP0 aside.
+ * @udev: the device
+ *
+ * The live contexts are the endpoints the controller has enabled: software
+ * endpoint state follows the controller's (ctx_done_configure()).
+ *
+ * Return: the flag of each live endpoint context, at bit DCI.
+ */
+static u32 xhci_live_ep_flags(struct usb_device *udev)
+{
+    u32 flags = 0;
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+    {
+        if (xhci_ep_get_context_for_index(udev, ep_index))
+            flags |= BIT(ep_index + 1);
+    }
+    return flags;
+}
+
+/**
+ * xhci_configure_dropping() - Send the Configure Endpoint built in udev->in_ctx.
+ * @udev: the device
+ * @req: the op the command's completion answers
+ *
+ * Every endpoint the command drops is stopped first, by commands queued
+ * directly ahead of it (xhci_ep_request_drop()).
+ */
+static void xhci_configure_dropping(struct usb_device *udev, struct xhci_xfer *req)
+{
+    const u32 drop_flags = le32(xhci_get_input_control_ctx(udev->in_ctx)->drop_flags);
+
+    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
+    {
+        struct ep_context *ep_ctx = xhci_ep_get_context_for_index(udev, ep_index);
+        if (ep_ctx && (drop_flags & BIT(ep_index + 1)))
+            xhci_ep_request_drop(ep_ctx);
+    }
+
+    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+}
+
 s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
                                       const struct UhcdEndpointDesc *add, u16 num_add,
                                       const u8 *drop_addresses, u16 num_drop,
-                                      struct xhci_xfer *req)
+                                      BOOL replace, struct xhci_xfer *req)
 {
     struct xhci_ctrl *ctrl = udev->controller;
 
     xhci_refresh_input_from_output(udev, udev->in_ctx, 0);
 
     u32 add_flags = SLOT_FLAG;
-    u32 drop_flags = 0;
+    /* a SET_CONFIGURATION (UHCD_CEF_REPLACE) keeps no endpoint it does not
+     * add: every one is dropped, and one that is added again is replaced */
+    u32 drop_flags = replace ? xhci_live_ep_flags(udev) : 0;
 
     for (u16 i = 0; i < num_add; ++i)
     {
@@ -936,7 +984,13 @@ s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
             return err;
         }
 
-        add_flags |= BIT(xhci_ep_index(ed) + 1);
+        const u8 ep_index = xhci_ep_index(ed);
+        add_flags |= BIT(ep_index + 1);
+        /* adding an endpoint the controller has enabled, without dropping it,
+         * is undefined (xHCI 4.6.6): one the stack does not name as dropped
+         * is replaced as well */
+        if (xhci_ep_get_context_for_index(udev, ep_index))
+            drop_flags |= BIT(ep_index + 1);
     }
 
     for (u16 i = 0; i < num_drop; ++i)
@@ -975,7 +1029,7 @@ s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
     KprintfT("configure_endpoints_from_list: slot=%lu add=0x%lx drop=0x%lx last=%lu\n",
              (ULONG)udev->slot_id, (ULONG)add_flags, (ULONG)drop_flags, (ULONG)last_ep_index);
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
     return UHIOERR_NO_ERROR;
 }
 
@@ -987,25 +1041,19 @@ void xhci_deconfigure(struct usb_device *udev, struct xhci_xfer *req)
 
     xhci_refresh_input_from_output(udev, udev->in_ctx, 0);
 
-    u32 drop_flags = 0;
-    for (u8 ep_index = 1; ep_index < USB_MAX_ENDPOINT_CONTEXTS; ++ep_index)
-    {
-        if (xhci_ep_get_context_for_index(udev, ep_index))
-            drop_flags |= BIT(ep_index + 1);
-    }
-
     struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
     ctrl_ctx->add_flags = le32(SLOT_FLAG);
-    ctrl_ctx->drop_flags = le32(drop_flags);
+    ctrl_ctx->drop_flags = le32(xhci_live_ep_flags(udev));
 
     xhci_update_slot_last_ctx(ctrl, udev, 0); /* only EP0 remains */
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
 }
 
 /* Shared prologue of the two stream-mode switches: refresh the input context
- * from hardware, target one endpoint with an add flag, and return its input
- * endpoint context for patching. */
+ * from hardware, target one endpoint, and return its input endpoint context
+ * for patching.  The endpoint is enabled, so it is dropped and added: adding
+ * alone is undefined then (xHCI 4.6.6). */
 static struct xhci_ep_ctx *xhci_streams_input_ctx(struct usb_device *udev, u8 ep_index)
 {
     struct xhci_ctrl *ctrl = udev->controller;
@@ -1014,7 +1062,7 @@ static struct xhci_ep_ctx *xhci_streams_input_ctx(struct usb_device *udev, u8 ep
 
     struct xhci_input_control_ctx *ctrl_ctx = xhci_get_input_control_ctx(udev->in_ctx);
     ctrl_ctx->add_flags = le32(SLOT_FLAG | BIT(ep_index + 1));
-    ctrl_ctx->drop_flags = 0;
+    ctrl_ctx->drop_flags = le32(BIT(ep_index + 1));
 
     return xhci_get_ep_ctx(ctrl, udev->in_ctx, ep_index);
 }
@@ -1034,10 +1082,10 @@ void xhci_configure_ep_stream_mode(struct usb_device *udev, u8 ep_index, BOOL en
     if (enable)
         info |= EP_MAXPSTREAMS(xhci_ep_streams_max_pstreams(ep_ctx)) | EP_HAS_LSA;
     epc->ep_info = le32(info);
-    epc->deq = enable ? le64((u64)xhci_ep_streams_array_dma(ep_ctx))
-                      : le64((u64)xhci_ring_get_new_dequeue_ptr(xhci_ep_get_ring(ep_ctx)));
+    epc->deq = le64(enable ? xhci_ep_streams_array_bus_addr(ep_ctx)
+                           : xhci_ring_get_new_dequeue_ptr(udev->controller, xhci_ep_get_ring(ep_ctx)));
 
-    xhci_configure_endpoints(udev, udev->in_ctx, FALSE, req);
+    xhci_configure_dropping(udev, req);
 }
 
 /* Build, in the device's private toggle_in_ctx, the input context of a
@@ -1057,7 +1105,8 @@ void xhci_build_ep_toggle_reset_ctx(struct usb_device *udev, u8 ep_index)
     ctrl_ctx->drop_flags = le32(BIT(ep_index + 1));
 
     struct xhci_ring *ring = xhci_ep_get_ring(xhci_ep_get_context_for_index(udev, ep_index));
-    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq = le64((u64)xhci_ring_get_new_dequeue_ptr(ring));
+    xhci_get_ep_ctx(udev->controller, in_ctx, ep_index)->deq =
+        le64(xhci_ring_get_new_dequeue_ptr(udev->controller, ring));
 }
 
 /* Apply hub facts (NSCMD_USB_UPDATE_HUB) that arrive after the slot's first
@@ -1262,7 +1311,7 @@ void xhci_dump_ep_ctx(const char *tag, struct usb_device *udev, u8 ep_index)
 
     u32 ep_info = le32(ep_ctx->ep_info);
     u32 ep_info2 = le32(ep_ctx->ep_info2);
-    u64 deq = le64(ep_ctx->deq);
+    bus_addr_t deq = le64(ep_ctx->deq);
     u32 tx_info = le32(ep_ctx->tx_info);
 
     u32 state = ep_info & EP_STATE_MASK;

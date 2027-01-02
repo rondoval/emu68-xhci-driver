@@ -13,14 +13,16 @@
 #include <exec/interrupts.h>
 
 #include <reset_guard.h>
+#include <devtree.h>
 #include <hw_claim.h>
+#include <intline.h>
 
 #include <types.h>
 #include <exec/io.h>
 
 #define LIB_MIN_VERSION 39 /* we use memory pools */
 
-/* Below bcmpcie.library (-41), which we OpenLibrary() from our resident init, and
+/* Below pcie.library (-41), which we OpenLibrary() from our resident init, and
  * above the Neptune ROM set (-45 and below) that psdAddHardware()es us.  Negative
  * because the Emu68 module window - devicetree.resource and friends, which live in
  * Emu68's own Z3 board ROM - only opens at `romboot` (-40); see pcie_private.h.
@@ -36,6 +38,14 @@
 
 struct XHCIDevice;
 
+/* Where a unit's controller is */
+enum xhci_controller
+{
+	XHCI_BCM2711, /* on board: the OTG port of a Pi 4 or CM4 */
+	XHCI_RP1,     /* on board: one of the two in the RP1, a Pi 5's I/O chip */
+	XHCI_PCI,     /* on PCI(e): a Pi 4's VL805, a USB card */
+};
+
 struct XHCIUnit
 {
 	struct Unit unit;
@@ -45,6 +55,7 @@ struct XHCIUnit
 
 	/* config */
 	LONG unitNumber;
+	enum xhci_controller controller;
 
 	/* state */
 	struct Task *task;
@@ -55,12 +66,12 @@ struct XHCIUnit
 	UWORD reset_ticks;      /* unit-task ticks since the warning was seen */
 	UWORD reset_idle_ticks; /* consecutive ticks with no bulk activity */
 	u32 reset_activity;     /* xhci_ctrl->bulk_activity at the previous tick */
-	/* Unit 0's hold on the onboard controller against other drivers for it
+	/* An onboard unit's hold on its controller against other drivers for it
 	 * (a PCI controller's is its board's PRM_BoardOwner) */
 	struct hw_claim onboard_claim;
 
 	struct Interrupt irq_isr;
-	u32 irq_line;
+	struct int_line irq_line; /* XHCI_BCM2711, XHCI_RP1: the controller's line at the device's interrupt library (intline.h) */
 	BYTE irq_signal;
 	BOOL msi_enabled; /* MSI or MSI-X: the runtime gate is the vector mask, not IMAN.IE */
 	char vendor_str[5];
@@ -73,7 +84,7 @@ struct XHCIDevice
 	ULONG segList;
 	struct ExecBase *sysBase; /* cached: $4 is an Amiga-bus read on PiStorm */
 	struct Library *utilityBase;
-	struct Library *gic400Base;
+	struct int_service interrupts; /* intline.h: interrupt.library, or gic400.library where there is none. Not open until the first unit of a controller that is no PCI board opens */
 	struct Library *pcieBase;    /* NULL until first PCIe unit opens */
 	struct reset_guard resetGuard; /* pre-reset DMA quiesce hooks */
 	struct SignalSemaphore openLock; /* held through each open and close, whose waits break Exec's Forbid(); expunge only tries it */
@@ -97,8 +108,12 @@ void xhci_device_reset_unit_done(struct XHCIDevice *base);
 void beginIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 LONG abortIO(struct IORequest *io asm("a1"), struct XHCIDevice *base asm("a6"));
 
-/* Lazy-open bcmpcie.library (v2+) on first PCIe unit access */
+/* Lazy-open pcie.library (v3+) on first PCIe unit access */
 s32 xhci_open_pcie_library(struct XHCIDevice *base);
+
+/* Lazy-open the library that serves interrupts (intline.h) on first access to a unit of a
+ * controller that is no PCI board: a board's interrupt is pcie.library's */
+s32 xhci_open_interrupts(struct XHCIDevice *base);
 
 /* Unit interface */
 s32 UnitTaskStart(struct XHCIUnit *unit);
@@ -106,6 +121,7 @@ void UnitTaskStop(struct XHCIUnit *unit);
 
 s32 UnitOpen(struct XHCIUnit *unit, LONG unitNumber);
 s32 UnitClose(struct XHCIUnit *unit);
+void UnitResetPci(struct XHCIUnit *unit);
 
 void ProcessCommand(struct IORequest *io);
 

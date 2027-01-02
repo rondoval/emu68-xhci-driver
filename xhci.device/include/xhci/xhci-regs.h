@@ -545,11 +545,16 @@ static inline void xhci_writeq(__le64 volatile *regs, const u64 val)
 /* USB Legacy Support Capability - section 7.1.1 */
 #define XHCI_HC_BIOS_OWNED BIT(16)
 #define XHCI_HC_OS_OWNED BIT(24)
+/* The byte of the register with the OS semaphore, and the semaphore in it */
+#define XHCI_HC_OS_OWNED_BYTE 3
+#define XHCI_HC_OS_OWNED_BIT BIT(0)
 /* USB Legacy Support Control and Status Register  - section 7.1.2 */
 /* Add this offset, plus the value of xECP in HCCPARAMS to the base address */
 #define XHCI_LEGACY_CONTROL_OFFSET (0x04)
-/* bits 1:2, 5:12, and 17:19 need to be preserved; bits 21:28 should be zero */
-#define XHCI_LEGACY_DISABLE_SMI ((0x3 << 1) + (0xff << 5) + (0x7 << 17))
+/* bits 1:3, 5:12, and 17:19 need to be preserved; bits 21:28 should be zero */
+#define XHCI_LEGACY_DISABLE_SMI ((0x7 << 1) + (0xff << 5) + (0x7 << 17))
+/* the events that raised an SMI, bits 29:31; a 1 clears */
+#define XHCI_LEGACY_SMI_EVENTS (0x7UL << 29)
 
 /* Supported Protocol Capability - section 7.2 */
 struct xhci_protocol_caps

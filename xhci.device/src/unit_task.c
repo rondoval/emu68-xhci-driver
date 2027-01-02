@@ -138,7 +138,7 @@ static void UnitTask(struct XHCIUnit *unit, struct Task *parent)
             }
 #endif
             lock_prof_obtain(&ctrl->lockProf, &ctrl->xfer_lock);
-            PERF_T0(drain_t0);
+            PERF_T0(&ctrl->perf, drain_t0);
             xhci_process_event_trb(ctrl);
             PERF_ADD(&ctrl->perf, XP_EVT_DRAIN, drain_t0);
             lock_prof_release(&ctrl->lockProf, &ctrl->xfer_lock);

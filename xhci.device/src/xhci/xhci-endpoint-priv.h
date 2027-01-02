@@ -49,7 +49,7 @@ struct ep_context
      * state, served by ep_service(). */
     struct MinList abort_reqs; /* struct xhci_xfer_node: these requests' TDs */
     BOOL want_timeouts;   /* the TDs past their NAK deadline */
-    BOOL want_flush;      /* every TD */
+    s8 flush_error;       /* every TD, answered with this error; 0 = no flush wished */
 
     /* The transfer a halt happened on, from the halt until the host side is
      * recovered - then it is answered.  Its TD is off the ring already. */
@@ -87,6 +87,7 @@ struct ep_context
 #define EP_HOLD_SUSPEND 0x01 /* the port is in U3, or on its way there */
 #define EP_HOLD_HALT    0x02 /* a halt's device side waits for CLEAR_FEATURE(ENDPOINT_HALT) */
 #define EP_HOLD_TT      0x04 /* a halt's hub side waits for CLEAR_TT_BUFFER */
+#define EP_HOLD_DROP    0x08 /* a Configure Endpoint that drops it, or drops and adds it, is in flight */
 #define EP_HOLD_WAITS   (EP_HOLD_HALT | EP_HOLD_TT)
 #define EP_HOLD_WAIT_MS 2000U /* the library's own clear-halt gives up after 1000 */
 #define EP_SOFT_RETRIES 3     /* per transfer, each good for another CErr tries on the wire */
@@ -161,6 +162,9 @@ void xhci_ep_schedule_next(struct ep_context *ep_ctx);
  * and the IN staging slab destruction. */
 void xhci_ep_rt_iso_fire_release(struct ep_context *ep_ctx);
 void xhci_ep_destroy_rt_staging_slab(struct ep_context *ep_ctx);
+/* A stream with nothing left in flight has stopped: its STOP is answered
+ * (xhci-ep-rtiso.c). */
+void xhci_ep_rt_iso_stopped(struct ep_context *ep_ctx);
 
 /* The default ring's TD list (RT-ISO and single-ring paths; RT-ISO endpoints
  * never have streams). */

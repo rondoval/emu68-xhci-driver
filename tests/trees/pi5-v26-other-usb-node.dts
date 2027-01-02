@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * pi5-v26-other-usb-node.dts - no board: the Pi 5 with Emu68 26.0, whose node with the GIC's interrupts of the USB
+ * controllers has the second controller alone.
+ */
+/include/ "pi5-v26.dts"
+
+/ {
+	emu68 { /* #address-cells = <1>, #size-cells = <1> */
+		bcm2712-xhci {
+			reg = <0xf3300000 0x10000>;
+			gic-irqs = <196>;
+		};
+	};
+};

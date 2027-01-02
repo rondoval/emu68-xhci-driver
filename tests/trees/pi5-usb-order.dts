@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * pi5-usb-order.dts - no board: the Pi 5 with "guest-ranges", with its two USB controllers in the other order. dtc
+ * leaves a node that is named again where it was, so the one that has to come last gets another name.
+ */
+/include/ "pi5-guest.dts"
+
+/ {
+	axi {
+		pcie@1000120000 {       /* #address-cells = <3>, #size-cells = <2> */
+			rp1 {   /* #address-cells = <2>, #size-cells = <2> */
+				/delete-node/ usb@300000;
+				dwc3@300000 {
+					compatible = "snps,dwc3";
+					reg = <0xc0 0x40300000  0x0 0x100000>;
+					interrupts = <36 1>;            /* line 36, a rising edge */
+				};
+			};
+		};
+	};
+};

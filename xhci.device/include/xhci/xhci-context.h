@@ -233,9 +233,9 @@ u32 xhci_get_hardware_address(struct usb_device *udev);
 u32 xhci_read_hw_ep_state(struct usb_device *udev, u8 ep_index);
 u32 xhci_read_hw_ep_type(struct usb_device *udev, u8 ep_index);
 u32 xhci_read_hw_ep_interval(struct usb_device *udev, u8 ep_index);
-u64 xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
+bus_addr_t xhci_get_endpoint_deq_ptr(struct usb_device *udev, u8 ep_index);
 
-void xhci_setup_addressable_virt_dev(struct usb_device *udev);
+BOOL xhci_setup_addressable_virt_dev(struct usb_device *udev);
 
 /* Walk the device tree to the root-hub port this device hangs off. */
 u32 xhci_find_root_port(struct usb_device *udev);
@@ -257,12 +257,13 @@ void xhci_evaluate_mel(struct usb_device *udev, struct xhci_xfer *req);
 BOOL xhci_update_maxpacket(struct usb_device *udev, u16 max_packet_size, struct xhci_xfer *req);
 
 /* Context-ABI (NSCMD_USB_*) entry points — input contexts built from the
- * stack-supplied endpoint list, no descriptor model involved. */
+ * stack-supplied endpoint list, no descriptor model involved.  With replace
+ * (UHCD_CEF_REPLACE) every endpoint the device has is dropped as well. */
 struct UhcdEndpointDesc;
 s8 xhci_configure_endpoints_from_list(struct usb_device *udev,
                                       const struct UhcdEndpointDesc *add, u16 num_add,
                                       const u8 *drop_addresses, u16 num_drop,
-                                      struct xhci_xfer *req);
+                                      BOOL replace, struct xhci_xfer *req);
 void xhci_deconfigure(struct usb_device *udev, struct xhci_xfer *req);
 void xhci_apply_hub_update(struct usb_device *udev, struct xhci_xfer *req);
 

@@ -6,7 +6,7 @@
 > and versioned via git tags.
 
 **xhci.device** is an AmigaOS USB 2.0 / USB 3.0 host controller driver for the xHCI
-controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
+controllers of the Raspberry Pi 4B, CM4 and Pi 5, for use with PiStorm32-lite and
 [Emu68](https://github.com/michalsc/Emu68). The xHCI code is derived from
 [Das U-Boot](https://source.denx.de/u-boot/u-boot).
 
@@ -24,7 +24,7 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
 > faster choice.
 
 > **Upgrading from an older release?** See the *Upgrade notes* at the top of
-> [RELEASE-NOTES.md](RELEASE-NOTES.md) — unit renumbering and the `bcmpcie.library`
+> [RELEASE-NOTES.md](RELEASE-NOTES.md) — unit renumbering and the `pcie.library`
 > requirement.
 
 ## What you get
@@ -37,8 +37,9 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
   transfer ring, so a modern USB 3.0 drive is not held to one command at a time.
 - **All four transfer types** — control, bulk, interrupt and real-time isochronous, in
   both directions, at low, full, high and SuperSpeed.
-- **Both of the Pi's USB paths** — the onboard OTG port and the PCIe VL805 (the four
-  USB-A ports on a Pi 4B), each as its own unit, each with its own driver task.
+- **All of the Pi's USB-A ports** — on a Pi 4B the four behind the PCIe VL805, and the
+  onboard OTG port; on a Pi 5 the four of its two built-in controllers. Each controller is
+  its own unit with its own driver task.
 - **Hub chains** — external USB 2.0 hubs including multi-TT, and USB 3.0 SuperSpeed hubs.
 - **Working devices** — keyboards, mice and other HID, thumb drives and other mass
   storage, and USB audio cards.
@@ -53,22 +54,26 @@ controllers on the Raspberry Pi 4B and CM4, for use with PiStorm32-lite and
 - AmigaOS 3.1 or later (Kickstart V39 minimum).
 - **Neptune 6.x** (6.0–6.2 released as "Poseidon for AmigaOS") — see the note above;
   Poseidon itself (4.x, 5.x) will not work.
-- [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B or CM4.
-- Emu68 1.1 alpha.1 or later — needed to map the PCIe BAR window into the lower 4 GB.
-- `gic400.library` — [emu68-gic400-library](https://github.com/rondoval/emu68-gic400-library).
-- `bcmpcie.library` — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
-  **required for unit 1+ (the VL805 and any other PCIe controller)**.
-- `otg_mode=1` in `config.txt` if you want to use the OTG port.
+- [PiStorm32-lite](https://github.com/PiStorm/pistorm32-lite) with a Raspberry Pi 4B, CM4 or Pi 5.
+- Emu68 26.0 or later. The library that serves interrupts (`interrupt.library` or `gic400.library`)
+  is part of it.
+- `pcie.library` 3.0 with the Pi's host-bridge module — [emu68-pcie-library](https://github.com/rondoval/emu68-pcie-library) —
+  **required for the units on PCIe (the VL805 and any USB card)**. The USB ports of a Pi 5 do
+  not need it.
+- `otg_mode=1` in `config.txt` if you want to use the OTG port of a Pi 4B or CM4.
 
 ## Unit numbering
 
-| Unit | Port |
-|---|---|
-| 0 | Onboard OTG port (Pi 4B and CM4) |
-| 1+ | PCIe xHCI controllers, indexed from 1 |
+| Board | Unit | Ports |
+|---|---|---|
+| Pi 4B | 0 | the OTG port (the USB-C connector) |
+| | 1 | the four USB-A ports (the VL805) |
+| CM4 | 0 | the OTG port |
+| | 1+ | USB cards on PCIe, if there are any |
+| Pi 5 | 0 and 1 | the four USB-A ports: each unit has one USB 3.0 and one USB 2.0 port |
+| | 2+ | USB cards on the external PCIe connector, if there are any (untested) |
 
-On a stock Pi 4B, unit 0 is the OTG port and unit 1 is the VL805 with the four USB-A
-ports. On a CM4, unit 1 exists only if you have attached a PCIe xHCI card.
+Add both units on a Pi 5, or half of its ports stay dead.
 
 ## Known limitations
 
@@ -85,7 +90,8 @@ ports. On a CM4, unit 1 exists only if you have attached a PCIe xHCI card.
 
 `xhci.device/src/` is the AmigaOS device and unit layer — device entry points, unit
 lifecycle and hardware bring-up, the per-unit task and its watchdog, and the interrupt
-service routine. `xhci.device/src/xhci/` is the xHCI core: controller init, ring
+service routine, the Pi 5's controllers (`rp1.c`) and the settings of their USB cores (`dwc3.c`),
+both from the device tree. `xhci.device/src/xhci/` is the xHCI core: controller init, ring
 mechanics and TD submission, device/slot/endpoint contexts, the context-ABI ingress and
 direct transfer path, event and command processing, root-hub emulation, link power
 management and the endpoint state machine. Headers live in `xhci.device/include/`.
@@ -94,7 +100,7 @@ management and the endpoint state machine. Headers live in `xhci.device/include/
 
 Built through the **emu68-driver-stack** superproject, which supplies the Bebbo
 cross-toolchain and the companion CMake packages (`emu68-common`, `emu68-pcie-library`,
-`emu68-gic400-library`). From a superproject checkout:
+`emu68-gic400-library`, `emu68-interrupt-library`). From a superproject checkout:
 
 ```sh
 ./scripts/docker-build.sh --target emu68-xhci-driver-context   # no local toolchain needed

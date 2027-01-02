@@ -39,6 +39,9 @@ struct xhci_ring
 	struct xhci_segment *enq_seg;
 	union xhci_trb *dequeue;
 	struct xhci_segment *deq_seg;
+	/* Event ring only: the ERST entry of deq_seg, ERDP's DESI field.  The
+	 * segments are the ERST's entries, in order. */
+	u8 deq_erst_index;
 	/*
 	 * Write the cycle state into the TRB cycle field to give ownership of
 	 * the TRB to the host controller (if we are the producer), or to check
@@ -171,31 +174,31 @@ static inline void inc_enq(struct xhci_ring *ring, BOOL more_trbs_coming)
  * @param trb_fields	pointer to trb field array containing TRB contents
  * Return: pointer to the enqueued trb
  */
-static inline dma_addr_t xhci_ring_enqueue_trb_flags(struct xhci_ring *ring,
-													 BOOL more_trbs_coming,
-													 u32 field0, u32 field1, u32 field2, u32 field3,
-													 ULONG cache_flags)
+static inline union xhci_trb *xhci_ring_enqueue_trb_flags(struct xhci_ring *ring,
+														  BOOL more_trbs_coming,
+														  u32 field0, u32 field1, u32 field2, u32 field3,
+														  ULONG cache_flags)
 {
 	struct ExecBase *SysBase = ring->sysBase;
-	struct xhci_generic_trb *trb = &ring->enqueue->generic;
+	union xhci_trb *trb = ring->enqueue;
 
-	trb->field[0] = le32(field0);
-	trb->field[1] = le32(field1);
-	trb->field[2] = le32(field2);
-	trb->field[3] = le32(field3);
+	trb->generic.field[0] = le32(field0);
+	trb->generic.field[1] = le32(field1);
+	trb->generic.field[2] = le32(field2);
+	trb->generic.field[3] = le32(field3);
 
-	cache_pre_dma(trb, sizeof(struct xhci_generic_trb), cache_flags);
+	cache_pre_dma(trb, sizeof(*trb), cache_flags);
 
 	inc_enq(ring, more_trbs_coming);
 
-	return (dma_addr_t)trb;
+	return trb;
 }
 
 /* Barrier-per-TRB variant: for the command ring, whose doorbell rings right
  * after a single enqueue with no later flush to close a batch. */
-static inline dma_addr_t xhci_ring_enqueue_trb(struct xhci_ring *ring,
-											   BOOL more_trbs_coming,
-											   u32 field0, u32 field1, u32 field2, u32 field3)
+static inline union xhci_trb *xhci_ring_enqueue_trb(struct xhci_ring *ring,
+													BOOL more_trbs_coming,
+													u32 field0, u32 field1, u32 field2, u32 field3)
 {
 	return xhci_ring_enqueue_trb_flags(ring, more_trbs_coming,
 									   field0, field1, field2, field3,
@@ -205,9 +208,9 @@ static inline dma_addr_t xhci_ring_enqueue_trb(struct xhci_ring *ring,
 /* NoSync variant for TD construction: the hardware cannot see these TRBs
  * until prime_first_trb flips the first TRB's cycle bit — and THAT flush
  * (non-NoSync) is the batch's closing barrier before the doorbell. */
-static inline dma_addr_t xhci_ring_enqueue_trb_ns(struct xhci_ring *ring,
-												  BOOL more_trbs_coming,
-												  u32 field0, u32 field1, u32 field2, u32 field3)
+static inline union xhci_trb *xhci_ring_enqueue_trb_ns(struct xhci_ring *ring,
+													   BOOL more_trbs_coming,
+													   u32 field0, u32 field1, u32 field2, u32 field3)
 {
 	return xhci_ring_enqueue_trb_flags(ring, more_trbs_coming,
 									   field0, field1, field2, field3,

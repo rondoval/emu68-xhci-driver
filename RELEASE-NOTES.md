@@ -2,6 +2,9 @@
 
 Configuration-relevant changes across all releases, newest first:
 
+* **6.9 needs `pcie.library` 3.0** in `LIBS:` for PCIe-based controllers (the VL805),
+  with `bcm2711-pcie.hostbridge` beside it.  It is `bcmpcie.library` under a new name and
+  comes in the same emu68-driver-stack archive; that archive's Installer puts both in place.
 * **6.x requires [Neptune](https://github.com/rondoval/neptune-usb-stack) 6.x**, whose
   context HCD interface is the only one this line implements.  Neptune is an
   incompatible fork of the Poseidon USB stack; its 6.0–6.2 releases were
@@ -20,6 +23,53 @@ Configuration-relevant changes across all releases, newest first:
   is now the onboard OTG port; unit 1 is now the VL805.  Update your USB
   stack configuration accordingly.
 
+
+# Release notes — xhci.device 6.9
+
+Changes since v6.8.
+
+---
+
+## New features
+
+- **The USB ports of the Raspberry Pi 5 work,** at USB 3.0 speed in the blue ones. Add **both unit
+  0 and unit 1** in Neptune USB: each has one USB 3.0 and one USB 2.0 port.
+- **Ready for later Emu68 versions.** On today's nothing changes.
+
+---
+
+## Bug fixes
+
+- **Unplugging a keyboard or mouse from a USB hub no longer stops every other USB device.** They
+  may pause for a second or so.
+- **USB recovers better after an error.** It could stand still for another 5 seconds, or carry out
+  older commands a second time.
+- **A fast USB 3.0 drive (UAS) no longer stays dead after a bad connection.** The transfers in
+  progress fail, and the drive goes on.
+- **A USB 3.0 device with a bad connection no longer disturbs the others.** Sound from a USB audio
+  device broke up each time the driver tried to get such a device going again.
+- **A device no longer goes dead when a program cancels a transfer,** or when several hundred
+  transfers wait for it at once.
+- **Recording from a USB audio device no longer loses memory** each time it starts again.
+- **USB no longer pauses for up to a tenth of a second** now and then.
+- **A device that Neptune switches to another configuration** no longer keeps the USB bandwidth of
+  the one before (with Neptune 6.6).
+- **Running out of memory while a USB device is set up no longer crashes the Amiga.** Only that
+  device fails.
+- **A USB controller on PCI is shut down completely before the Amiga restarts:** the USB-A ports of
+  a Pi 4B, and USB on a PC. On a PC the next start could stop while it looked for PCI cards.
+  Contributed by MBeijer.
+- **On a PC, the driver takes the USB controller over from the BIOS.** Contributed by MBeijer.
+
+---
+
+## Requirements
+
+- **Needs Emu68 26.0 or later,** on every Raspberry Pi.
+- **Needs `pcie.library` 3.0,** the new name of `bcmpcie.library`. It comes in the same driver
+  archive.
+
+---
 
 # Release notes — xhci.device 6.8
 

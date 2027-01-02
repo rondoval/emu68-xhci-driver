@@ -27,7 +27,7 @@ void xhci_process_command_timeouts(struct xhci_ctrl *ctrl);
  * TRB_TSP on the Reset Endpoint of a soft retry, else 0.  The endpoint sequences these itself (xhci-endpoint.c); its
  * completion - or its timeout - comes back as xhci_ep_command_done().
  * FALSE = nothing went out. */
-BOOL xhci_queue_ep_command(struct usb_device *udev, u8 ep_index, trb_type cmd, u32 flags, struct xhci_ring *ring, dma_addr_t deq);
+BOOL xhci_queue_ep_command(struct usb_device *udev, u8 ep_index, trb_type cmd, u32 flags, struct xhci_ring *ring, bus_addr_t deq);
 /* Configure Endpoint / Evaluate Context carrying in_ctx.  req (may be NULL)
  * is replied by the command's completion, or at once with UHIOERR_HOSTERROR
  * through the same path when the command cannot be queued. */

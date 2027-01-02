@@ -27,6 +27,7 @@
 #include <errors.h>
 #include <memory.h>
 #include <bits.h>
+#include <devtree.h> /* struct dt_dma_window */
 #include <timing.h>
 #include <minlist.h>
 
@@ -109,11 +110,11 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 		goto fail_sp;
 	ctrl->scratchpad = scratchpad;
 
-	scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, num_sp * sizeof(u64), XHCI_ALIGNMENT);
+	scratchpad->sp_array = xhci_malloc_page_bounded(ctrl, num_sp * sizeof(__le64), XHCI_ALIGNMENT);
 	if (!scratchpad->sp_array)
 		goto fail_sp2;
 
-	ctrl->dcbaa->dev_context_ptrs[0] = le64(scratchpad->sp_array);
+	ctrl->dcbaa->dev_context_ptrs[0] = le64(xhci_bus_addr(ctrl, scratchpad->sp_array));
 	cache_pre_dma(&ctrl->dcbaa->dev_context_ptrs[0], sizeof(ctrl->dcbaa->dev_context_ptrs[0]), DMA_ReadFromRAM);
 
 	const u32 page_size = ctrl->page_size;
@@ -127,11 +128,11 @@ static s32 xhci_scratchpad_alloc(struct xhci_ctrl *ctrl)
 	scratchpad->scratchpad = buf;
 	for (u32 i = 0; i < num_sp; i++)
 	{
-		scratchpad->sp_array[i] = le64(scratchpad->scratchpad + (i * page_size));
+		scratchpad->sp_array[i] = le64(xhci_bus_addr(ctrl, buf));
 		buf += page_size;
 	}
 
-	cache_pre_dma(scratchpad->sp_array, sizeof(u64) * num_sp, DMA_ReadFromRAM);
+	cache_pre_dma(scratchpad->sp_array, sizeof(__le64) * num_sp, DMA_ReadFromRAM);
 	return 0;
 
 fail_sp3:
@@ -188,7 +189,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the pointer in DCBAA register */
-	xhci_writeq(&hcor->or_dcbaap, (dma_addr_t)ctrl->dcbaa);
+	xhci_writeq(&hcor->or_dcbaap, xhci_bus_addr(ctrl, ctrl->dcbaa));
 
 	/* Command ring control pointer register initialization.  This and the
 	 * allocations below leak nothing on failure: xhci_register's err_pool
@@ -201,11 +202,10 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 	}
 
 	/* Set the address in the Command Ring Control register */
-	u64 trb_64 = xhci_ring_get_new_dequeue_ptr(ctrl->cmd_ring);
-	u64 val_64 = xhci_readq(&hcor->or_crcr);
-	val_64 = (val_64 & (u64)(CMD_RING_ADDR_MASK | 1)) |
-			 (trb_64 & (u64) ~(CMD_RING_ADDR_MASK));
-	xhci_writeq(&hcor->or_crcr, val_64);
+	const bus_addr_t cmd_deq = xhci_ring_get_new_dequeue_ptr(ctrl, ctrl->cmd_ring);
+	const u32 crcr = mmio_read32(&hcor->or_crcr);
+	xhci_writeq(&hcor->or_crcr, (cmd_deq & ~(bus_addr_t)CMD_RING_ADDR_MASK) |
+									(crcr & (CMD_RING_ADDR_MASK | 1)));
 
 	/* write the address of db register */
 	val = mmio_read32(&hccr->cr_dboff);
@@ -255,7 +255,7 @@ static s32 xhci_mem_init(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr,
 		return -ENOMEM;
 	}
 
-	xhci_ring_setup_erst(ctrl->event_ring, &ctrl->erst, ctrl->ir_set);
+	xhci_ring_setup_erst(ctrl);
 
 	/* set up the scratchpad buffer array and scratchpad buffers */
 	if (xhci_scratchpad_alloc(ctrl) < 0)
@@ -288,9 +288,9 @@ static void xhci_cleanup(struct xhci_ctrl *ctrl)
 
 /* Register handshake over mmio_poll_timeout: 0 on match, -ENODEV when the
  * device reads as gone, -ETIMEDOUT otherwise. */
-static s32 handshake(volatile u32 *ptr, u32 mask, u32 done, u32 usec)
+static s32 handshake(const struct clock *clock, volatile u32 *ptr, u32 mask, u32 done, u32 usec)
 {
-	u32 result = mmio_poll_timeout(ptr, mask, done, usec);
+	u32 result = mmio_poll_timeout(clock, ptr, mask, done, usec);
 	if ((result & mask) == done)
 		return 0;
 	return (result == 0xffffffffU) ? -ENODEV : -ETIMEDOUT;
@@ -299,10 +299,11 @@ static s32 handshake(volatile u32 *ptr, u32 mask, u32 done, u32 usec)
 /**
  * Set the run bit and wait for the host to be running.
  *
+ * @param clock	the clock (timing.h)
  * @param hcor	pointer to host controller operation registers
  * Return: status of the Handshake
  */
-static s32 xhci_start(struct xhci_hcor *hcor)
+static s32 xhci_start(const struct clock *clock, struct xhci_hcor *hcor)
 {
 	Kprintf("Starting the controller\n");
 	u32 temp = mmio_read32(&hcor->or_usbcmd);
@@ -313,7 +314,7 @@ static s32 xhci_start(struct xhci_hcor *hcor)
 	 * Wait for the HCHalted Status bit to be 0 to indicate the host is
 	 * running.
 	 */
-	s32 ret = handshake(&hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
+	s32 ret = handshake(clock, &hcor->or_usbsts, STS_HALT, 0, XHCI_MAX_HALT_USEC);
 	if (ret)
 		Kprintf("Host took too long to start, waited %lu microseconds.\n", XHCI_MAX_HALT_USEC);
 	return ret;
@@ -323,10 +324,11 @@ static s32 xhci_start(struct xhci_hcor *hcor)
  * Halt the XHCI Controller: clear Run/Stop and wait for HCHalted.  A halted
  * HC processes no TRBs and writes no events or MSIs — all DMA stops.
  *
+ * @param clock	the clock
  * @param hcor	pointer to host controller operation registers
  * Return: 0 when halted, < 0 on handshake timeout
  */
-static s32 xhci_halt(struct xhci_hcor *hcor)
+static s32 xhci_halt(const struct clock *clock, struct xhci_hcor *hcor)
 {
 	KprintfT("// Halt the HC: %lx\n", hcor);
 	u32 state = mmio_read32(&hcor->or_usbsts) & STS_HALT;
@@ -337,7 +339,7 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
 		mmio_write32(cmd, &hcor->or_usbcmd);
 	}
 
-	return handshake(&hcor->or_usbsts, STS_HALT, STS_HALT, XHCI_MAX_HALT_USEC);
+	return handshake(clock, &hcor->or_usbsts, STS_HALT, STS_HALT, XHCI_MAX_HALT_USEC);
 }
 
 /*
@@ -348,21 +350,22 @@ static s32 xhci_halt(struct xhci_hcor *hcor)
  */
 void xhci_reset_quiesce(struct xhci_ctrl *ctrl)
 {
-	if (xhci_halt(ctrl->hcor) != 0)
+	if (xhci_halt(&ctrl->clock, ctrl->hcor) != 0)
 		Kprintf("xhci: HC did not halt for reset quiesce\n");
 }
 
 /**
- * Resets the XHCI Controller
+ * Halts and resets the XHCI Controller
  *
+ * @param clock	the clock
  * @param hcor	pointer to host controller operation registers
  * Return: -EBUSY if XHCI Controller is not halted else status of handshake
  */
-static s32 xhci_reset(struct xhci_hcor *hcor)
+s32 xhci_reset(const struct clock *clock, struct xhci_hcor *hcor)
 {
 	u32 cmd;
 
-	s32 ret = xhci_halt(hcor);
+	s32 ret = xhci_halt(clock, hcor);
 	if (ret)
 	{
 		Kprintf("Host not halted after %lu microseconds.\n", XHCI_MAX_HALT_USEC);
@@ -374,7 +377,7 @@ static s32 xhci_reset(struct xhci_hcor *hcor)
 	cmd |= CMD_RESET_USB;
 	mmio_write32(cmd, &hcor->or_usbcmd);
 
-	ret = handshake(&hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
+	ret = handshake(clock, &hcor->or_usbcmd, CMD_RESET_USB, 0, XHCI_MAX_RESET_USEC);
 	if (ret)
 		return ret;
 
@@ -382,7 +385,7 @@ static s32 xhci_reset(struct xhci_hcor *hcor)
 	 * xHCI cannot write to any doorbells or operational registers other
 	 * than status until the "Controller Not Ready" flag is cleared.
 	 */
-	return handshake(&hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
+	return handshake(clock, &hcor->or_usbsts, STS_CNR, 0, XHCI_MAX_RESET_USEC);
 }
 
 /**
@@ -414,6 +417,11 @@ u32 *xhci_find_next_capability(struct xhci_ctrl *ctrl, u32 cap_id, u32 *init_off
 
 	struct xhci_hccr *hccr = ctrl->hccr;
 	u32 hccParams = mmio_read32(&hccr->cr_hccparams1);
+	if (hccParams == 0xffffffffU) /* the controller is gone, and so is its list */
+	{
+		*init_offset = XHCI_EXT_CAPS_SEARCH_DONE;
+		return NULL;
+	}
 
 	u32 current_offset = (*init_offset != 0) ? *init_offset : HCC_EXT_CAPS(hccParams) << 2;
 	while (current_offset != XHCI_EXT_CAPS_SEARCH_DONE)
@@ -554,9 +562,9 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	if (!ctrl->root_hub)
 		return -ENOMEM;
 
-	if (xhci_start(hcor))
+	if (xhci_start(&ctrl->clock, hcor))
 	{
-		xhci_reset(hcor);
+		xhci_reset(&ctrl->clock, hcor);
 		return -ENODEV;
 	}
 
@@ -591,9 +599,10 @@ static s32 xhci_lowlevel_init(struct xhci_ctrl *ctrl)
 	return 0;
 }
 
-static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
+/* Return: xhci_reset()'s status, -EBUSY when the controller still runs */
+static s32 xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 {
-	xhci_reset(ctrl->hcor);
+	s32 ret = xhci_reset(&ctrl->clock, ctrl->hcor);
 
 	KprintfT("// Disabling event ring interrupts\n");
 	u32 temp = mmio_read32(&ctrl->hcor->or_usbsts);
@@ -603,6 +612,7 @@ static void xhci_lowlevel_stop(struct xhci_ctrl *ctrl)
 
 	xhci_roothub_destroy(ctrl->root_hub);
 	ctrl->root_hub = NULL;
+	return ret;
 }
 
 /* The uniform slab caches (fixed compile-time size/capacity, DMA_ALIGN_MIN
@@ -620,7 +630,7 @@ struct xhci_slab_spec
 
 static const struct xhci_slab_spec xhci_slab_specs[] = {
 	{offsetof(struct xhci_ctrl, xfer_slab), FALSE, sizeof(struct xhci_xfer), DMA_ALIGN_MIN, 64},
-	{offsetof(struct xhci_ctrl, trb_addr_slab), FALSE, XHCI_TD_SMALL_TRBS * sizeof(dma_addr_t), DMA_ALIGN_MIN, 256},
+	{offsetof(struct xhci_ctrl, trb_addr_slab), FALSE, XHCI_TD_SMALL_TRBS * sizeof(union xhci_trb *), DMA_ALIGN_MIN, 256},
 	{offsetof(struct xhci_ctrl, bounce_small), TRUE, XHCI_BOUNCE_SMALL_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_SMALL_CAP},
 	{offsetof(struct xhci_ctrl, bounce_med), TRUE, XHCI_BOUNCE_MED_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_MED_CAP},
 	{offsetof(struct xhci_ctrl, bounce_large), TRUE, XHCI_BOUNCE_LARGE_SIZE, DMA_ALIGN_MIN, XHCI_BOUNCE_LARGE_CAP},
@@ -633,7 +643,72 @@ static inline struct slab_cache *slab_for_spec(struct xhci_ctrl *ctrl, const str
 	return (struct slab_cache *)((u8 *)ctrl + spec->ctrl_offset);
 }
 
-s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor)
+/**
+ * xhci_find_dma_ram() - Take the DMA offset, and find the RAM the controller reaches.
+ * @ctrl: the controller; dma_offset and dma_ctx are filled in
+ * @hccr: its capability registers
+ * @window: the RAM its bus lets it reach
+ *
+ * All the controller reads or writes comes from dmaPool or passed
+ * dma_addr_reachable(), and both go by dma_ctx: this is the one place that
+ * keeps other RAM from it.  With no device tree there is none.
+ *
+ * Return: 0; -EINVAL for an offset that xhci_bus_addr() cannot work with, or
+ * -ENOMEM when the controller reaches no RAM.
+ */
+static s32 xhci_find_dma_ram(struct xhci_ctrl *ctrl, const struct xhci_hccr *hccr, const struct dt_dma_window *window)
+{
+	if (window->offset & (TRB_MAX_BUFF_SIZE - 1))
+	{
+		Kprintf("the DMA offset %lx_%08lx is no multiple of 64 KB\n", (ULONG)u64_hi32(window->offset),
+				(ULONG)u64_lo32(window->offset));
+		return -EINVAL;
+	}
+	ctrl->dma_offset = window->offset;
+
+	dma_mem_init(&ctrl->dma_ctx, ctrl->sysBase);
+	return dma_mem_limit(&ctrl->dma_ctx, window, xhci_highest_bus_addr(hccr)) ? 0 : -ENOMEM;
+}
+
+/**
+ * xhci_take_from_firmware() - Take a controller over from a PC's firmware (xHCI 1.2b 4.22.1, 7.1).
+ * @ctrl: the controller, on PCI; its registers and clock are set already
+ *
+ * The firmware (BIOS) may still run the controller, so that a USB keyboard works
+ * before an operating system does.  It learns of the controller's events by System
+ * Management Interrupts (SMIs), behind the operating system's back.  It is asked
+ * to stop, then its SMIs are switched off.  The specification does not say what
+ * follows when it does not stop: it is taken for broken and the controller is used
+ * anyway, as Linux does, or the PC would have no USB.
+ *
+ * A controller that no firmware runs is taken at once.  One without the capability
+ * has nothing to hand over.
+ */
+static void xhci_take_from_firmware(struct xhci_ctrl *ctrl)
+{
+	u32 next = 0;
+	u32 *support = xhci_find_next_capability(ctrl, XHCI_EXT_CAPS_LEGACY, &next);
+	if (support == NULL)
+		return;
+
+	/* One byte: the firmware may write its own semaphore, the byte before, at any time */
+	u8 *os_owned = (u8 *)support + XHCI_HC_OS_OWNED_BYTE;
+	mmio_write8((u8)(mmio_read8(os_owned) | XHCI_HC_OS_OWNED_BIT), os_owned);
+
+	if (handshake(&ctrl->clock, support, XHCI_HC_BIOS_OWNED | XHCI_HC_OS_OWNED, XHCI_HC_OS_OWNED,
+				  XHCI_MAX_HANDOFF_USEC))
+	{
+		u32 owners = mmio_read32(support);
+		Kprintf("the firmware keeps the controller (%08lx), taking it\n", owners);
+		mmio_write32((owners & ~XHCI_HC_BIOS_OWNED) | XHCI_HC_OS_OWNED, support);
+	}
+
+	u32 *control = support + XHCI_LEGACY_CONTROL_OFFSET / sizeof(u32);
+	mmio_write32((mmio_read32(control) & XHCI_LEGACY_DISABLE_SMI) | XHCI_LEGACY_SMI_EVENTS, control);
+}
+
+s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hcor *hcor,
+				  const struct dt_dma_window *window)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
 	KprintfT("ctrl=%lx, hccr=%lx, hcor=%lx\n", ctrl, hccr, hcor);
@@ -641,21 +716,27 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 	InitSemaphore(&ctrl->xfer_lock);
 
 	/* ctrl arrives MEMF_CLEAR, so the slot arrays start zeroed. */
-	ctrl->perf = (struct perf){"xhci", xhci_perf_names, ctrl->perfSlots, XP_SLOT_COUNT};
+	ctrl->perf = (struct perf){&ctrl->clock, "xhci", xhci_perf_names, ctrl->perfSlots, XP_SLOT_COUNT};
 	ctrl->rtReqHist = (struct perf_hist){"xhci", "rt_out_req_us", xhci_rt_req_hist_bounds,
 										 ctrl->rtReqHistBuckets, XHCI_RT_REQ_HIST_BOUNDS};
 	ctrl->prof_countdown = XHCI_PROF_SAMPLE_STRIDE;
-	lock_prof_init(&ctrl->lockProf, "xhci");
+	lock_prof_init(&ctrl->lockProf, &ctrl->clock, "xhci");
 
-	s32 ret = xhci_reset(hcor);
+	ctrl->hccr = hccr;
+	ctrl->hcor = hcor;
+	if (ctrl->pci_dev)
+		xhci_take_from_firmware(ctrl);
+
+	s32 ret = xhci_reset(&ctrl->clock, hcor);
 	if (ret)
 		goto err;
 
-	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) must live in
-	 * Emu68 (Pi-DRAM) RAM the PCIe engine can reach, so the DMA pool is region-restricted;
-	 * with no device tree there is no reachable region and we refuse to attach.  CPU-only
-	 * metadata uses a separate ordinary Exec pool. */
-	dma_mem_init(&ctrl->dma_ctx, SysBase);
+	ret = xhci_find_dma_ram(ctrl, hccr, window);
+	if (ret)
+		goto err;
+
+	/* DMA buffers (rings, DCBAA, contexts, scratchpad, bounce slabs) come from the RAM the
+	 * controller reaches.  CPU-only metadata uses a separate ordinary Exec pool. */
 	ctrl->dmaPool = dma_pool_create(&ctrl->dma_ctx);
 	ctrl->metaPool = CreatePool(MEMF_FAST | MEMF_PUBLIC, 16384, 8192);
 	if (ctrl->dmaPool == NULL || ctrl->metaPool == NULL)
@@ -682,8 +763,6 @@ s32 xhci_register(struct xhci_ctrl *ctrl, struct xhci_hccr *hccr, struct xhci_hc
 
 	_NewMinList(&ctrl->pending_commands);
 
-	ctrl->hccr = hccr;
-	ctrl->hcor = hcor;
 	/* Cached once: the context accessors consult this on every slot/ep access */
 	ctrl->ctx_size = (u16)CTX_SIZE(mmio_read32(&hccr->cr_hccparams1));
 	ret = xhci_lowlevel_init(ctrl);
@@ -709,7 +788,14 @@ err:
 void xhci_deregister(struct xhci_ctrl *ctrl)
 {
 	struct ExecBase *SysBase = ctrl->sysBase;
-	xhci_lowlevel_stop(ctrl);
+	if (xhci_lowlevel_stop(ctrl) == -EBUSY)
+	{
+		/* The controller still reads its rings and contexts and writes events:
+		 * they must stay as they are, so this memory is given up. */
+		Kprintf("controller still running, its memory is not freed\n");
+		memset(ctrl, 0, sizeof(struct xhci_ctrl));
+		return;
+	}
 	xhci_cleanup(ctrl);
 
 	slab_cache_destroy(&ctrl->seg_slab);

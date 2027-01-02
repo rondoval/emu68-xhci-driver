@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * other-name.dts - no board: the CM4 with its controller under another name. The entry of /__symbols__
+ * still names the old node, which is disabled.
+ */
+/include/ "cm4-guest.dts"
+
+/ {
+	scb {   /* #address-cells = <2>, #size-cells = <2> */
+		xhci@7e9c0000 {
+			status = "disabled";
+		};
+		usb@7ea00000 {
+			compatible = "generic-xhci";
+			reg = <0x0 0x7ea00000  0x0 0x100000>;
+			interrupts = <0 177 4>;
+		};
+	};
+};
