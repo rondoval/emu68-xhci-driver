@@ -48,6 +48,8 @@ Changes since v5.10.
   may pause for a second or so.
 - **USB no longer stops until the next restart** because the driver missed news from the
   controller.
+- **A USB 3.0 device with a bad connection no longer disturbs the others.** Sound from a USB audio
+  device broke up each time the driver tried to get such a device going again.
 - **USB recovers better after an error.** A device that did not answer when it was plugged in could
   make the next attempts fail too, and older commands could be carried out a second time.
 - **Keyboards, mice, serial adapters and other slow devices on a hub** recover better from an error.

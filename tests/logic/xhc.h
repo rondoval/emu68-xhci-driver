@@ -21,6 +21,7 @@
 
 #define XHC_PORT_USB2 1u /* the root ports */
 #define XHC_PORT_USB3 2u
+#define XHC_PORT_USB3_OTHER 3u
 #define XHC_SPEED_HIGH 3u /* 7.2.1, the default speed IDs */
 #define XHC_SPEED_SUPER 4u
 
@@ -60,6 +61,9 @@ void xhc_write32(ULONG value, volatile __le32 *address);
 void xhc_write8(UBYTE value, volatile UBYTE *address);
 
 void xhc_plug(ULONG port, ULONG speed); /* a device on a root port, or none */
+void xhc_break_link(ULONG port);        /* a USB 3 port's link fails */
+BOOL xhc_end_reset(ULONG port, ULONG speed); /* a root port's reset ends, without a device for speed 0 */
+ULONG xhc_resets(void);                 /* port resets the driver asked for */
 
 /* What the devices send, and expect to be sent */
 UBYTE xhc_pattern(ULONG position);

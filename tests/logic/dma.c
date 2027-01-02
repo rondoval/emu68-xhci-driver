@@ -36,6 +36,13 @@
  *                                      for that long
  *   timeout                            a command that hangs and is aborted
  *   timeout_queued                     the same with a Stop Endpoint behind it
+ *   port_plug=<port>,<speed>           a device on that root port, an XHC_SPEED_ one, or none for 0; the change stays set
+ *   port_break=<port>                  the link of that USB 3 port fails
+ *   port_reset|port_warm_reset=<port>  the hub class asks for a reset
+ *   port_clear=<port>,<feature>        it clears a change, by its feature selector
+ *   port_status=<port>                 it reads the port's status
+ *   port_watch=<port>                  it waits on the hub's interrupt endpoint
+ *   port_end=<port>,<speed>            the reset ends, with a device of that speed, or without one for 0
  *   exhaust|refill                     take what is left of the driver's DMA pool, give it back
  *   fail=<number>                      the driver's allocation of that number from now on fails, the first is 1, 0 for none
  *   segments=<count>|segments_back     leave the driver so many free ring segments and no memory for more, give the
@@ -89,6 +96,7 @@
 
 #define ADDRESS_DEFAULT 0u /* a device's before SET_ADDRESS */
 #define ADDRESS_HUB 1u     /* what the stack gives the root hub */
+#define HUB_INTERRUPT 1u   /* its interrupt endpoint */
 #define ADDRESS_DEVICE 2u  /* and the device */
 #define ADDRESS_OUTER 3u   /* and a hub on another root port */
 #define ADDRESS_BEHIND 4u  /* and the device behind that */
@@ -238,6 +246,11 @@ static struct
     ULONG aborted;                          /* of them, with IOERR_ABORTED */
     ULONG actual;                           /* bytes of all of them */
     const UBYTE *expected;                  /* where the step's transfer starts */
+
+    UWORD portStatus;                       /* wPortStatus and wPortChange, in a step that reads them */
+    UWORD portChange;
+    struct USBIORequest watch;              /* on the root hub's interrupt endpoint */
+    UBYTE changes[sizeof(ULONG)];           /* what it brought */
 
     const struct Place *audioPlace;
     ULONG audioSlot;                        /* the next packet's buffer */
@@ -398,6 +411,8 @@ static void begin(void)
     test.aborted = 0;
     test.actual = 0;
     test.expected = NULL;
+    test.portStatus = 0;
+    test.portChange = 0;
 }
 
 /* ---- The driver's interface ---- */
@@ -1809,6 +1824,206 @@ static BOOL step_segments_back(void *context, const char *prefix, const char *op
     return operands == NULL;
 }
 
+/* ---- The root hub ---- */
+
+/**
+ * ask_port() - A request to the root hub about a port. The fake exec has no OpenDevice(), so there is no
+ * timer.device: a driver that waits before it answers ends the run.
+ * @port: the port, from 1.
+ * @direction: USB_DIR_IN or USB_DIR_OUT.
+ * @request: bRequest.
+ * @value: wValue.
+ * @bytes: the data's size; it goes to the ram place.
+ */
+static void ask_port(ULONG port, UBYTE direction, UBYTE request, UWORD value, ULONG bytes)
+{
+    ask(ADDRESS_HUB, direction | USB_RT_PORT, request, value, (UWORD)port, bytes);
+}
+
+/**
+ * step_port_plug() - Put a device on a root port, or pull it. The hub class is not told.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port and the speed.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_plug(void *context, const char *prefix, const char *operands)
+{
+    ULONG numbers[2];
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, numbers, LOGIC_COUNT_OF(numbers)))
+        return FALSE;
+    begin();
+    xhc_plug(numbers[0], numbers[1]);
+    return TRUE;
+}
+
+/**
+ * step_port_break() - The link of a USB 3 port fails.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_break(void *context, const char *prefix, const char *operands)
+{
+    ULONG port;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &port, 1))
+        return FALSE;
+    begin();
+    xhc_break_link(port);
+    return TRUE;
+}
+
+/**
+ * set_port_feature() - A step that sets a feature of a port.
+ * @operands: the port.
+ * @feature: the feature selector.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL set_port_feature(const char *operands, UWORD feature)
+{
+    ULONG port;
+
+    if (!logic_numbers(operands, &port, 1))
+        return FALSE;
+    begin();
+    ask_port(port, USB_DIR_OUT, USB_REQ_SET_FEATURE, feature, 0);
+    return TRUE;
+}
+
+/**
+ * step_port_reset() - Ask for the reset of a port.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_reset(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    return set_port_feature(operands, USB_PORT_FEAT_RESET);
+}
+
+/**
+ * step_port_warm_reset() - Ask for the warm reset of a USB 3 port.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_warm_reset(void *context, const char *prefix, const char *operands)
+{
+    (void)context;
+    (void)prefix;
+    return set_port_feature(operands, USB_SS_PORT_FEAT_BH_RESET);
+}
+
+/**
+ * step_port_clear() - Clear a change of a port.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port and the change's feature selector.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_clear(void *context, const char *prefix, const char *operands)
+{
+    ULONG numbers[2];
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, numbers, LOGIC_COUNT_OF(numbers)))
+        return FALSE;
+    begin();
+    ask_port(numbers[0], USB_DIR_OUT, USB_REQ_CLEAR_FEATURE, (UWORD)numbers[1], 0);
+    return TRUE;
+}
+
+/**
+ * step_port_status() - Read a port's status.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_status(void *context, const char *prefix, const char *operands)
+{
+    const __le16 *words = (const __le16 *)test.places[RAM].start;
+    ULONG port;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &port, 1))
+        return FALSE;
+    begin();
+    ask_port(port, USB_DIR_IN, USB_REQ_GET_STATUS, 0, sizeof(ULONG));
+    test.portStatus = le16(words[0]);
+    test.portChange = le16(words[1]);
+    return TRUE;
+}
+
+/**
+ * step_port_watch() - Wait for a change on the hub's interrupt endpoint. It is answered when there is one.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: a port; the hub has them all.
+ *
+ * Return: FALSE for operands it does not understand.
+ */
+static BOOL step_port_watch(void *context, const char *prefix, const char *operands)
+{
+    ULONG port;
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, &port, 1))
+        return FALSE;
+    begin();
+    test.watch = (struct USBIORequest){.virtual_address = ADDRESS_HUB, .endpoint = HUB_INTERRUPT,
+                                       .direction = DIRECTION_IN, .data_buffer = test.changes,
+                                       .data_buffer_length = sizeof(test.changes)};
+    send(&test.watch, CMD_REQUEST_INTERRUPT);
+    take(&test.watch);
+    return TRUE;
+}
+
+/**
+ * step_port_end() - The reset of a port ends.
+ * @context: unused.
+ * @prefix: unused.
+ * @operands: the port, and the speed of the device on it now.
+ *
+ * Return: FALSE for operands it does not understand, or without a reset.
+ */
+static BOOL step_port_end(void *context, const char *prefix, const char *operands)
+{
+    ULONG numbers[2];
+
+    (void)context;
+    (void)prefix;
+    if (!logic_numbers(operands, numbers, LOGIC_COUNT_OF(numbers)))
+        return FALSE;
+    begin();
+    if (!xhc_end_reset(numbers[0], numbers[1]))
+        return FALSE;
+    xhci_process_event_trb(test.ctrl);
+    take(&test.watch);
+    return TRUE;
+}
+
 /* ---- State ---- */
 
 /**
@@ -1859,6 +2074,11 @@ static void print_state(const void *context, const char *prefix)
     logic_print_number(prefix, ".held", logic_dma_held());
     logic_print_number(prefix, ".taken", test.poolFree - test.pool.mh_Free);
     logic_print_number(prefix, ".slots", xhc_slots());
+    logic_print_number(prefix, ".resets", xhc_resets());
+    logic_key(key, prefix, ".port_status");
+    kv_hex(key, test.portStatus);
+    logic_key(key, prefix, ".port_change");
+    kv_hex(key, test.portChange);
     logic_key(key, prefix, ".legacy_support");
     kv_hex(key, legacy.support);
     logic_key(key, prefix, ".legacy_control");
@@ -1899,6 +2119,14 @@ static const struct LogicStep steps[] = {
     {"stall_behind_hub", step_stall_behind_hub},
     {"timeout", step_timeout},
     {"timeout_queued", step_timeout_queued},
+    {"port_plug", step_port_plug},
+    {"port_break", step_port_break},
+    {"port_reset", step_port_reset},
+    {"port_warm_reset", step_port_warm_reset},
+    {"port_clear", step_port_clear},
+    {"port_status", step_port_status},
+    {"port_watch", step_port_watch},
+    {"port_end", step_port_end},
     {"exhaust", step_exhaust},
     {"refill", step_refill},
     {"fail", step_fail},
